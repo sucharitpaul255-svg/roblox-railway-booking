@@ -1,9 +1,35 @@
+
 FROM node:24-bookworm-slim
+
 WORKDIR /app
-COPY package.json server.mjs domain.mjs bot.mjs register-commands.mjs ./
+
+# Copy package configuration
+COPY package*.json ./
+
+# Install dependencies
+RUN npm install --omit=dev --no-audit
+
+# Copy backend files
+COPY server.mjs ./
+COPY domain.mjs ./
+COPY bot.mjs ./
+COPY register-commands.mjs ./
+COPY register-extra-commands.mjs ./
+COPY swift-upgrade.mjs ./
+
+# Copy website files
 COPY public ./public
-RUN mkdir -p /data && chown node:node /data
+
+# Prepare persistent data directory
+RUN mkdir -p /data && chown -R node:node /data
+
+# Run as non-root user
 USER node
-ENV NODE_ENV=production PORT=3000 DATA_DIR=/data
+
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV DATA_DIR=/data
+
 EXPOSE 3000
-CMD ["node","server.mjs"]
+
+CMD ["node", "server.mjs"]
