@@ -1,0 +1,3 @@
+// Test-only preload. Production start never imports this module.
+const realFetch=globalThis.fetch;
+globalThis.fetch=async(input,options={})=>{const u=String(input);if(!u.startsWith('https://discord.com/api/'))return realFetch(input,options);let body={};if(u.endsWith('/oauth2/token'))body={access_token:'test-access',expires_in:3600};else if(u.endsWith('/users/@me'))body={id:'test-user',username:'test_guest',global_name:'Test Guest'};else if(u.endsWith('/member'))body={roles:['admin-role']};else if(u.endsWith('/roles'))body=[{id:'admin-role',permissions:'8'}];else body={owner_id:'someone-else'};return new Response(JSON.stringify(body),{status:200,headers:{'Content-Type':'application/json'}})};
