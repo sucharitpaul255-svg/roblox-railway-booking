@@ -1,3 +1,4 @@
+
 {
   "name": "swift-rail",
   "version": "4.0.0",
@@ -9,6 +10,11 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
     "test": "node --test tests/*.test.mjs",
-    "bot:register": "node --env-file-if-exists=.env register-commands.mjs"
+    "bot:register": "node --env-file-if-exists=.env register-commands.mjs",
+    "bot:register:extra": "node --env-file-if-exists=.env register-extra-commands.mjs"
+  },
+  "dependencies": {
+    "discord.js": "^14.22.1",
+    "pdfkit": "^0.17.1"
   }
 }
