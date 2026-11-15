@@ -547,6 +547,74 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number'||x.name==='pnr')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
     return null;
   }
+  // A rejection document is a record of the decision, NOT a boarding pass.
+  // Existing confirmed-ticket PDF rendering below is deliberately untouched.
+  async function rejectedPdf(res, b) {
+    const {default: PDFDocument} = await import('pdfkit');
+    const doc = new PDFDocument({
+      size:'A4',margin:0,compress:true,
+      info:{Title:`Swift Rail • Rejected Booking • ${b.pnr}`,Author:'Swift Rail',Subject:'Rejected virtual railway booking record'}
+    });
+    doc.on('error',error=>{
+      console.warn('Swift Rail rejected ticket PDF:',error.message);
+      if(!res.destroyed)res.destroy(error);
+    });
+    res.writeHead(200,{
+      'Content-Type':'application/pdf',
+      'Content-Disposition':`attachment; filename="SwiftRail-${b.pnr}-Rejected.pdf"`,
+      'Cache-Control':'private, no-store',
+      'X-Content-Type-Options':'nosniff'
+    });
+    doc.pipe(res);
+
+    const navy='#122F55',orange='#EF792D',ink='#172F4B',muted='#59708B',red='#A92F38';
+    const cleanPdf=(value,max=190)=>String(value ?? 'Not recorded').replace(/[\x00-\x1F\x7F]/g,' ').trim().slice(0,max)||'Not recorded';
+    const label=(name,x,y,w=225)=>doc.font('Helvetica-Bold').fontSize(9).fillColor(muted).text(name.toUpperCase(),x,y,{width:w});
+    const value=(data,x,y,w=225,size=13)=>doc.font('Helvetica-Bold').fontSize(size).fillColor(ink)
+      .text(cleanPdf(data),x,y,{width:w,ellipsis:true,height:28});
+    const item=(name,data,x,y,w=225)=>{label(name,x,y,w);value(data,x,y+16,w);};
+
+    doc.rect(0,0,595.28,185).fill(navy);
+    doc.rect(0,0,595.28,8).fill(orange);
+    doc.circle(555,12,95).fill('#1C3E6A');
+    doc.font('Helvetica-Bold').fontSize(31).fillColor('white').text('SWIFT RAIL',35,40);
+    doc.font('Helvetica').fontSize(10).fillColor('#C5D9F0').text('VIRTUAL RAILWAY  /  BOOKING DECISION',37,86);
+    doc.roundedRect(35,120,525,46,9).fill('#274A75');
+    doc.font('Helvetica-Bold').fontSize(17).fillColor('white').text(cleanPdf(b.pnr),51,132,{width:290});
+    doc.font('Helvetica-Bold').fontSize(12).fillColor('#FFB1B1').text('REJECTED',405,136,{width:137,align:'right'});
+
+    doc.roundedRect(34,203,527,104,12).fill('#FFF0F0');
+    doc.font('Helvetica-Bold').fontSize(17).fillColor(red).text('BOOKING REJECTED',53,219);
+    doc.font('Helvetica').fontSize(10.5).fillColor('#65434A')
+      .text('This booking request was not approved. No coach or seat has been assigned. This document is not valid for travel.',53,249,{width:480,lineGap:4});
+
+    doc.roundedRect(34,324,527,194,12).fill('#F2F6FC');
+    doc.font('Helvetica-Bold').fontSize(13).fillColor(navy).text('BOOKING DETAILS',53,341);
+    doc.moveTo(53,369).lineTo(543,369).strokeColor('#D8E3F0').stroke();
+    item('Passenger',b.passenger,53,386,235);
+    item('Roblox username',b.robloxUsername,310,386,232);
+    item('Train number / name',`${b.trainId||''} • ${b.trainName||''}`,53,434,235);
+    item('Journey date',b.date,310,434,232);
+    item('From / To',`${b.from||''} → ${b.to||''}`,53,480,235);
+    item('Class / Quota',`${b.coach||''} / ${({GN:'General',DP:'Duty Pass'})[b.quota]||b.quota||'General'}`,310,480,232);
+
+    doc.roundedRect(34,538,527,154,12).fill('#FFF0E7');
+    doc.font('Helvetica-Bold').fontSize(13).fillColor('#9B3A20').text('REJECTION REASON',53,554);
+    doc.moveTo(53,581).lineTo(542,581).strokeColor('#EDCCBB').stroke();
+    const reason=cleanPdf(b.reason||'Reason not recorded',500);
+    doc.font('Helvetica').fontSize(13).fillColor('#392D30')
+      .text(reason,53,597,{width:475,height:78,ellipsis:true,lineGap:5});
+
+    doc.roundedRect(34,708,527,60,12).fill('#EAF1FA');
+    doc.font('Helvetica-Bold').fontSize(9.5).fillColor(navy)
+      .text('STATUS: REJECTED  •  SEAT NOT ALLOCATED',51,724,{width:489});
+    doc.font('Helvetica').fontSize(9).fillColor(muted)
+      .text('You may view the booking decision in My Tickets using your Discord account.',51,744,{width:487});
+    doc.font('Helvetica').fontSize(8.5).fillColor(muted)
+      .text('SWIFT RAIL • ROBLOX ROLEPLAY ONLY • NOT A VALID INDIAN RAILWAYS TICKET',35,800,{width:525,align:'center'});
+    doc.end();
+  }
+
   async function pdf(res, b) {
     const {default:PDFDocument} = await import('pdfkit');
     const doc = new PDFDocument({
@@ -1284,7 +1352,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return send(res,200,{ok:true,kind,historyPreserved:true});
     }
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
-    if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(b.status!=='Confirmed')fail(403,'PDF tickets are available only after staff confirmation.');await pdf(res,b);return true;}
+    if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(!['Confirmed','Rejected'].includes(b.status))fail(403,'PDF is available for confirmed or rejected bookings only.');if(b.status==='Rejected')await rejectedPdf(res,b);else await pdf(res,b);return true;}
     const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
     if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}`);return send(res,200,b);}
     return false;
