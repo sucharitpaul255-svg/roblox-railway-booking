@@ -4,8 +4,8 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '11.1-stops-rac-wl';
-  document.documentElement.dataset.swiftRailUiVersion = '11.1';
+  window.SWIFT_RAIL_UI_VERSION = '13.0-auto-rac-wl-duplicate-protection';
+  document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
   const $ = id => document.getElementById(id);
   const el = (tag, text, cls = '') => {
@@ -193,6 +193,7 @@
   let coachPlans = {};
   let trainStopPlans = {};
   let trainQueueLimits = {};
+  let trainDates = {};
   let routeResultData = new Map();
   let activeTab = 'overview';
   let version = 0;
@@ -253,17 +254,18 @@
     return result;
   }
   async function refreshCatalog() {
-    const [nextCatalog, nextLimits, types, plans, stopPlans, queueLimits] = await Promise.all([
+    const [nextCatalog, nextLimits, types, plans, stopPlans, dateSettings] = await Promise.all([
       api('/api/admin/catalog'),api('/api/admin/train-limits'),
       api('/api/coach-types'),api('/api/admin/coach-plans'),
-      api('/api/admin/train-stops'),api('/api/admin/queue-limits')
+      api('/api/admin/train-stops'),api('/api/admin/train-dates')
     ]);
     catalog = nextCatalog;
     limits = nextLimits.limits || {};
     coachTypes = types.types || {};
     coachPlans = plans.plans || {};
     trainStopPlans = stopPlans.plans || {};
-    trainQueueLimits = queueLimits.limits || {};
+    trainQueueLimits = {};
+    trainDates = dateSettings.dates || {};
   }
   const stations = () => (catalog.stations || []).map(s => ({ value:s.name, label:`${s.fullName||s.name} (${s.code})` }));
   const coachNames = {
@@ -548,7 +550,7 @@
       capacity:72,classes:['SL'],active:true
     };
     const out=page(index<0?'Add Train':'Edit Train');
-    out.append(el('p','Train Editor V11.1 • Stop Stations / RAC / WL', 'sr-route-version'));
+    out.append(el('p','Train Editor V12 • Journey Date / Stop Stations / RAC / WL', 'sr-route-version'));
     const form=el('form');
     const id=field('Train Number',initial.id);
     const name=field('Train Name',initial.name);
@@ -558,13 +560,16 @@
     const to=selectField('Arrival Station',stations(),initial.to);
     const departure=field('Departure Time',initial.departure,'time');
     const arrival=field('Arrival Time',clock(initial.departure,initial.minutes),'time');
+    const journeyDay=field('Journey Date — train available only on this date',trainDates[initial.id]||'','date');
+    journeyDay.input.required=true;
     departure.input.required=true;arrival.input.required=true;
     const max=field('Total Bookings Per Train (per journey date)',limits[initial.id]??10,'number');
     max.input.min='1';max.input.max='10000';max.input.required=true;
     const active=selectField('Service Active',[
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
-    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,max.wrapper,active.wrapper));
+    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,active.wrapper));
+    form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
 
     // Ordered intermediate station editor. Station choices always come from
     // the existing station catalog, excluding the train's endpoints.
@@ -633,14 +638,8 @@
     to.input.addEventListener('change',()=>repaintStopRows(stopValues()));
     repaintStopRows(existingStops);
 
-    form.append(el('h3','RAC & WL Limits'));
-    form.append(el('p','After the configured train-wide booking limit is reached, eligible sleeper/berth classes use RAC (shared sitting) before Waiting List. Other classes enter Waiting List directly. These are Swift Rail simulation limits, not Indian Railways PRS quotas.','sr-note'));
-    const configuredQueue=trainQueueLimits[initial.id]||{};
-    const racSlots=field('Maximum RAC requests per class / overlapping route',configuredQueue.racSlots??6,'number');
-    racSlots.input.min='0';racSlots.input.max='200';racSlots.input.required=true;
-    const waitingSlots=field('Maximum waiting-list requests per class / overlapping route',configuredQueue.waitlistSlots??50,'number');
-    waitingSlots.input.min='0';waitingSlots.input.max='1000';waitingSlots.input.required=true;
-    form.append(grid(racSlots.wrapper,waitingSlots.wrapper));
+    form.append(el('h3','Automatic RAC / Waiting List'));
+    form.append(el('p','RAC and WL positions are allocated automatically according to this train’s booking capacity and coach composition. No manual RAC/WL settings are required. This is a Swift Rail simulation, not the official reservation system.','sr-note'));
 
     form.append(el('h3','Coach Composition • Auto-numbered'));
     form.append(el('p','Enter the number of coaches for each class. Example: 3AC = 5 → B1–B5, Sleeper = 10 → S1–S10. Choose the actual rake variant; berth capacities differ between ICF and LHB.','sr-note'));
@@ -688,7 +687,7 @@
         if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
         if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
         const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true'};
-        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan,stops:stopValues(),racSlots:Number(racSlots.input.value),waitlistSlots:Number(waitingSlots.input.value)});
+        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan,stops:stopValues()});
         await refreshCatalog();
         collection('trains');
       }catch(e){error(e);}finally{save.disabled=false;}
@@ -720,6 +719,48 @@
       }catch(e){error(e);}finally{save.disabled=false;}
     });
     out.append(form);
+
+    // Discord announcements are server announcements, NOT private DMs.
+    const announceSection=el('section',undefined,'sr-card');
+    announceSection.append(el('h3','Discord Booking Announcements'));
+    announceSection.append(el('p','Choose the Discord server channel and role to notify whenever an administrator opens or closes bookings. The bot will publish an English embed with the Swift Rail booking link and moderation rules.','sr-note'));
+    const channelPicker=selectField('Announcement Channel',[{value:'',label:'Loading channels…'}],'');
+    const rolePicker=selectField('Role to Mention',[{value:'',label:'Loading roles…'}],'');
+    announceSection.append(channelPicker.wrapper,rolePicker.wrapper);
+    const announceInfo=el('p','','sr-note');
+    announceInfo.setAttribute('aria-live','polite');
+    announceSection.append(announceInfo);
+    const announceSave=btn('Save Discord Announcement Settings',async()=>{
+      announceSave.disabled=true;
+      try{
+        const result=await api('/api/admin/discord-announcements','PUT',{
+          channelId:channelPicker.input.value,roleId:rolePicker.input.value
+        });
+        showMessage(announceSection,result.channelId?'Discord announcements configured.':'Discord announcements disabled.',true);
+      }finally{announceSave.disabled=false;}
+    },'primary');
+    announceSection.append(row(announceSave));
+    out.append(announceSection);
+    api('/api/admin/discord-announcements').then(data=>{
+      if(!channelPicker.input.isConnected)return;
+      const channelChoices=[{value:'',label:'Disable announcements'},...(data.channels||[]).map(channel=>({value:channel.id,label:`#${channel.name}`}))];
+      const roleChoices=[{value:'',label:'No role selected'},...(data.roles||[]).map(role=>({value:role.id,label:`@${role.name}${role.mentionable?'':' (mention permission required)'}`}))];
+      const fill=(control,options,selected)=>{
+        control.replaceChildren(...options.map(entry=>{
+          const option=el('option',entry.label);option.value=entry.value;
+          if(String(entry.value)===String(selected||''))option.selected=true;
+          return option;
+        }));
+        if(selected&&!options.some(x=>x.value===selected)){
+          const option=el('option','Previously selected — channel or role unavailable');
+          option.value=selected;option.selected=true;control.prepend(option);
+        }
+      };
+      fill(channelPicker.input,channelChoices,data.channelId);
+      fill(rolePicker.input,roleChoices,data.roleId);
+      if(data.error){announceInfo.textContent=`Discord list unavailable: ${data.error}`;announceSave.disabled=true;}
+      else announceInfo.textContent='Bot needs View Channel, Send Messages, Embed Links and permission to mention the selected role. Never use @everyone for these announcements.';
+    }).catch(error=>{if(announceInfo.isConnected){announceInfo.textContent=error.message;announceSave.disabled=true;}});
 
     // Image is intentionally blank until an HTTPS URL is configured.
     const heroSection=el('div',undefined,'sr-card');
@@ -1010,8 +1051,13 @@
     const out=page('Booking OPEN/CLOSED');
     out.append(el('p',s.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',s.open?'sr-good':'sr-error'));
     out.append(btn(s.open?'Close Bookings':'Open Bookings',async()=>{
-      await api('/api/admin/booking-status','PUT',{open:!s.open});
+      const result=await api('/api/admin/booking-status','PUT',{open:!s.open});
       await changeTab('booking-status');
+      if(result.announcement==='sent'){
+        showMessage($('sr-content'),'Discord channel announcement posted successfully.',true);
+      }else if(result.announcement==='failed'||result.announcement==='not_configured'){
+        showMessage($('sr-content'),result.message||'Booking status updated, but no Discord announcement was sent.');
+      }
     },s.open?'danger':'primary'));
   }
   function autoConfirm() {
@@ -1549,10 +1595,10 @@
         const seats=tile.querySelector('.coach-seats');
         const label=tile.querySelector('.coach-action');
         if(entry.queue==='RAC'){
-          if(seats)seats.textContent=`RAC • ${entry.racRemaining} places`;
+          if(seats)seats.textContent=`RAC ${entry.nextRac||1} · Next position`;
           if(label)label.textContent='Join RAC →';
         }else if(entry.queue==='WAITLIST'){
-          if(seats)seats.textContent=`WL • ${entry.waitRemaining} places`;
+          if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
           if(label)label.textContent='Join Waiting List →';
         }else if(entry.queue==='FULL'){
           tile.disabled=true;if(seats)seats.textContent='FULL';
