@@ -68,7 +68,7 @@ function reportRow(b){
     ? mins[0]*60+mins[1]+Number(b.minutes||0) : NaN;
   const arrive = Number.isFinite(total)
     ? `${String(Math.floor(total/60)%24).padStart(2,'0')}:${String(total%60).padStart(2,'0')}${total>=1440?' (+1 day)':''}` : '';
-  return [b.pnr,b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`${b.waitlistType||'WL'}/${b.queueNumber||1}`:b.status,b.passenger,b.robloxUsername,b.discordUsername,b.userId,
+  return [b.pnr,b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status,b.passenger,b.robloxUsername,b.discordUsername,b.userId,
     b.trainId,b.trainName,b.from,b.to,b.date,b.departure,arrive,b.coach,
     b.coachId,b.coachNumber,b.seat || '',b.berthType,b.preference,
     ({GN:'General',TQ:'Tatkal (legacy)',DP:'Duty Pass'})[b.quota]||b.quota||'General',
@@ -291,9 +291,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   function queueLabel(b,t){
     if(b.status==='RAC')return `RAC ${b.queueNumber||1}`;
     if(b.status!=='Waitlisted')return b.status;
-    const leg=t&&ticketLeg(t,b);const full=t&&routePoints(t).length-1;
-    const group=b.quota==='DP'?'DPWL':leg?.start===0?'GNWL':leg?.end===full?'RLWL':'PQWL';
-    return `${group}/${b.queueNumber||1}`;
+    // Swift Rail uses only two queue labels: RAC and WL.
+    // Historical GNWL/RLWL/PQWL/DPWL values are left in stored records
+    // for backwards compatibility, but never displayed to passengers.
+    return `WL ${b.queueNumber||1}`;
   }
 
   const getTicket=pnr=>{const row=db.prepare('SELECT body FROM bookings WHERE pnr=?').get(pnr);return row?JSON.parse(row.body):null;};
@@ -843,7 +844,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             assignedStatus='RAC';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'RAC');
           }else if(queueCount(t,data.date,selectedLeg,data.coach,'Waitlisted')<queues.waitlistSlots){
             assignedStatus='Waitlisted';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'Waitlisted');
-            waitlistType=data.quota==='DP'?'DPWL':selectedLeg.start===0?'GNWL':selectedLeg.end===routePoints(t).length-1?'RLWL':'PQWL';
+            waitlistType='WL';
           }else fail(409,'All confirmed, RAC and waiting-list spaces are occupied for this journey.');
         }
         b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
