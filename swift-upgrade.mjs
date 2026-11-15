@@ -56,6 +56,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_coaches(train_id TEXT NOT NULL,class_name TEXT NOT NULL,seats INTEGER NOT NULL,coaches INTEGER NOT NULL,PRIMARY KEY(train_id,class_name));
     CREATE TABLE IF NOT EXISTS swift_train_limits(train_id TEXT PRIMARY KEY,max_bookings INTEGER NOT NULL CHECK(max_bookings BETWEEN 1 AND 10000));
     CREATE TABLE IF NOT EXISTS swift_train_coach_plans(train_id TEXT PRIMARY KEY,plan_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS swift_demo_payments(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER);
+    CREATE TABLE IF NOT EXISTS swift_dm_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,pnr TEXT,user_id TEXT,kind TEXT,delivered INTEGER,detail TEXT,at TEXT);
+    CREATE INDEX IF NOT EXISTS idx_swift_dm_logs_at ON swift_dm_logs(id DESC);
   `);
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const isOpen=()=>db.prepare("SELECT value FROM swift_settings WHERE key='booking_open'").get()?.value==='1';
@@ -125,8 +128,111 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     fields:[{name:'PNR',value:`\`${clean(b.pnr)}\``,inline:true},{name:'Status',value:clean(b.status),inline:true},{name:'Train',value:`${clean(b.trainId)} • ${clean(b.trainName)}`},{name:'Journey',value:`${clean(b.from)} → ${clean(b.to)} | ${clean(b.date)}`},{name:'Class',value:clean(b.coach),inline:true},{name:'Allocated seat',value:b.status==='Confirmed'?`${clean(b.coachId||b.coach)} • ${b.seat} • ${clean(b.berthType||'Allocated')}`:'Awaiting staff',inline:true}],
     footer:{text:'Swift Rail • Roblox roleplay • No real payment'},timestamp:new Date().toISOString()
   });
-  async function discordPost(path,data){const resp=await fetch(API+path,{method:'POST',headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(10000)});if(!resp.ok)throw Error(`Discord HTTP ${resp.status}`);return resp.json();}
-  async function notify(b,kind){if(!env.DISCORD_BOT_TOKEN||!b?.userId)return false;try{const channel=await discordPost('/users/@me/channels',{recipient_id:b.userId});await discordPost(`/channels/${channel.id}/messages`,{embeds:[buildEmbed(b,kind)],allowed_mentions:{parse:[]}});return true;}catch(e){console.warn('Swift ticket DM:',e.message);return false;}}
+  // Discord delivery is best effort: a passenger can disable server-member DMs.
+  // Record each result so admins can distinguish Discord 50007 from a code error.
+  async function discordPost(path, data) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let resp;
+      try {
+        resp = await fetch(API + path, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(data),
+          signal: AbortSignal.timeout(12000)
+        });
+      } catch (e) {
+        if (attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
+          continue;
+        }
+        throw new Error('Discord connection timed out or failed');
+      }
+      if (resp.ok) return resp.json();
+      let detail = {};
+      try { detail = await resp.json(); } catch {}
+      const code = Number(detail.code || 0);
+      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+        const retryMs = Math.min(4000, Math.max(700, Number(detail.retry_after || 1) * 1000));
+        await new Promise(resolve => setTimeout(resolve, retryMs));
+        continue;
+      }
+      const message = code === 50007
+        ? 'Discord 50007: User has blocked DMs from this bot/server'
+        : `Discord HTTP ${resp.status}${code ? ' / ' + code : ''}: ${String(detail.message || 'Delivery rejected').slice(0, 100)}`;
+      throw new Error(message);
+    }
+    throw new Error('Discord DM retries exhausted');
+  }
+
+  async function deliverToUser(userId, embed) {
+    if (!env.DISCORD_BOT_TOKEN) throw Error('DISCORD_BOT_TOKEN is missing');
+    if (!/^\d{16,22}$/.test(String(userId))) throw Error('Invalid Discord user ID');
+    const channel = await discordPost('/users/@me/channels', {
+      recipient_id: String(userId)
+    });
+    await discordPost(`/channels/${channel.id}/messages`, {
+      embeds: [embed],
+      allowed_mentions: { parse: [] }
+    });
+  }
+
+  async function notify(b, kind) {
+    let delivered = false;
+    let detail = 'Delivered';
+    try {
+      if (!b?.userId) throw Error('Missing Discord account on ticket');
+      await deliverToUser(b.userId, buildEmbed(b, kind));
+      delivered = true;
+      console.log(`Swift Rail ticket DM delivered: ${kind} ${b.pnr}`);
+    } catch (e) {
+      detail = String(e.message || 'Unknown Discord error').slice(0, 220);
+      console.warn(`Swift Rail ticket DM FAILED: ${kind} ${b?.pnr || ''}: ${detail}`);
+    }
+    try {
+      db.prepare('INSERT INTO swift_dm_logs(pnr,user_id,kind,delivered,detail,at) VALUES(?,?,?,?,?,?)')
+        .run(String(b?.pnr || ''), String(b?.userId || ''), kind,
+          delivered ? 1 : 0, detail, new Date().toISOString());
+    } catch (e) {
+      console.warn('Swift Rail DM diagnostic log:', e.message);
+    }
+    return delivered;
+  }
+
+  const challengeSecret = crypto.createHash('sha256').update(
+    String(env.DISCORD_CLIENT_SECRET || env.DISCORD_BOT_TOKEN || env.DISCORD_PUBLIC_KEY || crypto.randomBytes(32).toString('hex'))
+  ).digest();
+  function sign(value) {
+    return crypto.createHmac('sha256', challengeSecret).update(value).digest('hex');
+  }
+  function captchaAnswer(nonce) {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const digest = crypto.createHmac('sha256', challengeSecret)
+      .update('captcha:' + nonce).digest();
+    return Array.from(digest.subarray(0, 6), b => alphabet[b % alphabet.length]).join('');
+  }
+  function captchaFor(userId) {
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const expires = Date.now() + 5 * 60 * 1000;
+    const signature = sign(`challenge:${nonce}:${expires}:${userId}`);
+    return {
+      captchaId: `${nonce}.${expires}.${signature}`,
+      captchaText: captchaAnswer(nonce),
+      expiresInSeconds: 300
+    };
+  }
+  function verifyCaptcha(captchaId, response, userId) {
+    const parts = String(captchaId || '').split('.');
+    if (parts.length !== 3) return false;
+    const [nonce, expires, signature] = parts;
+    if (!/^[a-f0-9]{24}$/.test(nonce) || !/^\d{13}$/.test(expires) || !/^[a-f0-9]{64}$/.test(signature)) return false;
+    if (Number(expires) < Date.now() || Number(expires) > Date.now() + 5 * 60 * 1000) return false;
+    const expected = sign(`challenge:${nonce}:${expires}:${userId}`);
+    return crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex')) &&
+      String(response || '').trim().toUpperCase() === captchaAnswer(nonce);
+  }
   function interaction(i){if(i.type!==2)return null;const sub=i.data?.options?.find(o=>o.type===1),name=i.data?.name;const answer=(embed,privateReply=false)=>({type:4,data:{embeds:[embed],flags:privateReply?64:0}});
     if((name==='swift'&&sub?.name==='status')||name==='ticket-status'){const open=isOpen();return answer({title:open?'🟢 Swift Rail Bookings Open':'🔴 Swift Rail Bookings Closed',description:open?'Booking requests require manual staff approval.':'Please wait for bookings to reopen.',color:open?0x16a34a:0xdc2626});}
     if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
@@ -149,6 +255,51 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(total<1||total>100)fail(400,'Select 1 to 100 reserved passenger coaches.');return out;
   }
   async function handle(req,res,p,url){
+    if (p === '/api/booking-captcha' && req.method === 'GET') {
+      const s = await auth(req);
+      return send(res, 200, captchaFor(s.user.id));
+    }
+    if (p === '/api/mock-payment' && req.method === 'POST') {
+      const s = await auth(req);
+      csrf(req, s);
+      const data = await body(req);
+      if (!['DEMO_UPI','DEMO_WALLET','DEMO_CARD'].includes(data.method))
+        fail(400, 'Select a demo payment method.');
+      if (!verifyCaptcha(data.captchaId, data.captchaAnswer, s.user.id))
+        fail(400, 'Incorrect or expired captcha. Go back to verification and refresh it.');
+      const token = crypto.randomBytes(32).toString('hex');
+      const hash = crypto.createHash('sha256').update(token).digest('hex');
+      db.prepare('INSERT INTO swift_demo_payments(token_hash,user_id,expires_at,used_at) VALUES(?,?,?,NULL)')
+        .run(hash, s.user.id, Date.now() + 10 * 60 * 1000);
+      return send(res, 200, {
+        paymentToken: token,
+        paymentStatus: 'SIMULATED_SUCCESS',
+        charged: false,
+        amount: 0,
+        message: 'Demo payment complete. No real transaction took place.'
+      });
+    }
+    if (p === '/api/admin/dm-diagnostics' && req.method === 'GET') {
+      await auth(req, true);
+      const rows = db.prepare('SELECT pnr,kind,delivered,detail,at FROM swift_dm_logs ORDER BY id DESC LIMIT 30').all();
+      return send(res, 200, { entries: rows });
+    }
+    if (p === '/api/admin/test-dm' && req.method === 'POST') {
+      const s = await auth(req, true);
+      csrf(req, s);
+      const example = {
+        userId: s.user.id, pnr: 'TEST', status: 'Pending',
+        trainId: 'TEST', trainName: 'Discord DM Diagnostic',
+        from: 'Swift Rail', to: 'Your Discord inbox', date: 'Test', coach: 'TEST'
+      };
+      const delivered = await notify(example, 'REQUESTED');
+      const latest = db.prepare('SELECT detail FROM swift_dm_logs ORDER BY id DESC LIMIT 1').get();
+      return send(res, 200, {
+        delivered,
+        message: delivered ? 'Test DM delivered to your Discord inbox.' : (latest?.detail || 'Discord DM failed.'),
+        hint: delivered ? '' : 'Enable Direct Messages from server members, check bot access and blocked-user settings.'
+      });
+    }
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
     if(p==='/api/catalog'&&req.method==='GET'){
       const source=getCatalog();const trains=source.trains.map(t=>({...t,classes:plan(t).map(p=>p.code)}));
@@ -164,16 +315,27 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!['GN','TQ','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
+      if (!integer(data.age,1,120)) fail(400,'Enter a valid passenger age (1–120).');
+      if (!['Male','Female','Other','Prefer not to say'].includes(data.gender)) fail(400,'Choose a valid gender option.');
+      if (!['Indian','Other','Prefer not to say'].includes(data.citizenship)) fail(400,'Choose a citizenship option.');
+      if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
+
       if(data.quota==='DP'){
         let staff=false;try{if(env.DISCORD_BOT_TOKEN&&env.DISCORD_GUILD_ID){const resp=await fetch(`${API}/guilds/${env.DISCORD_GUILD_ID}/members/${encodeURIComponent(s.user.id)}`,{headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`},signal:AbortSignal.timeout(10000)});if(resp.ok)staff=(await resp.json()).roles?.includes(env.DISCORD_STAFF_ROLE_ID)||false;}}catch{}
         if(!staff){try{await auth(req,true);staff=true;}catch{}}
         if(!staff)fail(403,'Duty Pass is staff-only.');
       }
       let b;db.exec('BEGIN IMMEDIATE');try{
+        const paymentHash = crypto.createHash('sha256').update(data.paymentToken).digest('hex');
+        const demoPayment = db.prepare('SELECT token_hash FROM swift_demo_payments WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL')
+          .get(paymentHash, s.user.id, Date.now());
+        if (!demoPayment) fail(409,'Demo payment verification expired or already used. Restart the booking flow.');
         if(count(t.id,data.date)>=limit(t.id))fail(409,'This train has reached its total booking limit for the date.');
         if(available(t,data.date,data.coach)<1)fail(409,'No available seats in this class.');
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
-        db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,'Pending',JSON.stringify(b));db.exec('COMMIT');
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),age:Number(data.age),gender:data.gender,citizenship:data.citizenship,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
+        db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,'Pending',JSON.stringify(b));
+        db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
+        db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
       void notify(b,'REQUESTED');return send(res,201,b);
     }
@@ -245,7 +407,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(kind==='trains'){db.prepare('DELETE FROM swift_train_limits').run();db.prepare('DELETE FROM swift_train_coach_plans').run();}audit(s,`Removed all ${kind}`);return send(res,200,{ok:true,kind});
     }
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
-    if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');await pdf(res,b);return true;}
+    if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(b.status!=='Confirmed')fail(403,'PDF tickets are available only after staff confirmation.');await pdf(res,b);return true;}
     const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
     if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);audit(s,`${b.status}: ${b.pnr}`);void notify(b,b.status==='Rejected'?'REJECTED':'CANCELLED');return send(res,200,b);}
     return false;
