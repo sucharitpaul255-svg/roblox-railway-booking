@@ -732,7 +732,62 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(total<1||total>100)fail(400,'Select 1 to 100 reserved passenger coaches.');return out;
   }
+  // Audit log username resolution is read-only. Existing database actor IDs
+  // remain unchanged; only the admin-facing response replaces IDs with names.
+  // Short caching and shared in-flight requests avoid repeated Discord calls.
+  const auditActorCache = new Map();
+  const auditActorInFlight = new Map();
+  async function auditActorUsername(actorId) {
+    const id = String(actorId ?? '').trim();
+    if (!/^\d{16,22}$/.test(id)) return id || 'Unknown';
+    const cached = auditActorCache.get(id);
+    if (cached && cached.until > Date.now()) return cached.name;
+    if (auditActorInFlight.has(id)) return auditActorInFlight.get(id);
+    const promise = (async () => {
+      let name = id;
+      let ttl = 60_000;
+      if (env.DISCORD_BOT_TOKEN) {
+        try {
+          const response = await fetch(`${API}/users/${encodeURIComponent(id)}`, {
+            headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` },
+            signal: AbortSignal.timeout(3500)
+          });
+          if (response.ok) {
+            const user = await response.json();
+            if (user && user.id === id && typeof user.username === 'string' && user.username.trim()) {
+              name = `@${user.username.trim()}`;
+              ttl = 6 * 60 * 60 * 1000;
+            }
+          }
+        } catch (_error) {
+          // Discord being temporarily unreachable must not break Audit Log.
+        }
+      }
+      if (auditActorCache.size >= 250) auditActorCache.clear();
+      auditActorCache.set(id, { name, until: Date.now() + ttl });
+      return name;
+    })();
+    auditActorInFlight.set(id, promise);
+    try { return await promise; }
+    finally { auditActorInFlight.delete(id); }
+  }
+
   async function handle(req,res,p,url){
+    // This route runs before server.mjs's original audit route. It preserves
+    // the existing response shape, authorization and audit history, while
+    // returning a readable username for the existing Admin Portal UI.
+    if (p === '/api/admin/audit' && req.method === 'GET') {
+      await auth(req, true);
+      const rows = db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 100').all();
+      const actors = [...new Set(rows.map(r => String(r.actor ?? '')))];
+      const resolved = await Promise.all(actors.map(async id => [id, await auditActorUsername(id)]));
+      const names = new Map(resolved);
+      return send(res, 200, rows.map(row => ({
+        ...row,
+        actorId: row.actor,
+        actor: names.get(String(row.actor ?? '')) || String(row.actor ?? 'Unknown')
+      })));
+    }
     const coverMatch=p.match(/^\/api\/destination-cover\/([a-f0-9]{64})$/);
     if(coverMatch && (req.method==='GET'||req.method==='HEAD')) {
       const photo=db.prepare('SELECT mime,content FROM swift_destination_photos WHERE digest=?').get(coverMatch[1]);
