@@ -121,85 +121,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
     return (specific?candidates.find(x=>x.pos.label.startsWith(specific)):null)||candidates[0]||null;
   }
-  const buildEmbed=(b,kind='UPDATED')=>({
-    title:`Swift Rail • ${({REQUESTED:'⏳ Request received',CONFIRMED:'✅ Ticket confirmed',REJECTED:'❌ Request rejected',CANCELLED:'🚫 Cancelled',UPDATED:'🎫 Ticket status'})[kind]||'Ticket status'}`,
-    color:({Pending:0xf59e0b,Confirmed:0x16a34a,Rejected:0xdc2626,Cancelled:0x64748b})[b.status]||0x173765,
-    description:b.status==='Pending'?'Your request awaits staff approval and coach/seat allocation.':b.status==='Confirmed'?'Your virtual ticket is confirmed.':b.status==='Rejected'?`Reason: ${clean(b.reason)}`:'Swift Rail virtual railway reservation.',
-    fields:[{name:'PNR',value:`\`${clean(b.pnr)}\``,inline:true},{name:'Status',value:clean(b.status),inline:true},{name:'Train',value:`${clean(b.trainId)} • ${clean(b.trainName)}`},{name:'Journey',value:`${clean(b.from)} → ${clean(b.to)} | ${clean(b.date)}`},{name:'Class',value:clean(b.coach),inline:true},{name:'Allocated seat',value:b.status==='Confirmed'?`${clean(b.coachId||b.coach)} • ${b.seat} • ${clean(b.berthType||'Allocated')}`:'Awaiting staff',inline:true}],
-    footer:{text:'Swift Rail • Roblox roleplay • No real payment'},timestamp:new Date().toISOString()
-  });
-  // Discord delivery is best effort: a passenger can disable server-member DMs.
-  // Record each result so admins can distinguish Discord 50007 from a code error.
-  async function discordPost(path, data) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let resp;
-      try {
-        resp = await fetch(API + path, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(data),
-          signal: AbortSignal.timeout(12000)
-        });
-      } catch (e) {
-        if (attempt < 2) {
-          await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
-          continue;
-        }
-        throw new Error('Discord connection timed out or failed');
-      }
-      if (resp.ok) return resp.json();
-      let detail = {};
-      try { detail = await resp.json(); } catch {}
-      const code = Number(detail.code || 0);
-      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
-        const retryMs = Math.min(4000, Math.max(700, Number(detail.retry_after || 1) * 1000));
-        await new Promise(resolve => setTimeout(resolve, retryMs));
-        continue;
-      }
-      const message = code === 50007
-        ? 'Discord 50007: User has blocked DMs from this bot/server'
-        : `Discord HTTP ${resp.status}${code ? ' / ' + code : ''}: ${String(detail.message || 'Delivery rejected').slice(0, 100)}`;
-      throw new Error(message);
-    }
-    throw new Error('Discord DM retries exhausted');
-  }
-
-  async function deliverToUser(userId, embed) {
-    if (!env.DISCORD_BOT_TOKEN) throw Error('DISCORD_BOT_TOKEN is missing');
-    if (!/^\d{16,22}$/.test(String(userId))) throw Error('Invalid Discord user ID');
-    const channel = await discordPost('/users/@me/channels', {
-      recipient_id: String(userId)
-    });
-    await discordPost(`/channels/${channel.id}/messages`, {
-      embeds: [embed],
-      allowed_mentions: { parse: [] }
-    });
-  }
-
-  async function notify(b, kind) {
-    let delivered = false;
-    let detail = 'Delivered';
-    try {
-      if (!b?.userId) throw Error('Missing Discord account on ticket');
-      await deliverToUser(b.userId, buildEmbed(b, kind));
-      delivered = true;
-      console.log(`Swift Rail ticket DM delivered: ${kind} ${b.pnr}`);
-    } catch (e) {
-      detail = String(e.message || 'Unknown Discord error').slice(0, 220);
-      console.warn(`Swift Rail ticket DM FAILED: ${kind} ${b?.pnr || ''}: ${detail}`);
-    }
-    try {
-      db.prepare('INSERT INTO swift_dm_logs(pnr,user_id,kind,delivered,detail,at) VALUES(?,?,?,?,?,?)')
-        .run(String(b?.pnr || ''), String(b?.userId || ''), kind,
-          delivered ? 1 : 0, detail, new Date().toISOString());
-    } catch (e) {
-      console.warn('Swift Rail DM diagnostic log:', e.message);
-    }
-    return delivered;
-  }
+  // DM delivery deliberately disabled by the owner. Old server code may still
+  // call upgrade.notify() for cancellations; keep the method as a no-op.
+  async function notify(_ticket, _event) { return false; }
 
   const challengeSecret = crypto.createHash('sha256').update(
     String(env.DISCORD_CLIENT_SECRET || env.DISCORD_BOT_TOKEN || env.DISCORD_PUBLIC_KEY || crypto.randomBytes(32).toString('hex'))
@@ -279,27 +203,41 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         message: 'Demo payment complete. No real transaction took place.'
       });
     }
-    if (p === '/api/admin/dm-diagnostics' && req.method === 'GET') {
+    // Retain legacy diagnostic paths as harmless, disabled responses.
+    if ((p === '/api/admin/test-dm' && req.method === 'POST') ||
+        (p === '/api/admin/dm-diagnostics' && req.method === 'GET')) {
       await auth(req, true);
-      const rows = db.prepare('SELECT pnr,kind,delivered,detail,at FROM swift_dm_logs ORDER BY id DESC LIMIT 30').all();
-      return send(res, 200, { entries: rows });
+      return send(res, 410, { error: 'Discord DM notifications are disabled.' });
     }
-    if (p === '/api/admin/test-dm' && req.method === 'POST') {
+
+    // Dedicated photo update: deliberately bypasses generic catalog schema
+    // validation, which can reject uploaded base64 image fields. It modifies
+    // only one destination image and keeps the rest of the catalog intact.
+    if (p === '/api/admin/destination-image' && req.method === 'PUT') {
       const s = await auth(req, true);
       csrf(req, s);
-      const example = {
-        userId: s.user.id, pnr: 'TEST', status: 'Pending',
-        trainId: 'TEST', trainName: 'Discord DM Diagnostic',
-        from: 'Swift Rail', to: 'Your Discord inbox', date: 'Test', coach: 'TEST'
-      };
-      const delivered = await notify(example, 'REQUESTED');
-      const latest = db.prepare('SELECT detail FROM swift_dm_logs ORDER BY id DESC LIMIT 1').get();
-      return send(res, 200, {
-        delivered,
-        message: delivered ? 'Test DM delivered to your Discord inbox.' : (latest?.detail || 'Discord DM failed.'),
-        hint: delivered ? '' : 'Enable Direct Messages from server members, check bot access and blocked-user settings.'
-      });
+      const data = await body(req);
+      const index = Number(data.index);
+      if (!Number.isInteger(index) || index < 0) fail(400, 'Invalid destination.');
+      const current = getCatalog();
+      if (!current.destinations[index]) fail(404, 'Destination not found. Reload Settings.');
+      if (data.expectedTitle !== current.destinations[index].title) {
+        fail(409, 'Destination changed. Reload Settings before saving.');
+      }
+      const value = String(data.image ?? '');
+      const httpsImage = /^https:\/\/[^\s<>"']{1,2000}$/.test(value);
+      const inlineImage = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value) && value.length <= 1100000;
+      if (value && !httpsImage && !inlineImage) {
+        fail(400, 'Use an HTTPS image URL or PNG/JPEG/WebP photo under 750 KB.');
+      }
+      const next = structuredClone(current);
+      next.destinations[index].image = value;
+      db.prepare('UPDATE catalog SET body=?, revision=revision+1 WHERE id=1')
+        .run(JSON.stringify(next));
+      audit(s, `Destination photo ${value ? 'saved' : 'removed'}: ${next.destinations[index].title}`);
+      return send(res, 200, { ok: true, catalog: getCatalog() });
     }
+
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
     if(p==='/api/catalog'&&req.method==='GET'){
       const source=getCatalog();const trains=source.trains.map(t=>({...t,classes:plan(t).map(p=>p.code)}));
@@ -337,7 +275,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
-      void notify(b,'REQUESTED');return send(res,201,b);
+      return send(res,201,b);
     }
     if(p==='/api/admin/train-limits'&&req.method==='GET'){await auth(req,true);return send(res,200,{limits:Object.fromEntries(getCatalog().trains.map(t=>[t.id,limit(t.id)]))});}
     if(p==='/api/admin/coach-plans'&&req.method==='GET'){await auth(req,true);return send(res,200,{plans:Object.fromEntries(getCatalog().trains.map(t=>[t.id,plan(t)]))});}
@@ -391,13 +329,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         else{b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);update(b);}
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
-      audit(s,`${b.status}: ${b.pnr}`);void notify(b,b.status==='Confirmed'?'CONFIRMED':'REJECTED');return send(res,200,b);
+      audit(s,`${b.status}: ${b.pnr}`);return send(res,200,b);
     }
     if(p==='/api/admin/auto-confirm'&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);if(data.confirm!=='AUTO CONFIRM PENDING')fail(400,'Type AUTO CONFIRM PENDING.');
       const rows=db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all();const confirmed=[],skipped=[];
       db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);if(count(b.trainId,b.date,['Confirmed'])>=limit(b.trainId)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
-      audit(s,`Auto-confirmed ${confirmed.length}`);for(const b of confirmed)void notify(b,'CONFIRMED');return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
+      audit(s,`Auto-confirmed ${confirmed.length}`);return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
     }
     const remove=p.match(/^\/api\/admin\/remove-all-(trains|stations|destinations|faqs)$/);
     if(remove&&req.method==='POST'){
@@ -409,7 +347,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
     if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(b.status!=='Confirmed')fail(403,'PDF tickets are available only after staff confirmation.');await pdf(res,b);return true;}
     const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
-    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);audit(s,`${b.status}: ${b.pnr}`);void notify(b,b.status==='Rejected'?'REJECTED':'CANCELLED');return send(res,200,b);}
+    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);audit(s,`${b.status}: ${b.pnr}`);return send(res,200,b);}
     return false;
   }
   return {isOpen,handle,interaction,notify};
