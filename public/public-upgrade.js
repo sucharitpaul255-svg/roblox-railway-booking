@@ -1775,8 +1775,39 @@
     const previous=window.showTicket;
     window.showTicket=function(ticket,fresh){
       const outcome=previous(ticket,fresh);
-      if(ticket?.status!=='Confirmed'){
+      if(!['Confirmed','Rejected'].includes(ticket?.status)){
         $('download')?.remove();
+      }
+      if(ticket?.status==='Rejected'){
+        const reason=String(ticket.reason||'').trim()||'Reason not recorded';
+        const title=document.querySelector('#modalContent h2');
+        if(title)title.textContent='Rejected booking';
+        const ticketBox=document.querySelector('#modalContent .ticket-box');
+        if(ticketBox){
+          ticketBox.querySelectorAll('.ticket-row').forEach(existing=>{
+            const cells=existing.querySelectorAll('span');
+            if(cells.length<2)return;
+            if(cells[0].textContent==='Coach / Seat')cells[1].textContent='Not allocated (rejected)';
+            if(cells[0].textContent==='Berth / Seat Type')cells[1].textContent='Not assigned (rejected)';
+          });
+          const row=el('div',undefined,'ticket-row sr-rejection-row');
+          row.style.cssText='background:#fff1ef;border-left:3px solid #b83a3a;padding:10px;border-radius:8px;align-items:start;';
+          const caption=el('span','Rejection Reason');
+          const explanation=el('span',reason);
+          explanation.style.cssText='font-weight:650;white-space:pre-wrap;overflow-wrap:anywhere;color:#992b31;text-align:right;';
+          row.append(caption,explanation);
+          ticketBox.append(row);
+        }
+        const toolbar=document.querySelector('#modalContent .ticket-actions');
+        if(toolbar && !$('download')){
+          const button=el('button','Download Rejection PDF ↓');
+          button.type='button';button.id='download';button.className='primary';
+          button.onclick=()=>{window.download(ticket).catch(error=>{
+            console.error('Rejected ticket PDF:',error);
+            alert(error?.message||'Could not download the rejection PDF.');
+          });};
+          toolbar.prepend(button);
+        }
       }
       if(ticket && ['RAC','Waitlisted'].includes(ticket.status)){
         const label=ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:
@@ -1807,13 +1838,51 @@
   }
   if(typeof window.download === 'function'){
     window.download=async function(ticket){
-      if(ticket?.status!=='Confirmed')throw Error('PDF is only available once staff confirms your ticket.');
+      if(!['Confirmed','Rejected'].includes(ticket?.status))throw Error('PDF is available only for confirmed or rejected bookings.');
       const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/pdf`,{credentials:'same-origin',cache:'no-store'});
-      if(!response.ok)throw Error('Could not download confirmed PDF ticket.');
-      if(!(response.headers.get('Content-Type')||'').includes('application/pdf'))throw Error('Server did not return a PDF.');
+      if(!response.ok){
+        let message='Could not download this ticket PDF.';
+        try{message=(await response.json()).error||message;}catch{}
+        throw Error(message);
+      }
+      if(!(response.headers.get('Content-Type')||'').toLowerCase().includes('application/pdf'))throw Error('Server did not return a PDF.');
       const url=URL.createObjectURL(await response.blob());
-      const a=el('a');a.href=url;a.download=`Swift-Rail-${ticket.pnr}.pdf`;
+      const a=el('a');a.href=url;
+      a.download=`Swift-Rail-${ticket.pnr}${ticket.status==='Rejected'?'-Rejected':''}.pdf`;
       document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    };
+  }
+
+  // Add rejection reasons to the My Tickets list without replacing the
+  // original booking list, navigation or staff-only Admin Portal implementation.
+  if(typeof window.myTickets==='function'){
+    const oldMyTickets=window.myTickets;
+    window.myTickets=async function(...args){
+      const result=await oldMyTickets.apply(this,args);
+      const content=$('modalContent');
+      if(!content || !/^My tickets$/i.test(content.querySelector('h2')?.textContent?.trim()||''))return result;
+      try{
+        const response=await fetch('/api/bookings',{credentials:'same-origin',cache:'no-store'});
+        if(!response.ok)return result;
+        const all=await response.json();
+        if(!Array.isArray(all))return result;
+        content.querySelectorAll('.saved-ticket').forEach((card,index)=>{
+          const ticket=all[index];
+          if(ticket?.status!=='Rejected')return;
+          const note=el('p',`Rejection reason: ${String(ticket.reason||'').trim()||'Reason not recorded'}`);
+          note.style.cssText='color:#992b31;background:#fff1ef;border-radius:7px;padding:8px 10px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;';
+          card.append(note);
+          const button=el('button','Download Rejection PDF ↓');
+          button.type='button';button.className='secondary';
+          button.style.marginTop='8px';
+          button.onclick=()=>{window.download(ticket).catch(error=>{
+            console.error('Rejected ticket PDF:',error);
+            alert(error?.message||'Could not download the rejection PDF.');
+          });};
+          card.append(button);
+        });
+      }catch(error){console.warn('My Tickets reason display:',error.message);}
+      return result;
     };
   }
 
