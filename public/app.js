@@ -34,7 +34,16 @@ function hints(){['from','to'].forEach(id=>{const s=catalog.stations.find(s=>s.n
 ['from','to'].forEach(id=>$(id).oninput=hints);$('swap').onclick=()=>{[$('from').value,$('to').value]=[$('to').value,$('from').value];hints()};
 function open(html,title='SWIFT RAIL'){const modal=$('modal');modal.classList.remove('admin-dialog');$('modalEyebrow').textContent=title;$('modalContent').innerHTML=html;if(!modal.open)modal.showModal()}
 $('closeModal').onclick=()=>$('modal').close();$('modal').addEventListener('click',e=>{if(e.target===$('modal')){const r=$('modal').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$('modal').close()}});
-function signIn(){if(online&&me.configured){location.href='/auth/discord';return}open('<h2>Connect your Discord.</h2><p>The Discord sign-in flow is included. The server owner needs to configure the Discord application and server ID before it can be used.</p><p>Run the included Node.js server and follow SETUP.md. Opening the HTML file or using GitHub Pages provides a visual preview only.</p>','DISCORD SETUP REQUIRED')}
+// Discord sign-in must never depend on the catalog or ticket API loading.
+// /auth/discord is the server's real OAuth entry point and performs its own
+// configuration checks, returning a meaningful error if OAuth is unavailable.
+function signIn(){
+  if(location.protocol==='file:'){
+    open('<h2>Discord sign-in requires the live Swift Rail website.</h2><p>Open the deployed website to sign in with Discord.</p>','DISCORD SIGN-IN');
+    return;
+  }
+  location.assign('/auth/discord');
+}
 $('loginButton').onclick=safe(async()=>{if(!me.user)return signIn();open('<h2>'+esc(me.user.displayName)+'</h2><p>Signed in as @'+esc(me.user.username)+'</p><button class="secondary" id="logout">Sign out</button>');$('logout').onclick=safe(async()=>{await api('/auth/logout','POST',{});location.reload()})});
 document.querySelectorAll('[data-view]').forEach(b=>b.onclick=safe(async()=>{if(b.dataset.view==='pnr')pnrForm();else if(b.dataset.view==='bookings')await myTickets();else $('from').focus()}));
 let searchSequence=0;
@@ -247,25 +256,29 @@ async function download(t){
 function saveBlob(value,name,type){const url=URL.createObjectURL(new Blob([value],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000)}
 // The portal UI never grants access. Every admin API call is independently authorized by the server.
 // Admin navigation: one server verification when entering, no extra catalog fetch on every tab.
+// Restore the latest V13.3 integrated Admin Portal. Do not open the legacy
+// adminHome() UI, which lacks newer booking, RAC/WL, journey-date, and export controls.
+async function launchLatestAdmin(){
+  if (!document.querySelector('#srv2-bar button')) {
+    await import('/public-upgrade.js?restore=13.3-rejected-pdf');
+  }
+  const launcher = document.querySelector('#srv2-bar button');
+  if (!launcher) throw Error('The latest Admin Portal did not load. Verify public/public-upgrade.js is deployed and refresh the page.');
+  launcher.click();
+}
 $('adminButton').onclick=safe(async()=>{
   if(!me.user)return signIn();
-  catalog=await api('/api/admin/catalog');
-  catalog.faqs??=structuredClone(SWIFT_DEFAULT.faqs);
-  adminHome('overview');
+  await launchLatestAdmin();
 });
 
-function openV2Admin(){
-  const old=$('modal');if(old?.open)old.close();
-  return import('/public-upgrade.js?sr-v2=2').then(()=>{
-    const b=[...document.querySelectorAll('#srv2-bar button')].find(el=>el.textContent.includes('Admin Centre'));
-    if(!b)throw Error('Admin Centre V2 loaded, but its launcher is missing. Check browser Console.');
-    b.click();
-  });
-}
-// Ensure the independent V2 controls load even if the server did not inject the script tag.
+// Old fallback links must also open the latest portal, never the old UI.
+function openV2Admin(){return launchLatestAdmin();}
+
+// Preload the same V13.3 frontend even if index.html has a stale/missing tag.
+// The integrated script is idempotent, so an additional script tag is harmless.
 if(location.protocol.startsWith('http')){
-  import('/public-upgrade.js?sr-v2=2').catch(error=>{
-    console.warn('Swift Rail V2 is not available:',error.message);
+  import('/public-upgrade.js?restore=13.3-rejected-pdf').catch(error=>{
+    console.warn('Latest Swift Rail Admin Portal failed to load:',error.message);
   });
 }
 
@@ -427,7 +440,30 @@ function cleanFooterBranding() {
 
 applyCatalog();
 cleanFooterBranding();
-(async()=>{if(location.protocol==='file:')return;try{catalog=await api('/api/catalog');me=await api('/api/me');online=true;applyCatalog();if(me.user){$('loginButton').textContent='@'+me.user.username;await loadTickets()}}catch{toast('Visual preview mode. Run the included server for Discord, booking and admin features.')}})();
+// Load identity separately from catalog and tickets. A catalog or ticket API
+// failure must not make a correctly configured Discord sign-in appear disabled.
+(async()=>{
+  if(location.protocol==='file:')return;
+  try{
+    me=await api('/api/me');
+    online=!!me.configured;
+    if(me.user)$('loginButton').textContent='@'+me.user.username;
+  }catch(error){
+    console.warn('Swift Rail identity initialization:',error);
+    // The Sign In button still goes straight to the real OAuth endpoint.
+  }
+  try{
+    catalog=await api('/api/catalog');
+    applyCatalog();
+  }catch(error){
+    console.warn('Swift Rail catalog initialization:',error);
+    toast('Unable to refresh the train catalog. Please reload the page.');
+  }
+  if(me.user){
+    try{await loadTickets();}
+    catch(error){console.warn('Swift Rail tickets initialization:',error);}
+  }
+})();
 if('IntersectionObserver'in window){const observer=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('visible');observer.unobserve(e.target)}}),{threshold:.08});document.querySelectorAll('.content-section,.why-section,.closing,.feature').forEach(el=>{el.classList.add('reveal');observer.observe(el)})}
 
 let scrollPending=false;window.addEventListener('scroll',()=>{if(scrollPending)return;scrollPending=true;requestAnimationFrame(()=>{const max=document.documentElement.scrollHeight-window.innerHeight;$('scrollProgress').style.transform='scaleX('+(max>0?Math.min(window.scrollY/max,1):0)+')';scrollPending=false})},{passive:true});
