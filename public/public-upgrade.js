@@ -1,1035 +1,751 @@
 
-// Swift Rail Admin Control Centre V2
-// Save as: public/public-upgrade.js
+// Swift Rail — Integrated Admin Portal
+// Complete replacement: public/public-upgrade.js
+
 (() => {
   'use strict';
 
-  if (window.__swiftRailV2Loaded) return;
-  window.__swiftRailV2Loaded = true;
+  if (window.__swiftIntegratedAdmin) return;
+  window.__swiftIntegratedAdmin = true;
 
-  const style = document.createElement('style');
+  const $ = id => document.getElementById(id);
 
-  style.textContent = `
-    #srv2-bar {
-      position:fixed;right:18px;bottom:18px;
-      z-index:2147482000;display:flex;gap:8px;
-      flex-wrap:wrap;justify-content:end;max-width:90vw
-    }
-    #srv2-bar button {
-      background:#12325d;color:#fff;border:0;
-      padding:11px 15px;border-radius:10px;
-      box-shadow:0 6px 22px #0019;cursor:pointer;
-      font:700 13px system-ui
-    }
-    #srv2-bar button.srv2-closed {background:#a9242a}
-    #srv2-bar button[hidden] {display:none}
-    #srv2-screen {
-      position:fixed;inset:0;z-index:2147483000;
-      background:#07182bc9;display:none;
-      align-items:center;justify-content:center;padding:14px
-    }
-    #srv2-screen.open {display:flex}
-    #srv2-modal {
-      background:#fff5ea;color:#162d50;border-radius:18px;
-      padding:22px;width:min(1000px,96vw);max-height:92vh;
-      overflow:auto;box-shadow:0 24px 80px #0007;
-      font:14px system-ui
-    }
-    #srv2-modal * {box-sizing:border-box}
-    .srv2-header {
-      display:flex;align-items:center;
-      justify-content:space-between;gap:12px;
-      flex-wrap:wrap;margin-bottom:16px
-    }
-    .srv2-header h2 {
-      font:bold 24px system-ui;margin:0;color:#17345b
-    }
-    .srv2-actions {
-      display:flex;gap:8px;flex-wrap:wrap;margin:10px 0
-    }
-    #srv2-modal button {
-      background:white;border:1px solid #d7c8b7;
-      color:#16355b;border-radius:9px;padding:9px 12px;
-      font:650 13px system-ui;cursor:pointer
-    }
-    #srv2-modal button:hover {filter:brightness(.97)}
-    #srv2-modal button.primary {
-      background:#173965;border-color:#173965;color:white
-    }
-    #srv2-modal button.danger {
-      background:#bd3828;border-color:#bd3828;color:white
-    }
-    #srv2-modal button:disabled {
-      cursor:not-allowed;opacity:.5
-    }
-    .srv2-card {
-      background:#ffe8d5;border:1px solid #e6bea0;
-      border-radius:12px;padding:13px;margin:10px 0
-    }
-    .srv2-note {
-      color:#596b83;font:13px system-ui;margin:9px 0
-    }
-    .srv2-error {
-      background:#ffebeb;color:#911e22;padding:12px;
-      margin:10px 0;border-radius:9px;white-space:pre-wrap
-    }
-    .srv2-good {
-      background:#e8f9ed;color:#11663c;padding:12px;
-      margin:10px 0;border-radius:9px
-    }
-    .srv2-grid {
-      display:grid;
-      grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
-      gap:12px
-    }
-    .srv2-field {
-      display:block;font:650 12px system-ui;margin:8px 0
-    }
-    .srv2-field input,
-    .srv2-field textarea,
-    .srv2-field select,
-    #srv2-modal select {
-      width:100%;display:block;border:1px solid #bcbec5;
-      border-radius:8px;padding:10px;background:white;
-      color:#17345b;font:14px system-ui;margin-top:5px
-    }
-    .srv2-field textarea {min-height:70px}
-    .srv2-seats {
-      display:grid;
-      grid-template-columns:repeat(8,minmax(32px,1fr));
-      gap:6px;margin:15px 0
-    }
-    #srv2-modal .srv2-seats button {
-      padding:9px 0;background:#e6f8ed;
-      border-color:#a2cabb;color:#145438
-    }
-    #srv2-modal .srv2-seats button[aria-pressed="true"] {
-      background:#1863a8;color:white
-    }
-    #srv2-modal .srv2-seats button:disabled {
-      background:#f0cbcb;color:#7c2525
-    }
-    @media(max-width:550px) {
-      #srv2-modal {padding:15px}
-      .srv2-seats {
-        grid-template-columns:repeat(6,minmax(30px,1fr))
-      }
-      .srv2-header h2 {font-size:19px}
-    }
-  `;
-
-  document.head.append(style);
-
-  const node = (tag, text, cls) => {
+  const el = (tag, text, cls = '') => {
     const n = document.createElement(tag);
     if (text !== undefined) n.textContent = String(text);
     if (cls) n.className = cls;
     return n;
   };
 
-  const control = (label, callback, cls = '') => {
-    const b = node('button', label, cls);
+  const css = el('style');
+  css.textContent = `
+    #srv2-bar {
+      display:none!important;
+    }
+    #sr-panel {
+      color:#193456;
+      font:14px system-ui,sans-serif;
+    }
+    #sr-panel * {
+      box-sizing:border-box;
+    }
+    #sr-panel .sr-layout {
+      display:grid;
+      grid-template-columns:175px minmax(0,1fr);
+      gap:18px;
+    }
+    #sr-panel .sr-nav {
+      display:flex;
+      flex-direction:column;
+      gap:7px;
+    }
+    #sr-panel button {
+      cursor:pointer;
+      border:1px solid #dbb89c;
+      padding:9px 12px;
+      border-radius:9px;
+      background:#fff1e3;
+      color:#193456;
+      font:600 13px system-ui;
+    }
+    #sr-panel button:disabled {
+      cursor:not-allowed;
+      opacity:.5;
+    }
+    #sr-panel button.selected,
+    #sr-panel button.primary {
+      background:#153965;
+      border-color:#153965;
+      color:#fff;
+    }
+    #sr-panel button.danger {
+      background:#ae2926;
+      border-color:#ae2926;
+      color:#fff;
+    }
+    #sr-panel .sr-nav button {
+      text-align:left;
+    }
+    #sr-panel .sr-card {
+      margin:10px 0;
+      border:1px solid #dfc6ad;
+      border-radius:12px;
+      background:#fff0df;
+      padding:13px;
+    }
+    #sr-panel .sr-actions {
+      display:flex;
+      gap:8px;
+      flex-wrap:wrap;
+      margin:12px 0;
+      align-items:center;
+    }
+    #sr-panel .sr-grid {
+      display:grid;
+      grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+      gap:10px;
+    }
+    #sr-panel .sr-field {
+      display:flex;
+      flex-direction:column;
+      gap:5px;
+      margin:8px 0;
+      font-size:12px;
+      font-weight:650;
+    }
+    #sr-panel .sr-field input,
+    #sr-panel .sr-field select,
+    #sr-panel .sr-field textarea {
+      width:100%;
+      min-width:0;
+      padding:10px;
+      border-radius:8px;
+      border:1px solid #c8a989;
+      background:#fffaf4;
+      color:#193456;
+      font:14px system-ui;
+    }
+    #sr-panel .sr-field input[type=checkbox] {
+      width:auto;
+    }
+    #sr-panel .sr-field textarea {
+      min-height:80px;
+    }
+    #sr-panel .sr-note {
+      color:#60738a;
+      font-size:12px;
+    }
+    #sr-panel .sr-error {
+      color:#961e22;
+      background:#ffe9e7;
+      padding:10px;
+      border-radius:8px;
+      margin:10px 0;
+    }
+    #sr-panel .sr-good {
+      color:#17633d;
+      background:#e6f9ed;
+      padding:10px;
+      border-radius:8px;
+      margin:10px 0;
+    }
+    #sr-panel .sr-seats {
+      display:grid;
+      grid-template-columns:repeat(8,minmax(30px,1fr));
+      gap:5px;
+      margin:12px 0;
+    }
+    #sr-panel .sr-seats button {
+      padding:10px 2px;
+      background:#e1f4e9;
+    }
+    #sr-panel .sr-seats button[aria-pressed=true] {
+      background:#1b66ac;
+      color:white;
+    }
+    #sr-panel .sr-seats button:disabled {
+      background:#f2cdcd;
+      color:#8e3131;
+    }
+    #sr-panel .sr-content {
+      min-width:0;
+    }
+    @media(max-width:700px) {
+      #sr-panel .sr-layout {
+        grid-template-columns:1fr;
+      }
+      #sr-panel .sr-nav {
+        flex-direction:row;
+        overflow-x:auto;
+      }
+      #sr-panel .sr-nav button {
+        white-space:nowrap;
+      }
+      #sr-panel .sr-seats {
+        grid-template-columns:repeat(6,minmax(28px,1fr));
+      }
+    }
+  `;
+  document.head.append(css);
+
+  let session = null;
+  let catalog = null;
+  let limits = {};
+  let activeTab = 'overview';
+  let version = 0;
+
+  function error(e) {
+    console.error('Swift Rail Admin:', e);
+
+    const target = $('sr-content');
+
+    if (target) {
+      target.prepend(
+        el('p', e?.message || String(e), 'sr-error')
+      );
+    }
+  }
+
+  const btn = (label, task, cls = '') => {
+    const b = el('button', label, cls);
     b.type = 'button';
 
-    b.addEventListener('click', () => {
-      Promise.resolve().then(callback).catch(showError);
-    });
+    b.addEventListener('click', () =>
+      Promise.resolve().then(task).catch(error)
+    );
 
     return b;
   };
 
-  const actionRow = (...buttons) => {
-    const r = node('div', undefined, 'srv2-actions');
-    r.append(...buttons);
+  const row = (...items) => {
+    const r = el('div', undefined, 'sr-actions');
+    r.append(...items);
     return r;
   };
 
-  const bar = node('div');
-  bar.id = 'srv2-bar';
+  const grid = (...items) => {
+    const g = el('div', undefined, 'sr-grid');
+    g.append(...items);
+    return g;
+  };
 
-  const screen = node('div');
-  screen.id = 'srv2-screen';
+  const field = (label, value = '', kind = 'text') => {
+    const wrapper = el('label', label, 'sr-field');
 
-  const modal = node('section');
-  modal.id = 'srv2-modal';
+    const input = el(
+      kind === 'textarea'
+        ? 'textarea'
+        : kind === 'select'
+          ? 'select'
+          : 'input'
+    );
 
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
-
-  screen.append(modal);
-  document.body.append(bar, screen);
-
-  function note(text, cls = 'srv2-note') {
-    const p = node('p', text, cls);
-    modal.append(p);
-    return p;
-  }
-
-  function close() {
-    screen.classList.remove('open');
-    modal.replaceChildren();
-  }
-
-  screen.addEventListener('click', e => {
-    if (e.target === screen) close();
-  });
-
-  document.addEventListener('keydown', e => {
-    if (
-      e.key === 'Escape' &&
-      screen.classList.contains('open')
-    ) {
-      close();
-    }
-  });
-
-  function page(title, back) {
-    modal.replaceChildren();
-
-    const head = node('div', undefined, 'srv2-header');
-    head.append(node('h2', title));
-
-    head.append(actionRow(
-      ...(back ? [control('← Back', back)] : []),
-      control('✕ Close', close)
-    ));
-
-    modal.append(head);
-    screen.classList.add('open');
-  }
-
-  function loading(title, back) {
-    page(title, back);
-    note('Loading…');
-  }
-
-  function showError(error) {
-    console.error('Swift Rail V2:', error);
-
-    if (!screen.classList.contains('open')) {
-      page('Swift Rail');
+    if (!['textarea', 'select'].includes(kind)) {
+      input.type = kind;
     }
 
-    note(error?.message || String(error), 'srv2-error');
-  }
-
-  async function api(url, options = {}) {
-    const res = await fetch(url, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      ...options
-    });
-
-    const raw = await res.text();
-    let data;
-
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      throw Error(
-        `Server returned HTTP ${res.status} instead of JSON.`
-      );
+    if (kind === 'checkbox') {
+      input.checked = !!value;
+    } else if (kind !== 'select') {
+      input.value = value ?? '';
     }
 
-    if (!res.ok) {
-      throw Error(data.error || `Request failed (${res.status}).`);
+    wrapper.append(input);
+    return { wrapper, input };
+  };
+
+  const selectField = (label, entries, chosen) => {
+    const f = field(label, '', 'select');
+
+    for (const item of entries) {
+      const o = el('option', item.label ?? item.value);
+      o.value = item.value;
+
+      if (String(item.value) === String(chosen)) {
+        o.selected = true;
+      }
+
+      f.input.append(o);
     }
 
-    return data;
-  }
+    return f;
+  };
 
-  let session = null;
-  let sessionTime = 0;
-  let sessionInflight = null;
+  const showMessage = (target, message, good = false) =>
+    target.prepend(
+      el('p', message, good ? 'sr-good' : 'sr-error')
+    );
 
-  async function me(force = false) {
-    if (
-      !force &&
-      session &&
-      Date.now() - sessionTime < 15000
-    ) {
-      return session;
-    }
-
-    if (sessionInflight) return sessionInflight;
-
-    sessionInflight = api('/api/me')
-      .then(data => {
-        session = data;
-        sessionTime = Date.now();
-        return data;
-      })
-      .finally(() => {
-        sessionInflight = null;
-      });
-
-    return sessionInflight;
-  }
-
-  async function requireAdmin() {
-    const data = await me();
-
-    if (!data.user) {
-      throw Error('Sign in with Discord first.');
-    }
-
-    if (!data.admin) {
-      throw Error(
-        'Administrator access not verified. Please sign in again or check Discord permissions.'
-      );
-    }
-
-    return data;
-  }
-
-  async function mutate(url, method, payload) {
-    const user = await requireAdmin();
-
-    return api(url, {
+  async function api(url, method = 'GET', data) {
+    const response = await fetch(url, {
       method,
+      cache: 'no-store',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
-        'X-CSRF-Token': user.csrf
+        'X-CSRF-Token': session?.csrf || ''
       },
-      body: JSON.stringify(payload)
+      body: data === undefined
+        ? undefined
+        : JSON.stringify(data)
     });
-  }
 
-  async function catalog() {
-    await requireAdmin();
-    return api('/api/admin/catalog');
-  }
+    let result;
 
-  async function saveCatalog(data) {
-    return mutate('/api/admin/catalog', 'PUT', data);
-  }
-
-  const statusButton = control(
-    'Booking Status',
-    statusPage
-  );
-
-  const ticketsButton = control(
-    '🎫 My PDF Tickets',
-    myTickets
-  );
-
-  const adminButton = control(
-    '⚙ Admin Centre V2',
-    home
-  );
-
-  ticketsButton.hidden = true;
-  adminButton.hidden = true;
-
-  bar.append(statusButton, ticketsButton, adminButton);
-
-  async function refreshStatus() {
     try {
-      const x = await api('/api/booking-status');
-
-      statusButton.textContent = x.open
-        ? '🟢 Booking OPEN'
-        : '🔴 Booking CLOSED';
-
-      statusButton.classList.toggle(
-        'srv2-closed',
-        !x.open
+      result = await response.json();
+    } catch {
+      throw Error(
+        `Server returned HTTP ${response.status} instead of JSON.`
       );
-    } catch {
-      statusButton.textContent = 'Booking status unavailable';
     }
+
+    if (!response.ok) {
+      throw Error(
+        result.error || `Request failed (${response.status}).`
+      );
+    }
+
+    return result;
   }
 
-  async function refreshUser() {
-    try {
-      const x = await me(true);
-      ticketsButton.hidden = !x.user;
-      adminButton.hidden = !x.user;
-    } catch {
-      ticketsButton.hidden = true;
-      adminButton.hidden = true;
-    }
+  async function refreshCatalog() {
+    const [nextCatalog, nextLimits] = await Promise.all([
+      api('/api/admin/catalog'),
+      api('/api/admin/train-limits')
+    ]);
+
+    catalog = nextCatalog;
+    limits = nextLimits.limits || {};
   }
 
-  async function home() {
-    loading('Swift Rail • Admin Control Centre V2');
-    await requireAdmin();
+  const stations = () =>
+    (catalog.stations || []).map(s => ({
+      value: s.name,
+      label: s.name
+    }));
 
-    page('Swift Rail • Admin Control Centre V2');
+  const coachNames = {
+    SL: 'Sleeper (SL)',
+    '3A': 'AC 3 Tier',
+    '2A': 'AC 2 Tier',
+    '1A': 'AC First Class',
+    CC: 'Chair Car',
+    EC: 'Executive Chair Car',
+    '2S': 'Second Sitting'
+  };
 
-    note(
-      'All booking requests remain Pending until staff approval or emergency auto-confirm.'
+  const clock = (dep, minutes) => {
+    const [h, m] = String(
+      dep || '00:00'
+    ).split(':').map(Number);
+
+    const total =
+      h * 60 + m + Number(minutes || 120);
+
+    return (
+      String(Math.floor(total / 60) % 24).padStart(2, '0') +
+      ':' +
+      String(total % 60).padStart(2, '0')
+    );
+  };
+
+  function shell() {
+    const modal = $('modal');
+
+    if (!modal || !$('modalContent')) {
+      throw Error(
+        'Original Admin Portal dialog was not found.'
+      );
+    }
+
+    $('modalEyebrow').textContent = 'ADMIN PORTAL';
+    modal.classList.add('admin-dialog');
+
+    const root = el('div');
+    root.id = 'sr-panel';
+
+    root.append(
+      el('h2', 'Swift Rail Control Centre')
     );
 
-    modal.append(actionRow(
-      control(
-        'Booking OPEN / CLOSED',
-        statusPage,
-        'primary'
-      ),
-      control(
-        'Pending Bookings',
-        pending,
-        'primary'
-      ),
-      control('All Bookings', allBookings),
-      control(
-        'Emergency Auto Confirm',
-        autoConfirm,
-        'danger'
-      )
-    ));
+    const layout = el('div', undefined, 'sr-layout');
 
-    modal.append(actionRow(
-      ...['trains', 'stations', 'destinations', 'faqs']
-        .map(kind =>
-          control(
-            kind[0].toUpperCase() + kind.slice(1),
-            () => collection(kind)
-          )
+    const nav = el('aside', undefined, 'sr-nav');
+    nav.id = 'sr-nav';
+
+    const content = el(
+      'section',
+      undefined,
+      'sr-content'
+    );
+
+    content.id = 'sr-content';
+
+    layout.append(nav, content);
+    root.append(layout);
+
+    $('modalContent').replaceChildren(root);
+
+    if (!modal.open) {
+      modal.showModal();
+    }
+  }
+
+  const tabs = [
+    ['overview', 'Overview'],
+    ['stations', 'Stations'],
+    ['trains', 'Trains'],
+    ['destinations', 'Destinations'],
+    ['faqs', 'FAQs'],
+    ['settings', 'Settings'],
+    ['bookings', 'All Bookings'],
+    ['pending', 'Pending Approvals'],
+    ['booking-status', 'Booking OPEN/CLOSED'],
+    ['auto-confirm', 'Emergency Auto Confirm'],
+    ['audit', 'Audit Log']
+  ];
+
+  function nav() {
+    const target = $('sr-nav');
+    if (!target) return;
+
+    target.replaceChildren(
+      ...tabs.map(([id, name]) =>
+        btn(
+          name,
+          () => changeTab(id),
+          id === activeTab ? 'selected' : ''
         )
-    ));
+      )
+    );
   }
 
-  async function statusPage() {
-    loading('Booking Status', home);
+  function page(title) {
+    const target = $('sr-content');
+    if (!target) return null;
 
-    const s = await api('/api/booking-status');
-    const user = await me();
-
-    page(
-      'Booking Status',
-      user.admin ? home : undefined
+    target.replaceChildren(
+      el('h3', title)
     );
 
-    note(
-      s.open
-        ? '🟢 Booking requests are OPEN. Staff approval is required.'
-        : '🔴 Booking requests are CLOSED. Wait for an official announcement.'
-    );
+    return target;
+  }
 
-    if (user.admin) {
-      modal.append(control(
-        s.open
-          ? 'Close Booking Requests'
-          : 'Open Booking Requests',
-        async () => {
-          await mutate(
-            '/api/admin/booking-status',
-            'PUT',
-            { open: !s.open }
+  async function launch() {
+    shell();
+    page('Verifying Discord administrator access…');
+
+    try {
+      session = await api('/api/me');
+
+      if (!session.user) {
+        throw Error('Sign in with Discord first.');
+      }
+
+      // Admin permissions are verified by the server.
+      await refreshCatalog();
+      await changeTab('overview');
+    } catch (e) {
+      error(e);
+    }
+  }
+
+  async function changeTab(id) {
+    activeTab = id;
+    const request = ++version;
+
+    nav();
+
+    try {
+      switch (id) {
+        case 'overview':
+          return overview();
+
+        case 'stations':
+        case 'trains':
+        case 'destinations':
+        case 'faqs':
+          return collection(id);
+
+        case 'settings':
+          return settings();
+
+        case 'bookings':
+          return await bookings(false, request);
+
+        case 'pending':
+          return await bookings(true, request);
+
+        case 'booking-status':
+          return await bookingStatus(request);
+
+        case 'auto-confirm':
+          return autoConfirm();
+
+        case 'audit':
+          return await audit(request);
+      }
+    } catch (e) {
+      if (request === version) error(e);
+    }
+  }
+
+  function overview() {
+    const out = page('Overview');
+
+    out.append(
+      grid(
+        ...[
+          ['Stations', catalog.stations?.length || 0],
+          ['Trains', catalog.trains?.length || 0],
+          ['Destinations', catalog.destinations?.length || 0]
+        ].map(([name, count]) => {
+          const card = el(
+            'div',
+            undefined,
+            'sr-card'
           );
 
-          await refreshStatus();
-          await statusPage();
-        },
-        s.open ? 'danger' : 'primary'
-      ));
-    }
-  }
+          card.append(
+            el('h3', count),
+            el('span', name)
+          );
 
-  async function myTickets() {
-    loading('My PDF Tickets');
-
-    const list = await api('/api/bookings');
-    page('My PDF Tickets');
-
-    if (!list.length) {
-      return note('You have no ticket requests yet.');
-    }
-
-    for (const t of list) {
-      const box = node('div', undefined, 'srv2-card');
-
-      box.append(
-        node(
-          'strong',
-          `${t.pnr} · ${t.trainName} · ${t.status}`
-        )
-      );
-
-      box.append(
-        node(
-          'p',
-          `${t.from} → ${t.to} · ${t.date}`,
-          'srv2-note'
-        )
-      );
-
-      box.append(control(
-        'Download PDF',
-        () => {
-          location.href =
-            `/api/bookings/${encodeURIComponent(t.pnr)}/pdf`;
-        },
-        'primary'
-      ));
-
-      modal.append(box);
-    }
-  }
-
-  async function pending() {
-    loading('Pending Booking Requests', home);
-
-    await requireAdmin();
-
-    const list = await api('/api/admin/pending');
-
-    page('Pending Booking Requests', home);
-
-    modal.append(actionRow(
-      control('Refresh', pending),
-      control(
-        'Emergency Auto Confirm',
-        autoConfirm,
-        'danger'
+          return card;
+        })
       )
-    ));
+    );
 
-    if (!list.length) {
-      return note('There are no pending bookings.');
-    }
+    out.append(
+      el(
+        'p',
+        'Manage website content, pending ticket approvals, train-wide booking quotas and staff seat assignment in one Admin Portal.',
+        'sr-note'
+      )
+    );
 
-    for (const t of list) {
-      const card = node('div', undefined, 'srv2-card');
-
-      card.append(
-        node('strong', `${t.pnr} • ${t.passenger}`)
-      );
-
-      card.append(
-        node(
-          'p',
-          `${t.trainName} · ${t.from} → ${t.to} · ${t.date} · ${t.coach}`,
-          'srv2-note'
-        )
-      );
-
-      card.append(actionRow(
-        control(
-          'Select Coach & Seat',
-          () => review(t.pnr),
+    out.append(
+      row(
+        btn(
+          'Pending Approvals',
+          () => changeTab('pending'),
           'primary'
         ),
-        control(
-          'Reject',
-          () => reject(t.pnr),
-          'danger'
-        )
-      ));
-
-      modal.append(card);
-    }
-  }
-
-  async function allBookings() {
-    loading('All Bookings', home);
-
-    await requireAdmin();
-
-    const list = await api('/api/admin/bookings');
-
-    page('All Bookings', home);
-
-    modal.append(
-      control(
-        'Pending Requests',
-        pending,
-        'primary'
-      )
-    );
-
-    if (!list.length) {
-      return note('No bookings yet.');
-    }
-
-    for (const t of list) {
-      const card = node('div', undefined, 'srv2-card');
-
-      card.append(
-        node(
-          'strong',
-          `${t.pnr} · ${t.status} · ${t.passenger}`
-        )
-      );
-
-      card.append(
-        node(
-          'p',
-          `${t.trainName} · ${t.date} · ${t.coach} · ${
-            t.seat ? `Seat ${t.seat}` : 'No seat allocated'
-          }`,
-          'srv2-note'
-        )
-      );
-
-      if (t.status === 'Pending') {
-        card.append(
-          control(
-            'Review Booking',
-            () => review(t.pnr)
-          )
-        );
-      }
-
-      modal.append(card);
-    }
-  }
-
-  async function review(pnr) {
-    loading('Seat Allocation', pending);
-
-    await requireAdmin();
-
-    const data = await api(
-      `/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`
-    );
-
-    page(`Allocate Seat • ${pnr}`, pending);
-
-    note(
-      `${data.className} · ${data.config.coaches} coaches · ${data.config.seats} seats per coach`
-    );
-
-    const select = node('select');
-
-    for (const coach of data.coaches) {
-      const option = node(
-        'option',
-        `Coach ${coach.number}`
-      );
-
-      option.value = coach.number;
-      select.append(option);
-    }
-
-    modal.append(select);
-
-    const grid = node(
-      'div',
-      undefined,
-      'srv2-seats'
-    );
-
-    modal.append(grid);
-
-    const chosen = note(
-      'Select an available seat.'
-    );
-
-    let chosenSeat = null;
-
-    function draw() {
-      chosenSeat = null;
-      grid.replaceChildren();
-
-      const coach = data.coaches.find(
-        c => c.number === Number(select.value)
-      );
-
-      if (!coach) return;
-
-      for (const seat of coach.seats) {
-        const b = control(
-          String(seat.number),
-          () => {
-            chosenSeat = seat.number;
-
-            for (const other of grid.children) {
-              other.setAttribute(
-                'aria-pressed',
-                other === b ? 'true' : 'false'
-              );
-            }
-
-            chosen.textContent =
-              `Coach ${coach.number}, Seat ${seat.number} selected`;
-          }
-        );
-
-        b.disabled = seat.taken;
-        b.title = seat.taken
-          ? 'Already taken'
-          : 'Available';
-
-        grid.append(b);
-      }
-    }
-
-    select.addEventListener('change', draw);
-    draw();
-
-    modal.append(actionRow(
-      control(
-        'Confirm Ticket',
-        async () => {
-          if (!chosenSeat) {
-            throw Error('Please select a seat first.');
-          }
-
-          await mutate(
-            `/api/admin/tickets/${pnr}/confirm`,
-            'POST',
-            {
-              coachNumber: Number(select.value),
-              seat: chosenSeat
-            }
-          );
-
-          await pending();
-        },
-        'primary'
-      ),
-      control(
-        'Reject Booking',
-        () => reject(pnr),
-        'danger'
-      )
-    ));
-  }
-
-  function reject(pnr) {
-    page(`Reject Booking • ${pnr}`, pending);
-
-    const label = node(
-      'label',
-      'Rejection reason',
-      'srv2-field'
-    );
-
-    const reason = node('textarea');
-    label.append(reason);
-    modal.append(label);
-
-    modal.append(control(
-      'Confirm Rejection',
-      async () => {
-        if (!confirm(`Reject booking ${pnr}?`)) return;
-
-        await mutate(
-          `/api/admin/tickets/${pnr}/reject`,
-          'POST',
-          {
-            reason:
-              reason.value.trim() || 'Rejected by staff'
-          }
-        );
-
-        await pending();
-      },
-      'danger'
-    ));
-  }
-
-  function autoConfirm() {
-    page('Emergency Auto Confirm', home);
-
-    note(
-      'Confirm every pending request with an available seat. Requests without seats will remain pending.'
-    );
-
-    modal.append(control(
-      'Auto Confirm All Pending',
-      async () => {
-        const confirmation = prompt(
-          'Type AUTO CONFIRM PENDING to proceed.'
-        );
-
-        if (confirmation !== 'AUTO CONFIRM PENDING') {
-          return;
-        }
-
-        const result = await mutate(
-          '/api/admin/auto-confirm',
-          'POST',
-          { confirm: confirmation }
-        );
-
-        page('Auto Confirm Results', home);
-
-        note(
-          `${result.confirmed} confirmed, ${result.skipped} still pending.`,
-          'srv2-good'
-        );
-      },
-      'danger'
-    ));
-  }
-
-  const itemLabel = v =>
-    v && typeof v === 'object'
-      ? [
-          v.id,
-          v.name,
-          v.title,
-          v.question
-        ].filter(Boolean).join(' • ') || '(unnamed)'
-      : String(v);
-
-  async function collection(kind) {
-    loading(`Manage ${kind}`, home);
-
-    const data = await catalog();
-
-    page(
-      `Manage ${kind[0].toUpperCase() + kind.slice(1)}`,
-      home
-    );
-
-    const list = data[kind];
-
-    if (!Array.isArray(list)) {
-      return note(
-        `Catalog does not contain ${kind}.`
-      );
-    }
-
-    note(`${list.length} entries`);
-
-    modal.append(actionRow(
-      control(
-        'Add New',
-        () => edit(kind, -1),
-        'primary'
-      ),
-      control(
-        `Remove ALL ${kind}`,
-        async () => {
-          const confirmation =
-            `REMOVE ALL ${kind.toUpperCase()}`;
-
-          if (
-            prompt(`Type ${confirmation} to continue.`) !==
-            confirmation
-          ) {
-            return;
-          }
-
-          await mutate(
-            `/api/admin/remove-all-${kind}`,
-            'POST',
-            { confirm: confirmation }
-          );
-
-          await collection(kind);
-        },
-        'danger'
-      )
-    ));
-
-    list.forEach((record, index) => {
-      const card = node(
-        'div',
-        undefined,
-        'srv2-card'
-      );
-
-      card.append(
-        node('strong', itemLabel(record))
-      );
-
-      if (kind === 'trains') {
-        card.append(
-          node(
-            'p',
-            `Default capacity: ${record.capacity} seats per class`,
-            'srv2-note'
-          )
-        );
-      }
-
-      card.append(actionRow(
-        control(
-          'Edit',
-          () => edit(kind, index)
+        btn(
+          'Manage Trains',
+          () => changeTab('trains')
         ),
-        control(
-          'Remove',
+        btn(
+          'Booking Status',
+          () => changeTab('booking-status')
+        )
+      )
+    );
+
+    out.append(
+      btn('Export Catalog Backup', () => {
+        const u = URL.createObjectURL(
+          new Blob(
+            [JSON.stringify(catalog, null, 2)],
+            { type: 'application/json' }
+          )
+        );
+
+        const a = el('a');
+        a.href = u;
+        a.download = 'SwiftRail-catalog.json';
+        a.click();
+
+        setTimeout(
+          () => URL.revokeObjectURL(u),
+          15000
+        );
+      })
+    );
+  }
+
+  function collection(kind) {
+    const out = page(`Manage ${kind}`);
+    const items = catalog[kind] || [];
+
+    out.append(
+      row(
+        btn(
+          'Add New',
+          () => editItem(kind, -1),
+          'primary'
+        ),
+        btn(
+          `Remove ALL ${kind}`,
           async () => {
+            const phrase =
+              `REMOVE ALL ${kind.toUpperCase()}`;
+
             if (
-              !confirm(`Remove ${itemLabel(record)}?`)
+              prompt(
+                `Type ${phrase} to remove every ${kind} entry:`
+              ) !== phrase
             ) {
               return;
             }
 
-            const latest = await catalog();
-            latest[kind].splice(index, 1);
+            await api(
+              `/api/admin/remove-all-${kind}`,
+              'POST',
+              { confirm: phrase }
+            );
 
-            await saveCatalog(latest);
-            await collection(kind);
+            await refreshCatalog();
+            collection(kind);
           },
           'danger'
-        ),
-        ...(
-          kind === 'trains'
-            ? [
-                control(
-                  'Coach Seats',
-                  () => seatConfig(record.id),
-                  'primary'
-                )
-              ]
-            : []
         )
-      ));
+      )
+    );
 
-      modal.append(card);
+    out.append(
+      el('p', `${items.length} entries`, 'sr-note')
+    );
+
+    items.forEach((item, index) => {
+      const card = el(
+        'div',
+        undefined,
+        'sr-card'
+      );
+
+      card.append(
+        el(
+          'strong',
+          item.name ||
+          item.title ||
+          item.question ||
+          item.id ||
+          'Item'
+        )
+      );
+
+      if (kind === 'trains') {
+        card.append(
+          el(
+            'p',
+            `${item.id} • ${item.from} → ${item.to} • ${item.departure}–${clock(item.departure, item.minutes)} • Max ${limits[item.id] ?? 10} bookings per date`,
+            'sr-note'
+          )
+        );
+      }
+
+      if (kind === 'stations') {
+        card.append(
+          el(
+            'p',
+            `${item.code} • ${item.fullName}`,
+            'sr-note'
+          )
+        );
+      }
+
+      card.append(
+        row(
+          btn(
+            'Edit',
+            () => editItem(kind, index)
+          ),
+          btn(
+            'Remove',
+            async () => {
+              if (
+                !confirm(
+                  `Remove ${item.name || item.title || item.question || 'this item'}?`
+                )
+              ) {
+                return;
+              }
+
+              const next = await api(
+                '/api/admin/catalog'
+              );
+
+              next[kind].splice(index, 1);
+
+              await api(
+                '/api/admin/catalog',
+                'PUT',
+                next
+              );
+
+              await refreshCatalog();
+              collection(kind);
+            },
+            'danger'
+          )
+        )
+      );
+
+      out.append(card);
     });
   }
 
-  function newRecord(kind, data) {
-    const sample = data[kind]?.[0];
-
-    if (sample !== undefined) {
-      const r = JSON.parse(JSON.stringify(sample));
-
-      if (r && typeof r === 'object') {
-        if ('id' in r) {
-          r.id = `NEW${String(Date.now()).slice(-7)}`;
-        }
-
-        if ('name' in r) {
-          r.name = 'New Entry';
-        }
-      }
-
-      return r;
-    }
-
+  function editItem(kind, index) {
     if (kind === 'trains') {
-      return {
-        id: `SR${String(Date.now()).slice(-5)}`,
-        name: 'New Service',
-        from: 'Origin',
-        to: 'Destination',
-        departure: '10:00',
-        minutes: 120,
-        classes: ['Sleeper (SL)'],
-        capacity: 72,
-        active: true
-      };
+      return trainEditor(index);
     }
 
-    if (kind === 'stations') {
-      return {
-        id: `ST${String(Date.now()).slice(-5)}`,
-        name: 'New Station'
-      };
-    }
+    const out = page(
+      `${index < 0 ? 'Add' : 'Edit'} ${kind.slice(0, -1)}`
+    );
 
-    if (kind === 'destinations') {
-      return {
-        title: 'New Destination',
-        description: 'Explore a destination'
-      };
-    }
-
-    return {
-      question: 'New Question',
-      answer: 'New Answer'
+    const defaults = {
+      stations: {
+        name: '',
+        code: '',
+        fullName: ''
+      },
+      destinations: {
+        title: '',
+        from: catalog.stations?.[0]?.name || '',
+        to: catalog.stations?.[1]?.name || '',
+        subtitle: '',
+        tag: '',
+        image: '',
+        style: 'coast'
+      },
+      faqs: {
+        question: '',
+        answer: ''
+      }
     };
-  }
 
-  function encodeValue(value) {
-    return value && typeof value === 'object'
-      ? JSON.stringify(value)
-      : String(value ?? '');
-  }
-
-  function parseValue(raw, sample) {
-    if (typeof sample === 'number') {
-      const value = Number(raw);
-
-      if (!Number.isFinite(value)) {
-        throw Error('Enter a valid number.');
-      }
-
-      return value;
-    }
-
-    if (sample && typeof sample === 'object') {
-      try {
-        return JSON.parse(raw);
-      } catch {
-        throw Error('Invalid JSON value.');
-      }
-    }
-
-    return String(raw).trim();
-  }
-
-  async function edit(kind, index) {
-    loading(
-      'Edit Entry',
-      () => collection(kind)
+    const original = structuredClone(
+      index < 0
+        ? defaults[kind]
+        : catalog[kind][index]
     );
 
-    const data = await catalog();
+    const fields = {};
+    const form = el('form');
 
-    const entry = index < 0
-      ? newRecord(kind, data)
-      : JSON.parse(JSON.stringify(data[kind][index]));
+    for (const [key, value] of Object.entries(original)) {
+      let f;
 
-    page(
-      `${index < 0 ? 'Add' : 'Edit'} ${kind.slice(0, -1)}`,
-      () => collection(kind)
-    );
-
-    const form = node('form');
-    const grid = node(
-      'div',
-      undefined,
-      'srv2-grid'
-    );
-
-    const fields = [];
-
-    const isObject =
-      entry &&
-      typeof entry === 'object' &&
-      !Array.isArray(entry);
-
-    const properties = isObject
-      ? Object.entries(entry)
-      : [['value', entry]];
-
-    for (const [key, initial] of properties) {
-      const label = node(
-        'label',
-        key === 'capacity'
-          ? 'Default seats per coach'
-          : key,
-        'srv2-field'
-      );
-
-      const input = node(
-        initial && typeof initial === 'object'
-          ? 'textarea'
-          : 'input'
-      );
-
-      if (typeof initial === 'boolean') {
-        input.type = 'checkbox';
-        input.checked = initial;
+      if (key === 'from' || key === 'to') {
+        f = selectField(
+          key === 'from'
+            ? 'Departure Station'
+            : 'Arrival Station',
+          stations(),
+          value
+        );
+      } else if (key === 'style') {
+        f = selectField(
+          'Card Style',
+          ['coast', 'desert', 'city', 'river'].map(
+            v => ({ value: v })
+          ),
+          value
+        );
       } else {
-        input.value = encodeValue(initial);
-
-        if (typeof initial === 'number') {
-          input.type = 'number';
-        }
+        f = field(
+          key,
+          value,
+          key === 'answer'
+            ? 'textarea'
+            : typeof value === 'number'
+              ? 'number'
+              : 'text'
+        );
       }
 
-      label.append(input);
-      grid.append(label);
+      fields[key] = f.input;
+      form.append(f.wrapper);
 
-      fields.push({ key, initial, input });
+      if (key === 'image') {
+        addImageUpload(form, f.input);
+      }
     }
 
-    form.append(grid);
-
-    const save = node(
+    const save = el(
       'button',
       'Save Changes',
       'primary'
@@ -1037,180 +753,797 @@
 
     save.type = 'submit';
 
-    form.append(actionRow(
-      save,
-      control(
-        'Cancel',
-        () => collection(kind)
+    form.append(
+      row(
+        save,
+        btn('Back', () => changeTab(kind))
       )
-    ));
+    );
 
-    form.addEventListener('submit', e => {
-      e.preventDefault();
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
 
       if (save.disabled) return;
       save.disabled = true;
 
-      (async () => {
-        const updated = isObject ? {} : null;
-        let scalar;
+      try {
+        const updated = structuredClone(original);
 
-        for (const f of fields) {
-          const value =
-            typeof f.initial === 'boolean'
-              ? f.input.checked
-              : parseValue(
-                  f.input.value,
-                  f.initial
-                );
-
-          if (updated) {
-            updated[f.key] = value;
-          } else {
-            scalar = value;
-          }
+        for (const [key, input] of Object.entries(fields)) {
+          updated[key] =
+            typeof original[key] === 'number'
+              ? Number(input.value)
+              : input.value.trim();
         }
 
-        const latest = await catalog();
+        const next = await api(
+          '/api/admin/catalog'
+        );
 
         if (index < 0) {
-          latest[kind].push(updated ?? scalar);
+          next[kind].push(updated);
         } else {
-          latest[kind][index] = updated ?? scalar;
+          next[kind][index] = updated;
         }
 
-        await saveCatalog(latest);
-        await collection(kind);
-      })()
-        .catch(showError)
-        .finally(() => {
-          save.disabled = false;
-        });
+        await api(
+          '/api/admin/catalog',
+          'PUT',
+          next
+        );
+
+        await refreshCatalog();
+        collection(kind);
+      } catch (e) {
+        error(e);
+      } finally {
+        save.disabled = false;
+      }
     });
 
-    modal.append(form);
+    out.append(form);
   }
 
-  async function seatConfig(trainId) {
-    loading(
-      'Configure Coach Seats',
-      () => collection('trains')
+  function addImageUpload(form, target) {
+    const upload = field(
+      'Upload image (PNG/JPEG/WebP, max 750 KB)',
+      '',
+      'file'
     );
 
-    const data = await api(
-      `/api/admin/seat-config?trainId=${encodeURIComponent(trainId)}`
+    upload.input.accept =
+      'image/png,image/jpeg,image/webp';
+
+    upload.input.addEventListener('change', () => {
+      const file = upload.input.files?.[0];
+
+      if (!file) return;
+
+      if (
+        !['image/png', 'image/jpeg', 'image/webp'].includes(file.type) ||
+        file.size > 750000
+      ) {
+        return error(
+          Error('Choose PNG/JPEG/WebP below 750 KB.')
+        );
+      }
+
+      const reader = new FileReader();
+
+      reader.onload = () => {
+        target.value = reader.result;
+      };
+
+      reader.readAsDataURL(file);
+    });
+
+    form.append(upload.wrapper);
+  }
+
+  function trainEditor(index) {
+    const existing =
+      index < 0 ? null : catalog.trains[index];
+
+    const initial = existing || {
+      id: '',
+      name: '',
+      from: catalog.stations?.[0]?.name || '',
+      to: catalog.stations?.[1]?.name || '',
+      departure: '09:00',
+      minutes: 120,
+      capacity: 72,
+      classes: ['SL'],
+      active: true
+    };
+
+    const out = page(
+      index < 0 ? 'Add Train' : 'Edit Train'
     );
 
+    const form = el('form');
+
+    const id = field('Train ID', initial.id);
+    const name = field('Train Name', initial.name);
+
+    id.input.required = true;
+    name.input.required = true;
+
+    if (existing) {
+      id.input.readOnly = true;
+    }
+
+    const from = selectField(
+      'Departure Station',
+      stations(),
+      initial.from
+    );
+
+    const to = selectField(
+      'Arrival Station',
+      stations(),
+      initial.to
+    );
+
+    const departure = field(
+      'Departure Time',
+      initial.departure,
+      'time'
+    );
+
+    const arrival = field(
+      'Arrival Time',
+      clock(initial.departure, initial.minutes),
+      'time'
+    );
+
+    departure.input.required = true;
+    arrival.input.required = true;
+
+    const max = field(
+      'Total Bookings Per Train (per journey date)',
+      limits[initial.id] ?? 10,
+      'number'
+    );
+
+    max.input.min = '1';
+    max.input.max = '10000';
+    max.input.required = true;
+
+    const active = selectField(
+      'Service Active',
+      [
+        { value: 'true', label: 'Yes' },
+        { value: 'false', label: 'No' }
+      ],
+      String(!!initial.active)
+    );
+
+    form.append(
+      grid(
+        id.wrapper,
+        name.wrapper,
+        from.wrapper,
+        to.wrapper,
+        departure.wrapper,
+        arrival.wrapper,
+        max.wrapper,
+        active.wrapper
+      )
+    );
+
+    const classCard = el(
+      'div',
+      undefined,
+      'sr-card'
+    );
+
+    classCard.append(
+      el('strong', 'Travel Classes')
+    );
+
+    const classControls = {};
+
+    for (const [code, label] of Object.entries(coachNames)) {
+      const c = field(
+        label,
+        initial.classes.includes(code),
+        'checkbox'
+      );
+
+      c.wrapper.style.display = 'inline-flex';
+      c.wrapper.style.marginRight = '16px';
+
+      classControls[code] = c.input;
+      classCard.append(c.wrapper);
+    }
+
+    form.append(
+      classCard,
+      el(
+        'p',
+        'Total Bookings applies to the entire train, across all classes, for one journey date. Physical seats are used only when staff assigns a coach and seat.',
+        'sr-note'
+      )
+    );
+
+    const save = el(
+      'button',
+      'Save Train',
+      'primary'
+    );
+
+    save.type = 'submit';
+
+    form.append(
+      row(
+        save,
+        btn('Back', () => changeTab('trains'))
+      )
+    );
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+
+      if (save.disabled) return;
+      save.disabled = true;
+
+      try {
+        const selected = Object.entries(classControls)
+          .filter(([, x]) => x.checked)
+          .map(([k]) => k);
+
+        if (!selected.length) {
+          throw Error(
+            'Select at least one travel class.'
+          );
+        }
+
+        if (
+          !from.input.value ||
+          !to.input.value ||
+          from.input.value === to.input.value
+        ) {
+          throw Error(
+            'Select two different stations.'
+          );
+        }
+
+        if (departure.input.value === arrival.input.value) {
+          throw Error(
+            'Departure and arrival cannot be the same time.'
+          );
+        }
+
+        const quota = Number(max.input.value);
+
+        if (
+          !Number.isInteger(quota) ||
+          quota < 1 ||
+          quota > 10000
+        ) {
+          throw Error(
+            'Total Bookings must be between 1 and 10,000.'
+          );
+        }
+
+        const next = {
+          ...initial,
+          id: id.input.value.trim(),
+          name: name.input.value.trim(),
+          from: from.input.value,
+          to: to.input.value,
+          departure: departure.input.value,
+          classes: selected,
+          active: active.input.value === 'true'
+        };
+
+        const result = await api(
+          '/api/admin/train-with-limit',
+          'PUT',
+          {
+            train: next,
+            originalId: existing?.id || null,
+            arrival: arrival.input.value,
+            maxBookings: quota,
+            revision: catalog.revision
+          }
+        );
+
+        catalog = result.catalog;
+        limits[next.id] = quota;
+
+        collection('trains');
+      } catch (e) {
+        error(e);
+      } finally {
+        save.disabled = false;
+      }
+    });
+
+    out.append(form);
+  }
+
+  function settings() {
+    const out = page('Website Settings');
+    const form = el('form');
+    const controls = {};
+
+    for (
+      const [key, value] of Object.entries(catalog.settings || {})
+    ) {
+      const f = field(
+        key,
+        value,
+        ['description', 'footerText'].includes(key)
+          ? 'textarea'
+          : 'text'
+      );
+
+      controls[key] = f.input;
+      form.append(f.wrapper);
+
+      if (key === 'heroImage' || key === 'logoImage') {
+        addImageUpload(form, f.input);
+      }
+    }
+
+    const save = el(
+      'button',
+      'Save Changes',
+      'primary'
+    );
+
+    save.type = 'submit';
+
+    form.append(
+      row(
+        save,
+        btn('Back', () => changeTab('overview'))
+      )
+    );
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+
+      if (save.disabled) return;
+      save.disabled = true;
+
+      try {
+        const next = await api(
+          '/api/admin/catalog'
+        );
+
+        for (const [key, input] of Object.entries(controls)) {
+          next.settings[key] = input.value;
+        }
+
+        await api(
+          '/api/admin/catalog',
+          'PUT',
+          next
+        );
+
+        await refreshCatalog();
+
+        const target = page('Settings Saved');
+
+        target.append(
+          el(
+            'p',
+            'Settings saved successfully. Refresh the website to see the updated design.',
+            'sr-good'
+          ),
+          btn(
+            'Back to Settings',
+            () => changeTab('settings')
+          ),
+          btn(
+            'Overview',
+            () => changeTab('overview')
+          )
+        );
+      } catch (e) {
+        error(e);
+      } finally {
+        save.disabled = false;
+      }
+    });
+
+    out.append(form);
+  }
+
+  async function bookings(pending, request) {
     page(
-      `Coach Capacity • ${trainId}`,
-      () => collection('trains')
+      pending ? 'Pending Approvals' : 'All Bookings'
+    ).append(
+      el('p', 'Loading bookings…', 'sr-note')
     );
 
-    note(
-      'Configure capacity for your Roblox rolling stock. The app prevents reducing capacity below already assigned seats.'
+    const list = await api(
+      pending
+        ? '/api/admin/pending'
+        : '/api/admin/bookings'
     );
 
-    for (const entry of data.classes) {
-      const card = node(
+    if (request !== version) return;
+
+    const out = page(
+      pending ? 'Pending Approvals' : 'All Bookings'
+    );
+
+    out.append(
+      row(
+        btn(
+          'Refresh',
+          () => changeTab(pending ? 'pending' : 'bookings')
+        ),
+        btn(
+          'Emergency Auto Confirm',
+          () => changeTab('auto-confirm'),
+          'danger'
+        )
+      )
+    );
+
+    if (!list.length) {
+      out.append(
+        el('p', 'No bookings found.', 'sr-note')
+      );
+      return;
+    }
+
+    for (const b of list) {
+      const card = el(
         'div',
         undefined,
-        'srv2-card'
+        'sr-card'
       );
 
       card.append(
-        node('strong', entry.name)
-      );
-
-      const form = node('form');
-      const grid = node(
-        'div',
-        undefined,
-        'srv2-grid'
-      );
-
-      const makeNumber = (
-        labelText,
-        value,
-        min,
-        max
-      ) => {
-        const label = node(
-          'label',
-          labelText,
-          'srv2-field'
-        );
-
-        const input = node('input');
-
-        input.type = 'number';
-        input.min = String(min);
-        input.max = String(max);
-        input.value = String(value);
-        input.required = true;
-
-        label.append(input);
-        grid.append(label);
-
-        return input;
-      };
-
-      const seats = makeNumber(
-        'Seats per coach',
-        entry.seats,
-        1,
-        150
-      );
-
-      const coaches = makeNumber(
-        'Number of coaches',
-        entry.coaches,
-        1,
-        30
-      );
-
-      form.append(grid);
-
-      const save = node(
-        'button',
-        'Save Coach Capacity',
-        'primary'
-      );
-
-      save.type = 'submit';
-      form.append(save);
-
-      form.addEventListener('submit', e => {
-        e.preventDefault();
-
-        if (save.disabled) return;
-        save.disabled = true;
-
-        mutate(
-          '/api/admin/seat-config',
-          'PUT',
-          {
-            trainId,
-            className: entry.name,
-            seats: Number(seats.value),
-            coaches: Number(coaches.value)
-          }
+        el(
+          'strong',
+          `${b.pnr} • ${b.passenger} • ${b.status}`
+        ),
+        el(
+          'p',
+          `${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,
+          'sr-note'
         )
-          .then(() => seatConfig(trainId))
-          .catch(showError)
-          .finally(() => {
-            save.disabled = false;
-          });
-      });
+      );
 
-      card.append(form);
-      modal.append(card);
+      if (b.status === 'Pending') {
+        card.append(
+          row(
+            btn(
+              'Select Seat / Confirm',
+              () => allocate(b.pnr),
+              'primary'
+            ),
+            btn(
+              'Reject',
+              () => rejectBooking(b.pnr),
+              'danger'
+            )
+          )
+        );
+      }
+
+      if (b.status === 'Confirmed') {
+        card.append(
+          el(
+            'p',
+            `Coach ${b.coachNumber || 1}, Seat ${b.seat}`,
+            'sr-note'
+          )
+        );
+      }
+
+      out.append(card);
     }
   }
 
-  void refreshStatus();
-  void refreshUser();
+  async function allocate(pnr) {
+    const request = ++version;
 
-  setInterval(() => {
-    void refreshStatus();
-  }, 60000);
+    page(`Seat Allocation • ${pnr}`).append(
+      el('p', 'Loading seat map…', 'sr-note')
+    );
+
+    const data = await api(
+      `/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`
+    );
+
+    if (request !== version) return;
+
+    const out = page(
+      `Seat Allocation • ${pnr}`
+    );
+
+    out.append(
+      el(
+        'p',
+        `${data.className}: ${data.config.coaches} coaches, ${data.config.seats} seats per coach (physical seat map). Train-wide booking limit is enforced separately.`,
+        'sr-note'
+      )
+    );
+
+    const chooser = selectField(
+      'Select Coach',
+      data.coaches.map(c => ({
+        value: c.number,
+        label: `Coach ${c.number}`
+      })),
+      1
+    );
+
+    out.append(chooser.wrapper);
+
+    const seats = el(
+      'div',
+      undefined,
+      'sr-seats'
+    );
+
+    const selection = el(
+      'p',
+      'Select an available seat.',
+      'sr-note'
+    );
+
+    out.append(seats, selection);
+
+    let picked = null;
+
+    const draw = () => {
+      picked = null;
+      seats.replaceChildren();
+
+      const coach = data.coaches.find(
+        c => c.number === Number(chooser.input.value)
+      );
+
+      if (!coach) return;
+
+      for (const seat of coach.seats) {
+        const b = btn(
+          seat.number,
+          () => {
+            picked = seat.number;
+
+            seats.querySelectorAll('button').forEach(x =>
+              x.setAttribute(
+                'aria-pressed',
+                String(x === b)
+              )
+            );
+
+            selection.textContent =
+              `Coach ${coach.number}, Seat ${picked} selected`;
+          }
+        );
+
+        b.disabled = seat.taken;
+        seats.append(b);
+      }
+    };
+
+    chooser.input.addEventListener('change', draw);
+    draw();
+
+    out.append(
+      row(
+        btn(
+          'Confirm Ticket',
+          async () => {
+            if (!picked) {
+              throw Error(
+                'Select an available seat first.'
+              );
+            }
+
+            await api(
+              `/api/admin/tickets/${pnr}/confirm`,
+              'POST',
+              {
+                coachNumber: Number(chooser.input.value),
+                seat: picked
+              }
+            );
+
+            await changeTab('pending');
+          },
+          'primary'
+        ),
+        btn(
+          'Reject',
+          () => rejectBooking(pnr),
+          'danger'
+        ),
+        btn(
+          'Back',
+          () => changeTab('pending')
+        )
+      )
+    );
+  }
+
+  function rejectBooking(pnr) {
+    const out = page(
+      `Reject Booking • ${pnr}`
+    );
+
+    const reason = field(
+      'Reason',
+      'Rejected by Swift Rail staff',
+      'textarea'
+    );
+
+    out.append(
+      reason.wrapper,
+      row(
+        btn(
+          'Confirm Rejection',
+          async () => {
+            if (!confirm(`Reject booking ${pnr}?`)) {
+              return;
+            }
+
+            await api(
+              `/api/admin/tickets/${pnr}/reject`,
+              'POST',
+              { reason: reason.input.value.trim() }
+            );
+
+            await changeTab('pending');
+          },
+          'danger'
+        ),
+        btn(
+          'Back',
+          () => changeTab('pending')
+        )
+      )
+    );
+  }
+
+  async function bookingStatus(request) {
+    page('Booking OPEN/CLOSED').append(
+      el('p', 'Loading…', 'sr-note')
+    );
+
+    const s = await api('/api/booking-status');
+
+    if (request !== version) return;
+
+    const out = page('Booking OPEN/CLOSED');
+
+    out.append(
+      el(
+        'p',
+        s.open ? '🟢 Booking OPEN' : '🔴 Booking CLOSED',
+        s.open ? 'sr-good' : 'sr-error'
+      )
+    );
+
+    out.append(
+      btn(
+        s.open ? 'Close Bookings' : 'Open Bookings',
+        async () => {
+          await api(
+            '/api/admin/booking-status',
+            'PUT',
+            { open: !s.open }
+          );
+
+          await changeTab('booking-status');
+        },
+        s.open ? 'danger' : 'primary'
+      )
+    );
+  }
+
+  function autoConfirm() {
+    const out = page(
+      'Emergency Auto Confirm'
+    );
+
+    out.append(
+      el(
+        'p',
+        'This confirms all pending bookings that still have physical seats, while respecting each train’s maximum booking quota.',
+        'sr-note'
+      )
+    );
+
+    out.append(
+      btn(
+        'Auto Confirm All Pending',
+        async () => {
+          if (
+            prompt('Type AUTO CONFIRM PENDING') !==
+            'AUTO CONFIRM PENDING'
+          ) {
+            return;
+          }
+
+          const r = await api(
+            '/api/admin/auto-confirm',
+            'POST',
+            { confirm: 'AUTO CONFIRM PENDING' }
+          );
+
+          const target = page('Auto Confirm Results');
+
+          target.append(
+            el(
+              'p',
+              `${r.confirmed} confirmed • ${r.skipped} skipped`,
+              'sr-good'
+            ),
+            btn(
+              'View Pending',
+              () => changeTab('pending')
+            )
+          );
+        },
+        'danger'
+      )
+    );
+  }
+
+  async function audit(request) {
+    page('Audit Log').append(
+      el('p', 'Loading…', 'sr-note')
+    );
+
+    const rows = await api('/api/admin/audit');
+
+    if (request !== version) return;
+
+    const out = page('Audit Log');
+
+    for (const r of rows) {
+      const card = el(
+        'div',
+        undefined,
+        'sr-card'
+      );
+
+      card.append(
+        el('strong', r.action),
+        el(
+          'p',
+          `${r.at} • Actor ${r.actor}`,
+          'sr-note'
+        )
+      );
+
+      out.append(card);
+    }
+  }
+
+  // Open the integrated portal with the existing Admin button.
+  const adminButton = $('adminButton');
+
+  if (adminButton) {
+    adminButton.addEventListener(
+      'click',
+      event => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        void launch();
+      },
+      true
+    );
+  }
+
+  // Compatibility with the previous app.js V2 link.
+  const hiddenBar = el('div');
+  hiddenBar.id = 'srv2-bar';
+
+  hiddenBar.append(
+    btn('Admin Centre V2', launch)
+  );
+
+  document.body.append(hiddenBar);
 })();
