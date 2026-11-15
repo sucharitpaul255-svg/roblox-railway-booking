@@ -471,6 +471,118 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       res.end(req.method==='HEAD' ? undefined : photo.content);
       return true;
     }
+    // V10: Manage individual stations without the legacy catalog-wide minimum
+    // of two stations. Editing keeps train and destination references coherent.
+    if(p==='/api/admin/station' && (req.method==='PUT'||req.method==='DELETE')) {
+      const admin=await auth(req,true);csrf(req,admin);
+      const payload=await body(req),current=getCatalog();
+      if(Number(payload.revision)!==Number(current.revision)) fail(409,'Catalog changed. Reload Admin Portal before saving.');
+      const stations=Array.isArray(current.stations)?current.stations:[];
+      if(req.method==='DELETE') {
+        const code=String(payload.code||'').trim().toUpperCase();
+        if(!stations.some(st=>String(st.code||'').toUpperCase()===code))fail(404,'Station not found.');
+        const next={...current,stations:stations.filter(st=>String(st.code||'').toUpperCase()!==code)};
+        db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(next));
+        audit(admin,`Removed station ${code}`);
+        return send(res,200,{ok:true,catalog:getCatalog()});
+      }
+      const fullName=String(payload.fullName||'').trim().replace(/\s+/g,' ');
+      const code=String(payload.code||'').trim().toUpperCase();
+      const originalCode=String(payload.originalCode||'').trim().toUpperCase();
+      if(fullName.length<2 || fullName.length>100 || !/^[\p{L}\p{M}\p{N} .()'&\-/]+$/u.test(fullName))
+        fail(400,'Enter a valid station full name (2–100 characters).');
+      if(!/^[A-Z0-9]{2,8}$/.test(code))fail(400,'Station code must be 2–8 letters or digits.');
+      const old=originalCode?stations.find(st=>String(st.code||'').toUpperCase()===originalCode):null;
+      if(originalCode&&!old)fail(404,'Station to edit was not found.');
+      if(stations.some(st=>String(st.code||'').toUpperCase()===code && st!==old))fail(409,'That station code is already in use.');
+      if(stations.some(st=>String(st.name||st.fullName||'').toLowerCase()===fullName.toLowerCase() && st!==old))fail(409,'That station name is already in use.');
+      // Legacy app.js uses .name as the station selector value. Do not ask the
+      // admin for an extra Name field; derive it from the Full Name.
+      const station={...(old||{}),name:fullName,fullName,code};
+      const next={...current,stations:old?stations.map(st=>st===old?station:st):[...stations,station]};
+      // With one station a legacy destination can temporarily have the same
+      // origin and destination. Repair that hidden compatibility route once a
+      // second station exists, so future catalog validation remains possible.
+      if(!old && next.stations.length>=2){
+        next.destinations=(current.destinations||[]).map(d=>{
+          if(d.from!==d.to)return d;
+          const alternative=next.stations.find(st=>st.name!==(d.station||d.to));
+          return alternative?{...d,from:alternative.name}:d;
+        });
+      }
+      if(old && String(old.name)!==fullName){
+        const previous=String(old.name||old.fullName||'');
+        next.trains=(current.trains||[]).map(t=>({...t,from:t.from===previous?fullName:t.from,to:t.to===previous?fullName:t.to}));
+        next.destinations=(current.destinations||[]).map(d=>({...d,
+          station:d.station===previous?fullName:d.station,
+          from:d.from===previous?fullName:d.from,
+          to:d.to===previous?fullName:d.to
+        }));
+      }
+      db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(next));
+      audit(admin,`${old?'Updated':'Added'} station ${code}`);
+      return send(res,200,{ok:true,station,catalog:getCatalog()});
+    }
+
+    // Destination cards have a single selected station. Keep old route-shaped
+    // fields for compatibility with older app.js versions, but render a single
+    // station + description in the V10 frontend.
+    if(p==='/api/admin/destination' && (req.method==='PUT'||req.method==='DELETE')) {
+      const admin=await auth(req,true);csrf(req,admin);
+      const data=await body(req),current=getCatalog(),entries=current.destinations||[];
+      if(Number(data.revision)!==Number(current.revision))fail(409,'Catalog changed. Reload Admin Portal before saving.');
+      const index=Number(data.index);
+      if(!Number.isInteger(index)||index< -1||index>=entries.length)fail(404,'Destination not found.');
+      if(req.method==='DELETE'){
+        if(index<0)fail(400,'Select a destination to remove.');
+        const next={...current,destinations:entries.filter((_,i)=>i!==index)};
+        db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(next));
+        audit(admin,'Destination removed');
+        return send(res,200,{ok:true,catalog:getCatalog()});
+      }
+      const title=String(data.title||'').trim(),station=String(data.station||'').trim(),
+        description=String(data.description||'').trim();
+      if(title.length<2||title.length>80)fail(400,'Enter a destination title (2–80 characters).');
+      if(!current.stations.some(x=>x.name===station))fail(400,'Choose a station from the saved station list.');
+      if(description.length>400)fail(400,'Destination description must be 400 characters or less.');
+      if(entries.some((d,i)=>d.title.toLowerCase()===title.toLowerCase() && i!==index))fail(409,'A destination with this title already exists.');
+      const rawImage=String(data.image||'').trim();
+      let image=rawImage;
+      if(rawImage.startsWith('data:image/')) {
+        try {const photo=photoFromDataURL(rawImage);image=storePhoto(photo.data,photo.mime);}
+        catch(e){fail(400,e.message);}
+      }else if(rawImage && !/^https:\/\/[^\s<>"']{1,2000}$/.test(rawImage) && !/^\/api\/destination-cover\/[a-f0-9]{64}$/.test(rawImage)){
+        fail(400,'Use a secure HTTPS image URL or upload a PNG/JPEG/WebP image.');
+      }
+      const old=index>=0?entries[index]:{};
+      const alternate=current.stations.find(st=>st.name!==station)?.name || station;
+      const updated={...old,title,station,description,image,
+        from:alternate,to:station,subtitle:description,tag:'',style:'coast'};
+      const next={...current,destinations:index===-1?[...entries,updated]:entries.map((x,i)=>i===index?updated:x)};
+      db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(next));
+      audit(admin,`Destination ${index<0?'added':'updated'}: ${title}`);
+      return send(res,200,{ok:true,destination:updated,catalog:getCatalog()});
+    }
+
+    // A blank URL deliberately shows no homepage illustration.
+    if(p==='/api/hero-image' && req.method==='GET'){
+      const value=db.prepare("SELECT value FROM swift_settings WHERE key='hero_image_url'").get()?.value||'';
+      return send(res,200,{url:value});
+    }
+    if(p==='/api/admin/hero-image' && req.method==='GET'){
+      await auth(req,true);
+      const value=db.prepare("SELECT value FROM swift_settings WHERE key='hero_image_url'").get()?.value||'';
+      return send(res,200,{url:value});
+    }
+    if(p==='/api/admin/hero-image' && req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),value=String(input.url??'').trim();
+      if(value && !/^https:\/\/[^\s<>"']{1,2000}$/.test(value))fail(400,'Enter an HTTPS image URL or leave blank to hide the image.');
+      db.prepare("INSERT INTO swift_settings(key,value) VALUES('hero_image_url',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(value);
+      audit(admin,value?'Homepage image URL changed':'Homepage image cleared');
+      return send(res,200,{ok:true,url:value});
+    }
+
     if(p==='/api/duty-pass-eligibility' && req.method==='GET') {
       const session=await auth(req);
       const role=dutyRole();
