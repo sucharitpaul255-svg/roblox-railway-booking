@@ -60,6 +60,9 @@
     @keyframes srPanelIn {from{opacity:.55;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
     @keyframes srCardIn {from{opacity:.5;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
     @media(prefers-reduced-motion:reduce){#sr-panel .sr-card,#sr-panel .sr-content{animation:none}#sr-panel button{transition:none}}
+    #sr-panel .sr-dest-preview {display:block;width:100%;height:132px;object-fit:cover;border-radius:10px;background:linear-gradient(120deg,#3a77a8,#f6ae59);margin:7px 0}
+    #sr-panel .sr-image-status {font-size:12px;font-weight:600;color:#47617c}
+    #sr-panel .sr-dm-status {white-space:pre-wrap;overflow-wrap:anywhere}
   `;
   document.head.append(css);
 
@@ -382,28 +385,109 @@
     out.append(form);
   }
   function settings() {
-    const out=page('Website Settings'); const form=el('form'); const controls={};
+    const out=page('Website Settings');
+    const form=el('form');
+    const controls={};
     for(const [key,value] of Object.entries(catalog.settings||{})) {
       const f=field(key,value,['description','footerText'].includes(key)?'textarea':'text');
-      controls[key]=f.input; form.append(f.wrapper);
-      if(key==='heroImage'||key==='logoImage') addImageUpload(form,f.input);
+      controls[key]=f.input;form.append(f.wrapper);
+      if(key==='heroImage'||key==='logoImage')addImageUpload(form,f.input);
     }
-    const save=el('button','Save Changes','primary'); save.type='submit';
+    const save=el('button','Save Changes','primary');save.type='submit';
     form.append(row(save,btn('Back',()=>changeTab('overview'))));
     form.addEventListener('submit',async event=>{
-      event.preventDefault(); if(save.disabled) return;
-      save.disabled=true;
-      try {
+      event.preventDefault();if(save.disabled)return;save.disabled=true;
+      try{
         const next=await api('/api/admin/catalog');
-        for(const [key,input] of Object.entries(controls)) next.settings[key]=input.value;
+        for(const [key,input] of Object.entries(controls))next.settings[key]=input.value;
         await api('/api/admin/catalog','PUT',next);
         await refreshCatalog();
         const target=page('Settings Saved');
-        target.append(el('p','Settings saved successfully. Refresh the website to see the updated design.','sr-good'),btn('Back to Settings',()=>changeTab('settings')),btn('Overview',()=>changeTab('overview')));
-      } catch(e) { error(e); }
-      finally { save.disabled=false; }
+        target.append(el('p','Settings saved. Refresh the public website to see your changes.','sr-good'),
+          btn('Back to Settings',()=>changeTab('settings')),btn('Overview',()=>changeTab('overview')));
+      }catch(e){error(e);}finally{save.disabled=false;}
     });
     out.append(form);
+
+    // Destination cover images are managed INSIDE Settings, not just in Destinations.
+    out.append(el('h3','Explore Our Destinations • Cover Images'));
+    out.append(el('p','Replace the colored Goa, Jaipur, Chennai and other destination cards with your own photos. Upload PNG/JPEG/WebP (max 750 KB), or paste a public HTTPS image URL.','sr-note'));
+    for(const [index,destination] of (catalog.destinations||[]).entries()) {
+      const card=el('div',undefined,'sr-card');
+      card.append(el('strong',destination.title||`Destination ${index+1}`));
+      const cover=el('img',undefined,'sr-dest-preview');
+      cover.alt=`Cover preview for ${destination.title||'destination'}`;
+      const imageIsSafe=value=>typeof value==='string' && (
+        /^https:\/\/[^\s<>"']{1,2000}$/.test(value) ||
+        /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value)
+      );
+      const current=destination.image||'';
+      if(imageIsSafe(current))cover.src=current;
+      card.append(cover);
+      const image=field('Cover image URL (HTTPS)',current);
+      card.append(image.wrapper);
+      image.input.addEventListener('change',()=>{
+        if(imageIsSafe(image.input.value.trim()))cover.src=image.input.value.trim();
+      });
+      const upload=field('Upload photo','', 'file');
+      upload.input.accept='image/png,image/jpeg,image/webp';
+      card.append(upload.wrapper);
+      upload.input.addEventListener('change',()=>{
+        const file=upload.input.files?.[0];if(!file)return;
+        if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>750000){
+          error(Error('Please choose a PNG, JPEG or WebP image under 750 KB.'));return;
+        }
+        const reader=new FileReader();
+        reader.onload=()=>{image.input.value=reader.result;cover.src=reader.result;};
+        reader.readAsDataURL(file);
+      });
+      const saveImage=btn('Save Destination Image',async()=>{
+        const value=image.input.value.trim();
+        if(value && !imageIsSafe(value))throw Error('Use an HTTPS image URL or upload a PNG/JPEG/WebP file.');
+        saveImage.disabled=true;
+        try{
+          const latest=await api('/api/admin/catalog');
+          if(!latest.destinations?.[index])throw Error('Destination changed. Refresh this settings page.');
+          latest.destinations[index].image=value;
+          await api('/api/admin/catalog','PUT',latest);
+          await refreshCatalog();
+          const info=el('p','Saved successfully. Refresh the public website to display the new cover image.','sr-good');
+          card.append(info);
+        }finally{saveImage.disabled=false;}
+      },'primary');
+      card.append(row(saveImage,btn('Remove Image',async()=>{
+        if(!confirm('Remove this destination cover image and restore the default background?'))return;
+        const latest=await api('/api/admin/catalog');
+        if(!latest.destinations?.[index])throw Error('Destination changed. Refresh Settings.');
+        latest.destinations[index].image='';
+        await api('/api/admin/catalog','PUT',latest);
+        await refreshCatalog();
+        settings();
+      })));
+      out.append(card);
+    }
+
+    // DM diagnostics are deliberate, visible, and never expose the bot token.
+    out.append(el('h3','Discord Bot • Direct Message Diagnostics'));
+    out.append(el('p','The bot attempts a DM when a request is received, confirmed, rejected or cancelled. Discord can refuse messages if a recipient has disabled DMs or blocked the bot.','sr-note'));
+    const dmInfo=el('p','Use Test DM to check your own account.','sr-dm-status sr-note');
+    const dmHistory=el('div');
+    out.append(row(
+      btn('Send Test DM to My Discord',async()=>{
+        dmInfo.textContent='Sending a test DM…';
+        const response=await api('/api/admin/test-dm','POST',{});
+        dmInfo.textContent=(response.delivered?'✅ ':'⚠ ') + response.message + (response.hint?'\n'+response.hint:'');
+        dmInfo.className='sr-dm-status '+(response.delivered?'sr-good':'sr-error');
+      },'primary'),
+      btn('View Recent DM Results',async()=>{
+        const results=await api('/api/admin/dm-diagnostics');
+        dmHistory.replaceChildren();
+        for(const item of results.entries||[]){
+          dmHistory.append(el('p',`${item.delivered?'✅':'❌'} ${item.kind} ${item.pnr||''} • ${item.at} • ${item.detail}`,'sr-note'));
+        }
+        if(!results.entries?.length)dmHistory.append(el('p','No DM attempts logged yet.','sr-note'));
+      })
+    ),dmInfo,dmHistory);
   }
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
