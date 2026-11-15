@@ -430,9 +430,11 @@
       card.append(cover);
       const image=field('Cover image URL (HTTPS)',current);
       card.append(image.wrapper);
-      image.input.addEventListener('change',()=>{
+      image.input.addEventListener('input',()=>{
+        pendingPhoto='';
         if(imageIsSafe(image.input.value.trim()))cover.src=image.input.value.trim();
       });
+      let pendingPhoto='';
       const upload=field('Upload photo','', 'file');
       upload.input.accept='image/png,image/jpeg,image/webp';
       card.append(upload.wrapper);
@@ -442,11 +444,15 @@
           error(Error('Please choose a PNG, JPEG or WebP image under 750 KB.'));return;
         }
         const reader=new FileReader();
-        reader.onload=()=>{image.input.value=reader.result;cover.src=reader.result;};
+        reader.onload=()=>{
+          pendingPhoto=String(reader.result||'');
+          image.input.value=''; // Never put a huge base64 payload inside the URL input.
+          cover.src=pendingPhoto;
+        };
         reader.readAsDataURL(file);
       });
       const saveImage=btn('Save Destination Image',async()=>{
-        const value=image.input.value.trim();
+        const value=pendingPhoto || image.input.value.trim();
         if(value && !imageIsSafe(value))throw Error('Use an HTTPS image URL or upload a PNG/JPEG/WebP file.');
         saveImage.disabled=true;
         try{
@@ -455,6 +461,8 @@
           });
           await refreshCatalog();
           await repaintDestinations();
+          pendingPhoto='';
+          image.input.value=catalog.destinations[index]?.image||'';
           const info=el('p','Destination image saved and applied to the website.','sr-good');
           card.append(info);
         }finally{saveImage.disabled=false;}
@@ -470,8 +478,36 @@
       })));
       out.append(card);
     }
-
-
+    // Only a configured Discord guild role can use Duty Pass. The backend
+    // verifies membership against Discord for every booking request.
+    const roleCard=el('div',undefined,'sr-card');
+    roleCard.append(el('h3','Duty Pass / Staff Role Security'));
+    roleCard.append(el('p','Yahan Discord Staff Role ID daalo. Sirf is exact role ke members Duty Pass quota book kar sakte hain. Blank = Duty Pass disabled. Admin hona alone permission nahi dega.','sr-note'));
+    const roleInput=field('Discord Staff Role ID','');
+    roleInput.input.placeholder='Example: 1234567890123456789';
+    roleInput.input.inputMode='numeric';
+    roleInput.input.maxLength=22;
+    roleCard.append(roleInput.wrapper);
+    const roleFeedback=el('p','','sr-note');
+    roleCard.append(roleFeedback);
+    const roleSave=btn('Save Duty Pass Role',async()=>{
+      const id=roleInput.input.value.trim();
+      if(id && !/^\d{16,22}$/.test(id))throw Error('Enter a valid Discord role ID, or leave empty to disable.');
+      roleSave.disabled=true;
+      try {
+        const saved=await api('/api/admin/duty-pass-role','PUT',{roleId:id});
+        roleFeedback.textContent=saved.configured?'Staff role saved. Server-side check active.':'Duty Pass quota disabled.';
+        roleFeedback.className='sr-good';
+      } finally {roleSave.disabled=false;}
+    },'primary');
+    roleCard.append(row(roleSave));
+    out.append(roleCard);
+    api('/api/admin/duty-pass-role').then(d=>{
+      if(roleInput.input.isConnected){
+        roleInput.input.value=d.roleId||'';
+        roleFeedback.textContent=d.configured?'Current role security is enabled.':'No role selected. Duty Pass is disabled.';
+      }
+    }).catch(e=>{if(roleFeedback.isConnected)roleFeedback.textContent='Could not load role setting: '+e.message;});
   }
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
@@ -615,6 +651,12 @@
     #sr-booking-wizard .srw-track span{display:block;background:linear-gradient(90deg,#16345d,#fa7d2d);width:0;height:100%;animation:srw-fill 1.3s ease forwards}
     @keyframes srw-fill{to{width:100%}}
     @media(prefers-reduced-motion:reduce){#sr-booking-wizard .srw-track span{animation:none;width:100%}}
+    #sr-booking-wizard .srw-type-cursor {display:inline-block;color:#F5C987;animation:srwBlink .65s step-end infinite;vertical-align:baseline}
+    @keyframes srwBlink{50%{opacity:0}}
+    #sr-booking-wizard .srw-fake-card{transition:background .3s ease,box-shadow .3s ease}
+    #sr-booking-wizard .srw-fake-card:has(+ .srw-readonly-grid){will-change:transform}
+    #sr-booking-wizard .srw-payment label{transition:transform .15s ease,box-shadow .15s ease}
+    #sr-booking-wizard .srw-payment label:hover{transform:translateY(-1px)}
   `;
   document.head.append(wizardCSS);
 
@@ -691,7 +733,18 @@
   async function bookingWizard(train) {
     const user = await fetch('/api/me',{credentials:'same-origin',cache:'no-store'}).then(r=>r.json());
     if(!user.user){ window.location.href='/auth/discord'; return; }
-    if(train.quota==='DP' && !user.staff){throw Error('Duty Pass is available to staff only.');}
+    if(train.quota==='DP'){
+      const r=await fetch('/api/duty-pass-eligibility',{credentials:'same-origin',cache:'no-store'});
+      const permission=await r.json();
+      if(!r.ok || !permission.eligible)throw Error('Duty Pass quota sirf configured Discord Staff Role wale users ke liye hai. Admin Portal → Settings mein role set karna hoga.');
+    }
+    if(train.quota==='TQ'){
+      // Swift Rail custom virtual Tatkal window: final 24 hours (IST).
+      const depart=Date.parse(`${train.date}T${train.departure}:00+05:30`);
+      const remaining=depart-Date.now();
+      if(!Number.isFinite(remaining)||remaining<=0||remaining>86400000)
+        throw Error('Swift Rail Tatkal booking sirf train departure se 24 hours pehle open hoti hai (IST). Abhi General quota select karo.');
+    }
     const details = {
       trainId:train.id,date:train.date,coach:train.coach,
       quota:train.quota||'GN',discordUsername:user.user.username
@@ -848,20 +901,40 @@
         crypto.getRandomValues(a);
         return a[0] % max;
       };
+      let demoGeneration=0;
+      // A rapid, smooth typing reveal after changing the fictional card.
+      // The generated SR-prefixed card identifier cannot be a real card number.
       const createDemoCard=()=>{
+        const generation=++demoGeneration;
         const net=new FormData($('srw-pay-form')).get('srw-network')||'Velo';
         const groups=Array.from({length:3},()=>String(rnd(10000)).padStart(4,'0'));
         const fictitiousId='SR'+String(rnd(100)).padStart(2,'0')+' '+groups.join(' ');
         const exp=String(1+rnd(12)).padStart(2,'0')+'/'+String(28+rnd(9));
         const cvv=String(rnd(1000)).padStart(3,'0');
+        const cardholder=String(details.passenger||'PASSENGER').toUpperCase();
+        const preview=[
+          ['srw-card-preview-number','srw-card-number',fictitiousId],
+          ['srw-card-preview-name',null,cardholder],
+          ['srw-card-preview-exp','srw-card-exp',exp],
+          ['srw-card-preview-cvv','srw-card-cvv',cvv]
+        ];
         $('srw-card-network').textContent=net;
-        $('srw-card-preview-number').textContent=fictitiousId;
-        $('srw-card-preview-name').textContent=details.passenger.toUpperCase();
-        $('srw-card-preview-exp').textContent=exp;
-        $('srw-card-preview-cvv').textContent=cvv;
-        $('srw-card-number').value=fictitiousId;
-        $('srw-card-exp').value=exp;
-        $('srw-card-cvv').value=cvv;
+        for(const [display,input] of preview){
+          $(display).textContent='';
+          if(input)$(input).value='';
+        }
+        const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        const reveal=async()=>{
+          for(const [display,input,str] of preview){
+            for(let i=1;i<=str.length;i++){
+              if(generation!==demoGeneration || !$(display))return;
+              $(display).textContent=str.slice(0,i)+(i<str.length && !reduced?' ▍':'');
+              if(input)$(input).value=str.slice(0,i);
+              if(!reduced)await new Promise(resolve=>setTimeout(resolve,17));
+            }
+          }
+        };
+        void reveal();
       };
       $('srw-pay-form').querySelectorAll('[name="srw-network"]').forEach(r=>r.onchange=createDemoCard);
       createDemoCard();
@@ -903,6 +976,18 @@
       });
     }
     detailsStep();
+  }
+
+  // Small inline notice appears as soon as the passenger chooses Tatkal.
+  const quotaChoice=$('quota');
+  if(quotaChoice){
+    const hint=el('p','Swift Rail Tatkal quota sirf departure se last 24 hours mein available hai (IST).','srw-tatkal-hint');
+    hint.style.cssText='color:#9A4C13;font:600 12px system-ui;margin:7px 0;';
+    hint.hidden=true;
+    quotaChoice.insertAdjacentElement('afterend',hint);
+    const syncTatkalHint=()=>{hint.hidden=quotaChoice.value!=='TQ';};
+    quotaChoice.addEventListener('change',syncTatkalHint);
+    syncTatkalHint();
   }
 
   // Capture booking clicks before older app.js handlers. This eliminates the
