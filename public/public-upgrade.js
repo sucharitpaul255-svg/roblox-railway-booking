@@ -596,6 +596,21 @@
     #sr-booking-wizard .srw-payment{display:grid;gap:10px;margin:16px 0}
     #sr-booking-wizard .srw-payment label{display:flex;gap:12px;align-items:center;border:1px solid #e6c7a8;border-radius:12px;padding:14px;background:#fff7ed;cursor:pointer}
     #sr-booking-wizard .srw-payment input{accent-color:#d85b17}
+    #sr-booking-wizard .srw-payment label:has(input:checked){background:#e5effd;border-color:#285A91;box-shadow:0 0 0 1px #285A91}
+    #sr-booking-wizard .srw-fake-card{position:relative;overflow:hidden;background:linear-gradient(123deg,#102B4D,#245F8C 64%,#153A67);border-radius:19px;color:#fff;padding:24px;min-height:208px;box-shadow:0 18px 30px #0d2e5640;animation:srw-card-enter .35s ease;max-width:485px}
+    #sr-booking-wizard .srw-fake-card::before{content:'';position:absolute;right:-45px;top:-75px;width:250px;height:250px;border:2px solid #ffffff27;border-radius:50%;pointer-events:none}
+    #sr-booking-wizard .srw-card-top{display:flex;justify-content:space-between;gap:10px;align-items:center;font-weight:800;letter-spacing:1px}
+    #sr-booking-wizard .srw-fake-chip{width:35px;height:26px;border-radius:6px;background:linear-gradient(140deg,#EBD5A6,#B99552);box-shadow:inset 0 0 0 2px #fff4}
+    #sr-booking-wizard .srw-card-id{font:bold 22px ui-monospace,monospace;letter-spacing:1px;margin:26px 0 16px;overflow-wrap:anywhere}
+    #sr-booking-wizard .srw-card-bottom{display:grid;grid-template-columns:1fr 100px 72px;gap:8px}
+    #sr-booking-wizard .srw-card-bottom small{display:block;color:#D4E3F3;font-size:9px;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px}
+    #sr-booking-wizard .srw-card-bottom strong{font-size:12px;overflow-wrap:anywhere}
+    #sr-booking-wizard .srw-demo-stamp{display:inline-block;background:#F8BE7940;border:1px solid #ffffff75;border-radius:6px;padding:4px 7px;font-size:10px}
+    #sr-booking-wizard .srw-readonly-grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;margin:14px 0;max-width:485px}
+    #sr-booking-wizard .srw-readonly-grid label{display:block;font-size:10px;color:#5a6780;font-weight:700}
+    #sr-booking-wizard .srw-readonly-grid input{display:block;width:100%;box-sizing:border-box;padding:8px 6px;border-radius:7px;border:1px solid #c6d4e3;background:#f1f6fb;color:#203a5d;font:bold 12px ui-monospace,monospace;margin-top:5px}
+    @keyframes srw-card-enter{from{transform:translateY(8px) scale(.98);opacity:.5}to{transform:translateY(0) scale(1);opacity:1}}
+    @media(max-width:430px){#sr-booking-wizard .srw-card-id{font-size:17px}#sr-booking-wizard .srw-readonly-grid{grid-template-columns:1fr 1fr}#sr-booking-wizard .srw-card-bottom{grid-template-columns:1fr 1fr}}
     #sr-booking-wizard .srw-track{height:8px;border-radius:99px;background:#f6dfcc;margin:12px 0;overflow:hidden}
     #sr-booking-wizard .srw-track span{display:block;background:linear-gradient(90deg,#16345d,#fa7d2d);width:0;height:100%;animation:srw-fill 1.3s ease forwards}
     @keyframes srw-fill{to{width:100%}}
@@ -736,8 +751,11 @@
           ${wSelect('GENDER','srw-gender',['Select gender','Male','Female','Other','Prefer not to say'],details.gender)}
         </div>
         <div class="srw-grid">
-          ${wSelect('CITIZENSHIP','srw-citizen',['Select citizenship','Indian','Other','Prefer not to say'],details.citizenship)}
+          ${wSelect('CITIZENSHIP','srw-citizen',['Select citizenship','Indian','Other'],details.citizenship)}
           ${wField('ROBLOX USERNAME','srw-roblox',details.robloxUsername||'','text','pattern="[A-Za-z0-9_]{3,20}" maxlength="20" required')}
+        </div>
+        <div id="srw-other-country" ${details.citizenship==='Other'?'':'hidden'}>
+          ${wField('COUNTRY NAME','srw-country',details.countryName||'','text','maxlength="60" placeholder="Type your country" autocomplete="country-name"')}
         </div>
         <div class="srw-grid">
           ${wField('DISCORD USERNAME','srw-discord',user.user.username,'text','readonly')}
@@ -746,6 +764,16 @@
         <p class="srw-notice">Swift Rail is a Roblox roleplay railway. No Aadhaar, address, passport number, real payment details or identity document required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
+      const countryBox=$('srw-other-country');
+      const countryInput=$('srw-country');
+      const syncCountry=()=>{
+        const isOther=$('srw-citizen').value==='Other';
+        countryBox.hidden=!isOther;
+        countryInput.required=isOther;
+        if(!isOther)countryInput.setCustomValidity('');
+      };
+      $('srw-citizen').onchange=syncCountry;
+      syncCountry();
       $('srw-details-form').onsubmit=safeAction(async event=>{
         event.preventDefault();
         if(['Select gender','Select citizenship'].includes($('srw-gender').value)||['Select gender','Select citizenship'].includes($('srw-citizen').value)){
@@ -755,6 +783,9 @@
         details.age=Number($('srw-age').value);
         details.gender=$('srw-gender').value;
         details.citizenship=$('srw-citizen').value;
+        details.countryName=details.citizenship==='Other' ? countryInput.value.trim() : 'India';
+        if(details.citizenship==='Other' && !/^[\p{L}\p{M} .'-]{2,60}$/u.test(details.countryName))
+          throw Error('Please type a valid country name.');
         details.robloxUsername=$('srw-roblox').value.trim();
         details.preference=$('srw-preference').value;
         await captchaStep(true);
@@ -763,7 +794,7 @@
 
     async function captchaStep(fresh=true) {
       if(fresh || !captcha)captcha=await request('/api/booking-captcha');
-      writePage(2,`<div class="srw-notice">Type the six characters below to continue. This is Swift Rail verification, not the official IRCTC captcha.</div>
+      writePage(2,`<div class="srw-notice">Type the six characters shown below to continue.</div>
         <div class="srw-captcha" aria-label="Verification characters">${safeText(captcha.captchaText)}</div>
         <form id="srw-captcha-form">
           ${wField('ENTER CAPTCHA','srw-answer','','text','required minlength="6" maxlength="6" autocomplete="off" style="text-transform:uppercase"')}
@@ -783,20 +814,57 @@
     }
 
     function paymentStep() {
-      writePage(3,`<div class="srw-notice"><strong>DEMO CHECKOUT • ₹0.00</strong>
-        <p>100% fictional checkout for Swift Rail Roblox roleplay. No money is charged. Don't enter UPI IDs, bank account details, CVVs or card numbers.</p></div>
+      writePage(3,`<div class="srw-notice"><strong>DEMO CHECKOUT • INR 0.00</strong>
+        <p>Enjoy the virtual card experience. This is fictional, no money is charged, and no real card or bank information is required.</p></div>
         <form id="srw-pay-form">
+          <h3>Choose your virtual card</h3>
           <div class="srw-payment">
-            <label><input name="srw-method" type="radio" value="DEMO_UPI" checked> ◈ Demo UPI (animation only)</label>
-            <label><input name="srw-method" type="radio" value="DEMO_WALLET"> ◉ Demo Wallet (animation only)</label>
-            <label><input name="srw-method" type="radio" value="DEMO_CARD"> ▣ Demo Card (no card details)</label>
+            <label><input name="srw-network" type="radio" value="Velo" checked> ◈ <strong>Velo</strong> — fictional express card</label>
+            <label><input name="srw-network" type="radio" value="RupeRail"> ◆ <strong>RupeRail</strong> — fictional domestic card</label>
+            <label><input name="srw-network" type="radio" value="MasterTrack"> ◉ <strong>MasterTrack</strong> — fictional premium card</label>
           </div>
+          <div class="srw-fake-card" aria-label="Fictional Swift Rail payment card, not a usable financial card">
+            <div class="srw-card-top"><span>SWIFT RAIL • <span id="srw-card-network">Velo</span></span><span class="srw-fake-chip" aria-hidden="true"></span></div>
+            <div class="srw-demo-stamp">DEMO ONLY • NOT A REAL CARD</div>
+            <div class="srw-card-id" id="srw-card-preview-number"></div>
+            <div class="srw-card-bottom"><div><small>Cardholder</small><strong id="srw-card-preview-name"></strong></div>
+              <div><small>Valid thru</small><strong id="srw-card-preview-exp"></strong></div>
+              <div><small>Sim code</small><strong id="srw-card-preview-cvv"></strong></div></div>
+          </div>
+          <div class="srw-readonly-grid">
+            <label>Fictional Card ID<input id="srw-card-number" readonly tabindex="-1"></label>
+            <label>Demo Expiry<input id="srw-card-exp" readonly tabindex="-1"></label>
+            <label>Demo CVV<input id="srw-card-cvv" readonly tabindex="-1"></label>
+          </div>
+          <p class="srw-notice">Everything above is generated automatically. Card ID starts with letters, cannot be used for real payments, and the demo verification code never leaves this page.</p>
           <div id="srw-progress" aria-live="polite"></div>
           <div class="srw-actions">
             <button type="button" id="srw-back-captcha">← Back</button>
-            <button class="primary" type="submit" id="srw-submit">Complete Demo & Request Booking</button>
+            <button class="primary" type="submit" id="srw-submit">Complete Demo & Book Now</button>
           </div>
         </form>`,'Demo Payment');
+      const rnd = (max) => {
+        const a=new Uint32Array(1);
+        crypto.getRandomValues(a);
+        return a[0] % max;
+      };
+      const createDemoCard=()=>{
+        const net=new FormData($('srw-pay-form')).get('srw-network')||'Velo';
+        const groups=Array.from({length:3},()=>String(rnd(10000)).padStart(4,'0'));
+        const fictitiousId='SR'+String(rnd(100)).padStart(2,'0')+' '+groups.join(' ');
+        const exp=String(1+rnd(12)).padStart(2,'0')+'/'+String(28+rnd(9));
+        const cvv=String(rnd(1000)).padStart(3,'0');
+        $('srw-card-network').textContent=net;
+        $('srw-card-preview-number').textContent=fictitiousId;
+        $('srw-card-preview-name').textContent=details.passenger.toUpperCase();
+        $('srw-card-preview-exp').textContent=exp;
+        $('srw-card-preview-cvv').textContent=cvv;
+        $('srw-card-number').value=fictitiousId;
+        $('srw-card-exp').value=exp;
+        $('srw-card-cvv').value=cvv;
+      };
+      $('srw-pay-form').querySelectorAll('[name="srw-network"]').forEach(r=>r.onchange=createDemoCard);
+      createDemoCard();
       $('srw-back-captcha').onclick=safeAction(()=>captchaStep(false));
       $('srw-pay-form').onsubmit=safeAction(async event=>{
         event.preventDefault();
@@ -804,16 +872,16 @@
         busy=true;
         $('srw-submit').disabled=true;
         try{
-          $('srw-progress').innerHTML='<p>Processing demo checkout…</p><div class="srw-track"><span></span></div>';
+          $('srw-progress').innerHTML='<p>Processing your fictional checkout…</p><div class="srw-track"><span></span></div>';
+          const demoCardBrand=new FormData($('srw-pay-form')).get('srw-network');
           const demo=await request('/api/mock-payment','POST',{
             captchaId:captcha.captchaId,captchaAnswer,
-            method:new FormData($('srw-pay-form')).get('srw-method')
+            method:'DEMO_CARD'
           });
           await new Promise(resolve=>setTimeout(resolve,1300));
           const ticket=await request('/api/bookings','POST',{
-            ...details,paymentToken:demo.paymentToken
+            ...details,demoCardBrand,paymentToken:demo.paymentToken
           });
-          // Keep ticket data and the original app.js ticket UX in sync.
           if(typeof window.loadTickets==='function'){
             try{await window.loadTickets();}catch(err){console.warn('Ticket refresh:',err.message);}
           }
