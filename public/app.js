@@ -40,16 +40,201 @@ document.querySelectorAll('[data-view]').forEach(b=>b.onclick=safe(async()=>{if(
 let searchSequence=0;
 $('searchForm').onsubmit=safe(async e=>{e.preventDefault();const from=catalog.stations.find(s=>s.name.toLowerCase()===$('from').value.trim().toLowerCase()),to=catalog.stations.find(s=>s.name.toLowerCase()===$('to').value.trim().toLowerCase());if(!from||!to||from.name===to.name)return toast('Choose two different stations from the list.');if(!$('date').checkValidity())return $('date').reportValidity();const sequence=++searchSequence,date=$('date').value,quota=$('quota').value;results=catalog.trains.filter(t=>t.active&&t.from===from.name&&t.to===to.name).map(t=>({...t,date,quota}));$('results').hidden=false;$('resultsTitle').textContent=from.name+' → '+to.name;$('resultsMeta').textContent=dateText(date)+' · '+quotas[quota]+' · '+results.length+' services · Choose your coach below';if(online){$('trainList').innerHTML='<div class="availability-loading"><span></span> Checking coach availability…</div>';try{const data=await api('/api/availability?date='+encodeURIComponent(date));if(sequence!==searchSequence)return;results=results.map(t=>({...t,available:data.trains.find(r=>r.trainId===t.id)?.coaches||{}}))}catch(error){if(sequence!==searchSequence)return;results=results.map(t=>({...t,availabilityError:true}));toast(error.message)}}if(sequence!==searchSequence)return;renderResults();$('results').scrollIntoView({behavior:'smooth'})});
 async function refreshAvailability(){if(!online||!results.length)return;const data=await api('/api/availability?date='+encodeURIComponent(results[0].date));results=results.map(t=>({...t,availabilityError:false,available:data.trains.find(r=>r.trainId===t.id)?.coaches||{}}));renderResults()}
-function renderResults(){const sorted=[...results].sort((a,b)=>$('sort').value==='duration'?a.minutes-b.minutes:$('sort').value==='name'?a.name.localeCompare(b.name):a.departure.localeCompare(b.departure));$('trainList').innerHTML=sorted.map((t,i)=>'<article class="train-card" style="--card-index:'+i+'"><div class="train-topline"><div class="train-identity"><span class="train-number">'+esc(t.id)+'</span><h3>'+esc(t.name)+'</h3></div><span class="train-quota">'+esc(quotas[t.quota])+' · Free virtual journey</span></div><div class="train-times"><div><strong>'+t.departure+'</strong><small>'+esc(t.from)+'</small></div><div class="duration">'+duration(t.minutes)+' · Direct</div><div><strong>'+arrival(t)+'</strong><small>'+esc(t.to)+'</small></div></div><div class="coach-strip">'+t.classes.filter(code=>Object.hasOwn(classes,code)).map(code=>{const seats=online?t.available?.[code]:t.capacity,known=Number.isInteger(seats)&&!t.availabilityError,full=known&&seats<=0;return '<button class="coach-tile '+(full?'coach-full':'')+'" data-reserve="'+i+'" data-coach="'+code+'" '+(full||!known?'disabled':'')+'><span class="coach-class">'+esc(classes[code])+'</span><strong class="coach-seats">'+(!known?'Unavailable':full?'FULL':(online?'AVAILABLE ':'DEMO · ')+seats)+'</strong><span class="coach-action">'+(!known?'Search again':full?'Try another coach':'Choose coach ↗')+'</span></button>'}).join('')+'</div><div class="train-card-note">'+(online?'Live virtual inventory · Availability is confirmed when you reserve.':'Preview inventory only · Start the server for live availability and bookings.')+'</div></article>').join('')||'<div class="empty-state">No service matches this route. Try another destination.</div>';$('trainList').querySelectorAll('[data-reserve]').forEach(b=>b.onclick=()=>bookingForm({...sorted[Number(b.dataset.reserve)],coach:b.dataset.coach}))}
+function renderResults(){const sorted=[...results].sort((a,b)=>$('sort').value==='duration'?a.minutes-b.minutes:$('sort').value==='name'?a.name.localeCompare(b.name):a.departure.localeCompare(b.departure));$('trainList').innerHTML=sorted.map((t,i)=>'<article class="train-card" style="--card-index:'+i+'"><div class="train-topline"><div class="train-identity"><span class="train-number">'+esc(t.id)+'</span><h3>'+esc(t.name)+'</h3></div><span class="train-quota">'+esc(quotas[t.quota])+' · Free virtual journey</span></div><div class="train-times"><div><strong>'+t.departure+'</strong><small>'+esc(t.from)+'</small></div><div class="duration">'+duration(t.minutes)+' · Direct</div><div><strong>'+arrival(t)+'</strong><small>'+esc(t.to)+'</small></div></div><div class="coach-strip">'+t.classes.filter(code=>Object.hasOwn(classes,code)).map(code=>{const seats=online?t.available?.[code]:t.capacity,known=Number.isInteger(seats)&&!t.availabilityError,full=known&&seats<=0;return '<button class="coach-tile '+(full?'coach-full':'')+'" data-reserve="'+i+'" data-coach="'+code+'" '+(full||!known?'disabled':'')+'><span class="coach-class">'+esc(classes[code])+'</span><strong class="coach-seats">'+(!known?'Unavailable':full?'FULL':(online?'AVAILABLE ':'DEMO · ')+seats)+'</strong><span class="coach-action">'+(!known?'Search again':full?'Try another coach':'Book Now ↗')+'</span></button>'}).join('')+'</div><div class="train-card-note">'+(online?'Live virtual inventory · Availability is confirmed when you reserve.':'Preview inventory only · Start the server for live availability and bookings.')+'</div></article>').join('')||'<div class="empty-state">No service matches this route. Try another destination.</div>';$('trainList').querySelectorAll('[data-reserve]').forEach(b=>b.onclick=()=>bookingForm({...sorted[Number(b.dataset.reserve)],coach:b.dataset.coach}))}
 
 $('sort').onchange=renderResults;
-function bookingForm(t){if(!me.user)return signIn();if(t.quota==='DP'&&!me.staff)return toast('Duty Pass / Staff quota requires your server staff role or Administrator permission.');open('<h2>Passenger details</h2><p>'+esc(t.name)+' · '+esc(t.from)+' → '+esc(t.to)+'<br>'+dateText(t.date)+' · '+esc(classes[t.coach])+' · '+esc(quotas[t.quota])+'</p><form id="bookingForm"><div class="modal-input"><label for="passenger">PASSENGER DISPLAY NAME</label><input id="passenger" minlength="2" maxlength="40" required></div><div class="modal-grid"><div class="modal-input"><label for="robloxUsername">ROBLOX USERNAME</label><input id="robloxUsername" pattern="[A-Za-z0-9_]{3,20}" maxlength="20" required placeholder="Your Roblox username"></div><div class="modal-input"><label for="discordUsername">DISCORD USERNAME</label><input id="discordUsername" value="'+esc(me.user.username)+'" readonly required></div></div><div class="modal-input"><label for="preference">'+(['CC','EC','2S','EA','EV','VS','GRCC'].includes(t.coach)?'SEAT':'BERTH')+' PREFERENCE</label><select class="secondary" id="preference">'+prefs[t.coach].map(p=>'<option>'+p+'</option>').join('')+'</select></div><p>Preference is a request, not a guarantee. Cabin/coupe and berth requests for First AC are subject to allocation. All tickets are virtual and free.</p><button class="primary full" type="submit">Request virtual ticket ↗</button></form>');$('bookingForm').onsubmit=safe(async e=>{e.preventDefault();const form=e.currentTarget,button=form.querySelector('button');const payload={trainId:t.id,date:t.date,coach:t.coach,quota:t.quota,passenger:$('passenger').value.trim(),robloxUsername:$('robloxUsername').value.trim(),discordUsername:$('discordUsername').value,preference:$('preference').value};button.disabled=true;try{const ticket=await api('/api/bookings','POST',payload);await loadTickets();await refreshAvailability();showTicket(ticket,true)}finally{button.disabled=false}})}
+// Passenger booking wizard: details -> captcha -> clearly simulated payment.
+const wizardStyle = document.createElement('style');
+wizardStyle.textContent = `
+  .srw-steps{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}
+  .srw-step{border-radius:99px;background:#edf1f9;color:#45617c;padding:8px 12px;font:700 12px system-ui}
+  .srw-step.active{background:#183965;color:white}
+  .srw-step.passed{background:#d8f5e5;color:#176542}
+  .srw-note{padding:11px 13px;border-radius:10px;background:#fff0de;border:1px solid #edd4b7;color:#754415;margin:10px 0}
+  .srw-captcha{display:flex;align-items:center;justify-content:center;min-height:72px;margin:12px 0;
+    border:2px dashed #b9b2ae;border-radius:12px;background:repeating-linear-gradient(120deg,#fff1d8,#fff1d8 10px,#fce8d0 12px);
+    color:#173c65;font:900 29px ui-monospace,monospace;letter-spacing:9px;user-select:none;transform:skew(-3deg)}
+  .srw-pay{display:grid;gap:9px;margin:18px 0}
+  .srw-pay label{display:flex;align-items:center;gap:10px;padding:13px;border:1px solid #e9c49f;
+    border-radius:11px;background:#fff2df;font-weight:650;cursor:pointer}
+  .srw-pay input{width:auto!important;accent-color:#e27335}
+  .srw-progress{height:7px;border-radius:20px;background:#e8d6c5;overflow:hidden;margin:13px 0}
+  .srw-progress span{display:block;background:linear-gradient(90deg,#163965,#f0772b);height:100%;width:5%;animation:srwload 1.1s ease forwards}
+  @keyframes srwload{to{width:100%}}
+  @media(prefers-reduced-motion:reduce){.srw-progress span{animation:none;width:100%}}
+`;
+document.head.append(wizardStyle);
+
+function bookingForm(t) {
+  if (!me.user) return signIn();
+  if (t.quota === 'DP' && !me.staff) {
+    return toast('Duty Pass requires the staff role or Administrator permission.');
+  }
+
+  const details = {
+    trainId:t.id, date:t.date, coach:t.coach, quota:t.quota,
+    discordUsername:me.user.username
+  };
+  let challenge = null;
+  let answer = '';
+  const title = `<h2>Book Now • ${esc(t.name)}</h2><p>${esc(t.from)} → ${esc(t.to)} · ${dateText(t.date)} · ${esc(classes[t.coach]||t.coach)}</p>`;
+  const steps = active => '<div class="srw-steps" aria-label="Booking steps">' +
+    ['Passenger details','Verification','Demo payment'].map((name,index) =>
+      `<span class="srw-step ${index+1===active?'active':index+1<active?'passed':''}">${index+1}. ${name}</span>`
+    ).join('') + '</div>';
+
+  function passengerStep() {
+    open(title + steps(1) + `
+      <form id="srwDetails">
+        <div class="modal-input"><label for="srwPassenger">PASSENGER DISPLAY NAME</label>
+          <input id="srwPassenger" minlength="2" maxlength="40" required value="${esc(details.passenger||'')}"></div>
+        <div class="modal-grid">
+          <div class="modal-input"><label for="srwAge">AGE</label>
+            <input id="srwAge" type="number" min="1" max="120" required value="${esc(details.age??'')}"></div>
+          <div class="modal-input"><label for="srwGender">GENDER</label>
+            <select id="srwGender" required>${['Male','Female','Other','Prefer not to say'].map(g=>`<option value="${esc(g)}" ${details.gender===g?'selected':''}>${esc(g)}</option>`).join('')}</select></div>
+        </div>
+        <div class="modal-grid">
+          <div class="modal-input"><label for="srwCitizenship">CITIZENSHIP</label>
+            <select id="srwCitizenship" required>${['Indian','Other','Prefer not to say'].map(g=>`<option value="${esc(g)}" ${details.citizenship===g?'selected':''}>${esc(g)}</option>`).join('')}</select></div>
+          <div class="modal-input"><label for="srwRoblox">ROBLOX USERNAME</label>
+            <input id="srwRoblox" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" required value="${esc(details.robloxUsername||'')}"></div>
+        </div>
+        <div class="modal-grid">
+          <div class="modal-input"><label for="srwDiscord">DISCORD USERNAME</label><input id="srwDiscord" value="${esc(me.user.username)}" readonly></div>
+          <div class="modal-input"><label for="srwPreference">SEAT / BERTH PREFERENCE</label>
+            <select id="srwPreference">${(prefs[t.coach]||['No preference']).map(p=>`<option ${p===details.preference?'selected':''}>${esc(p)}</option>`).join('')}</select></div>
+        </div>
+        <p class="srw-note">Only age, gender and citizenship category are requested—never an ID number, address or banking information. All journeys are virtual.</p>
+        <button type="submit" class="primary full">Next • Verification →</button>
+      </form>`, 'PASSENGER DETAILS');
+    $('srwDetails').onsubmit = safe(async e => {
+      e.preventDefault();
+      details.passenger = $('srwPassenger').value.trim();
+      details.age = Number($('srwAge').value);
+      details.gender = $('srwGender').value;
+      details.citizenship = $('srwCitizenship').value;
+      details.robloxUsername = $('srwRoblox').value.trim();
+      details.preference = $('srwPreference').value;
+      await verificationStep();
+    });
+  }
+
+  async function verificationStep(reload = true) {
+    if (reload || !challenge) challenge = await api('/api/booking-captcha');
+    open(title + steps(2) + `
+      <p>Enter the characters shown below. This is Swift Rail's own demonstration verification, not an official IRCTC captcha.</p>
+      <div class="srw-captcha" aria-label="Captcha characters">${esc(challenge.captchaText)}</div>
+      <form id="srwCaptchaForm">
+        <div class="modal-input"><label for="srwCaptchaAnswer">CAPTCHA CHARACTERS</label>
+          <input id="srwCaptchaAnswer" required autocomplete="off" maxlength="6" minlength="6" placeholder="Enter 6 characters" style="text-transform:uppercase"></div>
+        <div class="ticket-actions"><button type="button" class="secondary" id="srwNewCaptcha">↻ New Captcha</button>
+          <button type="button" class="secondary" id="srwBackDetails">← Back</button>
+          <button type="submit" class="primary">Next • Demo Payment →</button></div>
+      </form>`, 'HUMAN VERIFICATION');
+    $('srwNewCaptcha').onclick = safe(() => verificationStep(true));
+    $('srwBackDetails').onclick = passengerStep;
+    $('srwCaptchaForm').onsubmit = safe(e => {
+      e.preventDefault();
+      answer = $('srwCaptchaAnswer').value.trim().toUpperCase();
+      paymentStep();
+    });
+  }
+
+  function paymentStep() {
+    open(title + steps(3) + `
+      <div class="srw-note"><strong>DEMO CHECKOUT — ₹0.00</strong><p>This is a simulation for Roblox roleplay. No money moves and no real payment details are accepted.</p></div>
+      <form id="srwPaymentForm">
+        <div class="srw-pay">
+          <label><input type="radio" name="srwMethod" value="DEMO_UPI" checked> ◈ Demo UPI animation</label>
+          <label><input type="radio" name="srwMethod" value="DEMO_WALLET"> ◉ Demo Wallet animation</label>
+          <label><input type="radio" name="srwMethod" value="DEMO_CARD"> ▣ Demo Card animation (no card number)</label>
+        </div>
+        <div id="srwPayProgress" role="status" aria-live="polite"></div>
+        <div class="ticket-actions"><button type="button" class="secondary" id="srwBackCaptcha">← Back</button>
+          <button id="srwPayNow" type="submit" class="primary">Book Now • Complete Demo Checkout →</button></div>
+      </form>`, 'DEMO PAYMENT');
+    $('srwBackCaptcha').onclick = safe(() => verificationStep(false));
+    $('srwPaymentForm').onsubmit = safe(async e => {
+      e.preventDefault();
+      const button = $('srwPayNow');
+      if (button.disabled) return;
+      button.disabled = true;
+      const progress = $('srwPayProgress');
+      progress.innerHTML = '<p>Simulating secure checkout… no real payment is taking place.</p><div class="srw-progress"><span></span></div>';
+      try {
+        const demo = await api('/api/mock-payment', 'POST', {
+          captchaId:challenge.captchaId,
+          captchaAnswer:answer,
+          method:new FormData($('srwPaymentForm')).get('srwMethod')
+        });
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        const booked = await api('/api/bookings', 'POST', {
+          ...details, paymentToken:demo.paymentToken
+        });
+        try { await loadTickets(); } catch (err) { console.warn('Ticket refresh:', err); }
+        try { await refreshAvailability(); } catch (err) { console.warn('Availability refresh:', err); }
+        showTicket(booked, true);
+        toast('Booking request submitted. Staff approval is required.');
+      } catch (err) {
+        progress.replaceChildren();
+        if (/captcha/i.test(err.message)) {
+          toast(err.message);
+          await verificationStep(true);
+        } else {
+          toast(err.message);
+        }
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
+  passengerStep();
+}
+
 async function loadTickets(){tickets=me.user?await api('/api/bookings'):[];$('ticketCount').textContent=tickets.filter(t=>['Pending','Confirmed'].includes(t.status)).length}
 function ticketMarkup(t){return '<div class="ticket-box"><div class="eyebrow">VIRTUAL PNR · '+esc(t.status).toUpperCase()+'</div><div class="pnr-code">'+esc(t.pnr)+'</div>'+[['Passenger',t.passenger],['Roblox',t.robloxUsername],['Discord','@'+t.discordUsername],['Train',t.trainId+' · '+t.trainName],['Journey',t.from+' → '+t.to],['Date',dateText(t.date)],['Time',t.departure+' → '+arrival(t)],['Coach / Quota',classes[t.coach]+' / '+quotas[t.quota]],['Coach / Seat',t.status==='Confirmed'?(t.coachId||'Coach '+(t.coachNumber||1))+' / '+t.seat:'Awaiting staff allocation'],['Berth / Seat Type',t.status==='Confirmed'?(t.berthType||'Refer to staff chart'):'Not yet assigned'],['Requested preference',t.preference],['Total','Free virtual ticket']].map(([k,v])=>'<div class="ticket-row"><span>'+esc(k)+'</span><span>'+esc(v)+'</span></div>').join('')+'</div>'}
-function showTicket(t,fresh=false){activeTicket=t;open('<h2>'+(fresh&&t.status==='Pending'?'Booking request received — staff approval pending.':fresh?'Welcome aboard Swift Rail.':'Your virtual ticket')+'</h2>'+ticketMarkup(t)+'<div class="ticket-actions"><button class="primary" id="download">Download ticket ↓</button><button class="secondary" id="copy">Copy PNR</button>'+(['Confirmed','Pending'].includes(t.status)?'<button class="secondary danger" id="cancel">Cancel booking</button>':'')+'</div>');$('download').onclick=safe(()=>download(t));$('copy').onclick=safe(async()=>{if(navigator.clipboard){await navigator.clipboard.writeText(t.pnr);toast('PNR copied')}else toast(t.pnr)});if($('cancel'))$('cancel').onclick=()=>{open('<h2>Cancel this journey?</h2><p>'+esc(t.pnr)+' · '+esc(t.from)+' → '+esc(t.to)+'</p><div class="ticket-actions"><button class="primary" id="keep">Keep ticket</button><button class="secondary danger" id="confirmCancel">Confirm cancellation</button></div>');$('keep').onclick=()=>showTicket(t);$('confirmCancel').onclick=safe(async()=>{const updated=await api('/api/bookings/'+t.pnr+'/cancel','POST',{});await loadTickets();await refreshAvailability();showTicket(updated);toast('Virtual ticket cancelled')})}}
+function showTicket(t, fresh = false) {
+  activeTicket = t;
+  const confirmed = t.status === 'Confirmed';
+  const pdfButton = confirmed ? '<button class="primary" id="download">Download PDF ↓</button>' : '';
+  const pendingMessage = t.status === 'Pending'
+    ? '<p class="srw-note">Request received. Your ticket is Pending administrator approval. PDF download will appear after confirmation.</p>'
+    : '';
+  open(
+    '<h2>' + (fresh && !confirmed ? 'Booking request received.' : confirmed ? 'Your confirmed Swift Rail ticket' : 'Your virtual ticket') + '</h2>' +
+    pendingMessage + ticketMarkup(t) + '<div class="ticket-actions">' + pdfButton +
+    '<button class="secondary" id="copy">Copy PNR</button>' +
+    (['Confirmed','Pending'].includes(t.status) ? '<button class="secondary danger" id="cancel">Cancel booking</button>' : '') +
+    '</div>'
+  );
+  if (confirmed && $('download')) $('download').onclick = safe(() => download(t));
+  $('copy').onclick = safe(async () => {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(t.pnr);
+      toast('PNR copied');
+    } else toast(t.pnr);
+  });
+  if ($('cancel')) $('cancel').onclick = () => {
+    open('<h2>Cancel this journey?</h2><p>' + esc(t.pnr) + ' · ' + esc(t.from) + ' → ' + esc(t.to) + '</p>' +
+      '<div class="ticket-actions"><button class="primary" id="keep">Keep ticket</button>' +
+      '<button class="secondary danger" id="confirmCancel">Confirm cancellation</button></div>');
+    $('keep').onclick = () => showTicket(t);
+    $('confirmCancel').onclick = safe(async () => {
+      const updated = await api('/api/bookings/' + t.pnr + '/cancel', 'POST', {});
+      await loadTickets();
+      try { await refreshAvailability(); } catch {}
+      showTicket(updated);
+      toast('Virtual ticket cancelled');
+    });
+  };
+}
+
 function pnrForm(){if(!me.user)return signIn();open('<h2>Track your PNR</h2><p>Find tickets booked with your Discord account, across devices.</p><form id="pnrForm"><div class="modal-input"><label for="pnr">VIRTUAL PNR</label><input id="pnr" pattern="[Ss][Rr][A-Za-z0-9]{8}" maxlength="10" required placeholder="SRXXXXXXXX" style="text-transform:uppercase"></div><button class="primary full">Check status ↗</button></form>');$('pnrForm').onsubmit=safe(async e=>{e.preventDefault();showTicket(await api('/api/bookings/'+$('pnr').value.toUpperCase()))})}
 async function myTickets(){if(!me.user)return signIn();await loadTickets();open('<h2>My tickets</h2><p>Your Swift Rail bookings, linked to Discord.</p>'+tickets.map((t,i)=>'<div class="saved-ticket"><button class="secondary" data-ticket="'+i+'">View ↗</button><h3>'+esc(t.from)+' → '+esc(t.to)+'</h3><small>'+dateText(t.date)+' · '+esc(t.pnr)+' · '+esc(t.status)+'</small></div>').join('')+(tickets.length?'':'<div class="empty-state">No tickets yet. Find a train to begin.</div>'));document.querySelectorAll('[data-ticket]').forEach(b=>b.onclick=()=>showTicket(tickets[Number(b.dataset.ticket)]))}
 async function download(t){
+  if (t.status !== 'Confirmed') throw Error('PDF is available after staff confirmation only.');
   const response=await fetch('/api/bookings/'+encodeURIComponent(t.pnr)+'/pdf',{credentials:'same-origin',cache:'no-store'});
   if(!response.ok){let error={};try{error=await response.json()}catch{}throw Error(error.error||'PDF download failed (HTTP '+response.status+').')}
   const mime=(response.headers.get('Content-Type')||'').toLowerCase();
@@ -220,7 +405,28 @@ function editItem(type,index){
   };
 }
 
+
+function cleanFooterBranding() {
+  const footer = document.querySelector('footer');
+  if (!footer) return;
+  const walker = document.createTreeWalker(footer, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = walker.nextNode())) {
+    let value = n.nodeValue;
+    // Keep the copyright symbol, but remove the year.
+    value = value.replace(/©\s*20\d{2}\b/g, '©');
+    // Remove owner attribution without touching a separate Contact Sucharit link.
+    value = value.replace(/\bOwner\s*[:\-–|]?\s*Sucharit(?:\s+Pal)?\b/gi, '');
+    value = value.replace(/\bOwned\s+by\s+Sucharit(?:\s+Pal)?\b/gi, '');
+    n.nodeValue = value;
+  }
+  footer.querySelectorAll('[data-owner],.footer-owner').forEach(e => e.remove());
+  // If a year was injected into its own element, clear it rather than removing ©.
+  footer.querySelectorAll('#year,.copyright-year').forEach(e => { e.textContent = ''; });
+}
+
 applyCatalog();
+cleanFooterBranding();
 (async()=>{if(location.protocol==='file:')return;try{catalog=await api('/api/catalog');me=await api('/api/me');online=true;applyCatalog();if(me.user){$('loginButton').textContent='@'+me.user.username;await loadTickets()}}catch{toast('Visual preview mode. Run the included server for Discord, booking and admin features.')}})();
 if('IntersectionObserver'in window){const observer=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('visible');observer.unobserve(e.target)}}),{threshold:.08});document.querySelectorAll('.content-section,.why-section,.closing,.feature').forEach(el=>{el.classList.add('reveal');observer.observe(el)})}
 
