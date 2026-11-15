@@ -1,469 +1,1910 @@
-'use strict';
-const $=id=>document.getElementById(id),esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const classes = {
-  SL:'Sleeper (SL)', '3A':'AC 3 Tier (3A)', '3E':'AC 3 Tier Economy (3E)',
-  '2A':'AC 2 Tier (2A)', '1A':'AC First Class (1A)',
-  CC:'AC Chair Car (CC)', EC:'Executive Chair Car (EC)',
-  '2S':'Second Sitting (2S)',EA:'Anubhuti (EA)',FC:'First Class (FC)',
-  EV:'AC Vistadome (EV)',VS:'Non-AC Vistadome (VS)',
-  GR3A:'Garib Rath AC 3 Tier (3A / G)',GRCC:'Garib Rath Chair Car (CC / J)'
-};
-const quotas = {GN:'General',TQ:'Tatkal',DP:'Duty Pass / Staff'};
-const sleepPrefs = ['No preference','Lower','Middle','Upper','Side Lower','Side Upper'];
-const sitPrefs = ['No preference','Window','Aisle'];
-const prefs = {
-  SL:sleepPrefs,'3A':sleepPrefs,'3E':sleepPrefs,GR3A:[...sleepPrefs,'Side Middle'],
-  '2A':['No preference','Lower','Upper','Side Lower','Side Upper'],
-  '1A':['No preference','Lower','Upper','Cabin','Coupe'],
-  CC:sitPrefs,EC:sitPrefs,'2S':['No preference','Window','Middle','Aisle'],
-  EA:sitPrefs,FC:['No preference','Cabin','Coupe','Window'],EV:sitPrefs,
-  VS:sitPrefs,GRCC:sitPrefs
-};
-let catalog=structuredClone(SWIFT_DEFAULT),me={user:null,configured:false},online=false,tickets=[],results=[],activeTicket=null,adminTab='overview',toastTimer;
-function toast(text){$('toast').textContent=text;$('toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),4500)}
-async function api(url,method='GET',data){const r=await fetch(url,{method,headers:{'Content-Type':'application/json','X-CSRF-Token':me.csrf||''},body:data===undefined?undefined:JSON.stringify(data)});let value;try{value=await r.json()}catch{throw Error('Server is unavailable. Start Swift Rail with npm start.')}if(!r.ok)throw Error(value.error||'Request failed');return value}
-const safe=fn=>(...args)=>{try{return Promise.resolve(fn(...args)).catch(e=>toast(e.message))}catch(e){toast(e.message)}};
-function theme(value){document.documentElement.dataset.theme=value;$('themeToggle').textContent=value==='dark'?'☀':'☾';$('themeToggle').setAttribute('aria-label','Switch to '+(value==='dark'?'light':'dark')+' mode');document.querySelector('meta[name="theme-color"]').content=value==='dark'?'#101729':'#21366b'}
-let initialTheme='light';try{initialTheme=localStorage.getItem('swift.theme')||'light'}catch{}theme(initialTheme);$('themeToggle').onclick=()=>{const value=document.documentElement.dataset.theme==='dark'?'light':'dark';theme(value);try{localStorage.setItem('swift.theme',value)}catch{}};
-const day=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10),dateText=d=>new Date(d+'T12:00:00').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}),duration=m=>Math.floor(m/60)+'h '+m%60+'m';
-$('date').value=day(new Date());$('date').min=$('date').value;$('date').max=day(new Date(Date.now()+90*86400000));
-function arrival(t){const [h,m]=t.departure.split(':').map(Number),n=h*60+m+t.minutes;return String(Math.floor(n/60)%24).padStart(2,'0')+':'+String(n%60).padStart(2,'0')+(n>=1440?' +1 day':'')}
-function imageSafe(v){return typeof v==='string'&&(v===''||/^https:\/\/[^\s<>"']{1,2000}$/.test(v)||/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(v)&&v.length<=1100000)}
-function applyCatalog(){catalog.faqs??=structuredClone(SWIFT_DEFAULT.faqs);const faqList=document.querySelector('.faq-list');if(faqList)faqList.innerHTML=catalog.faqs.map((f,i)=>'<details class="faq-item"><summary><span class="faq-number">'+String(i+1).padStart(2,'0')+'</span><span>'+esc(f.question)+'</span><b aria-hidden="true">+</b></summary><div class="faq-answer"><p>'+esc(f.answer)+'</p></div></details>').join('');const s=catalog.settings;document.title=s.brand+' — Virtual Railway';document.querySelectorAll('.brand').forEach(el=>{el.replaceChildren();const icon=document.createElement('span');icon.className='brand-icon';if(s.logoImage&&imageSafe(s.logoImage)){const img=document.createElement('img');img.src=s.logoImage;img.alt=s.brand+' server logo';img.className='server-logo';icon.append(img);icon.classList.add('has-logo')}else icon.textContent='▥';el.append(icon,document.createTextNode(s.brand))});$('announcement').textContent=s.announcement;document.querySelector('.hero h1').replaceChildren(document.createTextNode(s.headline));document.querySelector('.hero-copy>p').textContent=s.description;document.querySelector('.hero-copy .eyebrow').textContent=s.eyebrow;document.querySelector('#journeys h2').textContent=s.journeyHeading;document.querySelector('#journeys .section-heading p').textContent=s.journeySubtitle;document.querySelector('.footer-note>p').textContent=s.footerText;const art=document.querySelector('.hero-art');art.classList.toggle('custom-image',!!s.heroImage&&imageSafe(s.heroImage));art.style.backgroundImage=s.heroImage&&imageSafe(s.heroImage)?'url("'+s.heroImage+'")':'';$('stations').innerHTML=catalog.stations.map(st=>'<option value="'+esc(st.name)+'">').join('');document.querySelector('.destination-grid').innerHTML=catalog.destinations.map((d,i)=>'<button class="destination '+esc(d.style)+'" data-route-index="'+i+'"><span class="destination-scene">↗</span><span class="destination-top">'+esc(d.tag)+' <b>↗</b></span><span class="destination-bottom"><small>FROM '+esc(d.from).toUpperCase()+' TO</small><strong>'+esc(d.title)+'</strong><span>'+esc(d.subtitle)+'</span></span></button>').join('');document.querySelectorAll('[data-route-index]').forEach(b=>{const d=catalog.destinations[Number(b.dataset.routeIndex)];if(d.image&&imageSafe(d.image)){b.style.backgroundImage='url("'+d.image+'")';b.classList.add('has-image')}b.onclick=()=>{$('from').value=d.from;$('to').value=d.to;hints();$('searchForm').requestSubmit()}});hints();if(results.length){const previous=results[0];results=catalog.trains.filter(t=>t.active&&t.from===previous.from&&t.to===previous.to).map(t=>({...t,date:previous.date,quota:previous.quota}));if(online)refreshAvailability().catch(e=>toast(e.message));else renderResults()}}
-function hints(){['from','to'].forEach(id=>{const s=catalog.stations.find(s=>s.name===$(id).value);$(id+'Code').textContent=s?s.code+' · '+s.fullName:'Select a station'})}
-['from','to'].forEach(id=>$(id).oninput=hints);$('swap').onclick=()=>{[$('from').value,$('to').value]=[$('to').value,$('from').value];hints()};
-function open(html,title='SWIFT RAIL'){const modal=$('modal');modal.classList.remove('admin-dialog');$('modalEyebrow').textContent=title;$('modalContent').innerHTML=html;if(!modal.open)modal.showModal()}
-$('closeModal').onclick=()=>$('modal').close();$('modal').addEventListener('click',e=>{if(e.target===$('modal')){const r=$('modal').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$('modal').close()}});
-// Discord sign-in must never depend on the catalog or ticket API loading.
-// /auth/discord is the server's real OAuth entry point and performs its own
-// configuration checks, returning a meaningful error if OAuth is unavailable.
-function signIn(){
-  if(location.protocol==='file:'){
-    open('<h2>Discord sign-in requires the live Swift Rail website.</h2><p>Open the deployed website to sign in with Discord.</p>','DISCORD SIGN-IN');
-    return;
-  }
-  location.assign('/auth/discord');
-}
-$('loginButton').onclick=safe(async()=>{if(!me.user)return signIn();open('<h2>'+esc(me.user.displayName)+'</h2><p>Signed in as @'+esc(me.user.username)+'</p><button class="secondary" id="logout">Sign out</button>');$('logout').onclick=safe(async()=>{await api('/auth/logout','POST',{});location.reload()})});
-document.querySelectorAll('[data-view]').forEach(b=>b.onclick=safe(async()=>{if(b.dataset.view==='pnr')pnrForm();else if(b.dataset.view==='bookings')await myTickets();else $('from').focus()}));
-let searchSequence=0;
-$('searchForm').onsubmit=safe(async e=>{e.preventDefault();const from=catalog.stations.find(s=>s.name.toLowerCase()===$('from').value.trim().toLowerCase()),to=catalog.stations.find(s=>s.name.toLowerCase()===$('to').value.trim().toLowerCase());if(!from||!to||from.name===to.name)return toast('Choose two different stations from the list.');if(!$('date').checkValidity())return $('date').reportValidity();const sequence=++searchSequence,date=$('date').value,quota=$('quota').value;results=catalog.trains.filter(t=>t.active&&t.from===from.name&&t.to===to.name).map(t=>({...t,date,quota}));$('results').hidden=false;$('resultsTitle').textContent=from.name+' → '+to.name;$('resultsMeta').textContent=dateText(date)+' · '+quotas[quota]+' · '+results.length+' services · Choose your coach below';if(online){$('trainList').innerHTML='<div class="availability-loading"><span></span> Checking coach availability…</div>';try{const data=await api('/api/availability?date='+encodeURIComponent(date));if(sequence!==searchSequence)return;results=results.map(t=>({...t,available:data.trains.find(r=>r.trainId===t.id)?.coaches||{}}))}catch(error){if(sequence!==searchSequence)return;results=results.map(t=>({...t,availabilityError:true}));toast(error.message)}}if(sequence!==searchSequence)return;renderResults();$('results').scrollIntoView({behavior:'smooth'})});
-async function refreshAvailability(){if(!online||!results.length)return;const data=await api('/api/availability?date='+encodeURIComponent(results[0].date));results=results.map(t=>({...t,availabilityError:false,available:data.trains.find(r=>r.trainId===t.id)?.coaches||{}}));renderResults()}
-function renderResults(){const sorted=[...results].sort((a,b)=>$('sort').value==='duration'?a.minutes-b.minutes:$('sort').value==='name'?a.name.localeCompare(b.name):a.departure.localeCompare(b.departure));$('trainList').innerHTML=sorted.map((t,i)=>'<article class="train-card" style="--card-index:'+i+'"><div class="train-topline"><div class="train-identity"><span class="train-number">'+esc(t.id)+'</span><h3>'+esc(t.name)+'</h3></div><span class="train-quota">'+esc(quotas[t.quota])+' · Free virtual journey</span></div><div class="train-times"><div><strong>'+t.departure+'</strong><small>'+esc(t.from)+'</small></div><div class="duration">'+duration(t.minutes)+' · Direct</div><div><strong>'+arrival(t)+'</strong><small>'+esc(t.to)+'</small></div></div><div class="coach-strip">'+t.classes.filter(code=>Object.hasOwn(classes,code)).map(code=>{const seats=online?t.available?.[code]:t.capacity,known=Number.isInteger(seats)&&!t.availabilityError,full=known&&seats<=0;return '<button class="coach-tile '+(full?'coach-full':'')+'" data-reserve="'+i+'" data-coach="'+code+'" '+(full||!known?'disabled':'')+'><span class="coach-class">'+esc(classes[code])+'</span><strong class="coach-seats">'+(!known?'Unavailable':full?'FULL':(online?'AVAILABLE ':'DEMO · ')+seats)+'</strong><span class="coach-action">'+(!known?'Search again':full?'Try another coach':'Book Now ↗')+'</span></button>'}).join('')+'</div><div class="train-card-note">'+(online?'Live virtual inventory · Availability is confirmed when you reserve.':'Preview inventory only · Start the server for live availability and bookings.')+'</div></article>').join('')||'<div class="empty-state">No service matches this route. Try another destination.</div>';$('trainList').querySelectorAll('[data-reserve]').forEach(b=>b.onclick=()=>bookingForm({...sorted[Number(b.dataset.reserve)],coach:b.dataset.coach}))}
+// Swift Rail — Integrated Admin Portal
+// Complete replacement for public/public-upgrade.js
+(() => {
+  'use strict';
+  if (window.__swiftIntegratedAdmin) return;
+  window.__swiftIntegratedAdmin = true;
+  window.SWIFT_RAIL_UI_VERSION = '13.0-auto-rac-wl-duplicate-protection';
+  document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
-$('sort').onchange=renderResults;
-// Passenger booking wizard: details -> captcha -> clearly simulated payment.
-const wizardStyle = document.createElement('style');
-wizardStyle.textContent = `
-  .srw-steps{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 20px}
-  .srw-step{border-radius:99px;background:#edf1f9;color:#45617c;padding:8px 12px;font:700 12px system-ui}
-  .srw-step.active{background:#183965;color:white}
-  .srw-step.passed{background:#d8f5e5;color:#176542}
-  .srw-note{padding:11px 13px;border-radius:10px;background:#fff0de;border:1px solid #edd4b7;color:#754415;margin:10px 0}
-  .srw-captcha{display:flex;align-items:center;justify-content:center;min-height:72px;margin:12px 0;
-    border:2px dashed #b9b2ae;border-radius:12px;background:repeating-linear-gradient(120deg,#fff1d8,#fff1d8 10px,#fce8d0 12px);
-    color:#173c65;font:900 29px ui-monospace,monospace;letter-spacing:9px;user-select:none;transform:skew(-3deg)}
-  .srw-pay{display:grid;gap:9px;margin:18px 0}
-  .srw-pay label{display:flex;align-items:center;gap:10px;padding:13px;border:1px solid #e9c49f;
-    border-radius:11px;background:#fff2df;font-weight:650;cursor:pointer}
-  .srw-pay input{width:auto!important;accent-color:#e27335}
-  .srw-progress{height:7px;border-radius:20px;background:#e8d6c5;overflow:hidden;margin:13px 0}
-  .srw-progress span{display:block;background:linear-gradient(90deg,#163965,#f0772b);height:100%;width:5%;animation:srwload 1.1s ease forwards}
-  @keyframes srwload{to{width:100%}}
-  @media(prefers-reduced-motion:reduce){.srw-progress span{animation:none;width:100%}}
-`;
-document.head.append(wizardStyle);
-
-function bookingForm(t) {
-  if (!me.user) return signIn();
-  if (t.quota === 'DP' && !me.staff) {
-    return toast('Duty Pass requires the staff role or Administrator permission.');
-  }
-
-  const details = {
-    trainId:t.id, date:t.date, coach:t.coach, quota:t.quota,
-    discordUsername:me.user.username
+  const $ = id => document.getElementById(id);
+  const el = (tag, text, cls = '') => {
+    const n = document.createElement(tag);
+    if (text !== undefined) n.textContent = String(text);
+    if (cls) n.className = cls;
+    return n;
   };
-  let challenge = null;
-  let answer = '';
-  const title = `<h2>Book Now • ${esc(t.name)}</h2><p>${esc(t.from)} → ${esc(t.to)} · ${dateText(t.date)} · ${esc(classes[t.coach]||t.coach)}</p>`;
-  const steps = active => '<div class="srw-steps" aria-label="Booking steps">' +
-    ['Passenger details','Verification','Demo payment'].map((name,index) =>
-      `<span class="srw-step ${index+1===active?'active':index+1<active?'passed':''}">${index+1}. ${name}</span>`
-    ).join('') + '</div>';
-
-  function passengerStep() {
-    open(title + steps(1) + `
-      <form id="srwDetails">
-        <div class="modal-input"><label for="srwPassenger">PASSENGER DISPLAY NAME</label>
-          <input id="srwPassenger" minlength="2" maxlength="40" required value="${esc(details.passenger||'')}"></div>
-        <div class="modal-grid">
-          <div class="modal-input"><label for="srwAge">AGE</label>
-            <input id="srwAge" type="number" min="1" max="120" required value="${esc(details.age??'')}"></div>
-          <div class="modal-input"><label for="srwGender">GENDER</label>
-            <select id="srwGender" required>${['Male','Female','Other','Prefer not to say'].map(g=>`<option value="${esc(g)}" ${details.gender===g?'selected':''}>${esc(g)}</option>`).join('')}</select></div>
-        </div>
-        <div class="modal-grid">
-          <div class="modal-input"><label for="srwCitizenship">CITIZENSHIP</label>
-            <select id="srwCitizenship" required>${['Indian','Other','Prefer not to say'].map(g=>`<option value="${esc(g)}" ${details.citizenship===g?'selected':''}>${esc(g)}</option>`).join('')}</select></div>
-          <div class="modal-input"><label for="srwRoblox">ROBLOX USERNAME</label>
-            <input id="srwRoblox" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" required value="${esc(details.robloxUsername||'')}"></div>
-        </div>
-        <div class="modal-grid">
-          <div class="modal-input"><label for="srwDiscord">DISCORD USERNAME</label><input id="srwDiscord" value="${esc(me.user.username)}" readonly></div>
-          <div class="modal-input"><label for="srwPreference">SEAT / BERTH PREFERENCE</label>
-            <select id="srwPreference">${(prefs[t.coach]||['No preference']).map(p=>`<option ${p===details.preference?'selected':''}>${esc(p)}</option>`).join('')}</select></div>
-        </div>
-        <p class="srw-note">Only age, gender and citizenship category are requested—never an ID number, address or banking information. All journeys are virtual.</p>
-        <button type="submit" class="primary full">Next • Verification →</button>
-      </form>`, 'PASSENGER DETAILS');
-    $('srwDetails').onsubmit = safe(async e => {
-      e.preventDefault();
-      details.passenger = $('srwPassenger').value.trim();
-      details.age = Number($('srwAge').value);
-      details.gender = $('srwGender').value;
-      details.citizenship = $('srwCitizenship').value;
-      details.robloxUsername = $('srwRoblox').value.trim();
-      details.preference = $('srwPreference').value;
-      await verificationStep();
-    });
-  }
-
-  async function verificationStep(reload = true) {
-    if (reload || !challenge) challenge = await api('/api/booking-captcha');
-    open(title + steps(2) + `
-      <p>Enter the characters shown below. This is Swift Rail's own demonstration verification, not an official IRCTC captcha.</p>
-      <div class="srw-captcha" aria-label="Captcha characters">${esc(challenge.captchaText)}</div>
-      <form id="srwCaptchaForm">
-        <div class="modal-input"><label for="srwCaptchaAnswer">CAPTCHA CHARACTERS</label>
-          <input id="srwCaptchaAnswer" required autocomplete="off" maxlength="6" minlength="6" placeholder="Enter 6 characters" style="text-transform:uppercase"></div>
-        <div class="ticket-actions"><button type="button" class="secondary" id="srwNewCaptcha">↻ New Captcha</button>
-          <button type="button" class="secondary" id="srwBackDetails">← Back</button>
-          <button type="submit" class="primary">Next • Demo Payment →</button></div>
-      </form>`, 'HUMAN VERIFICATION');
-    $('srwNewCaptcha').onclick = safe(() => verificationStep(true));
-    $('srwBackDetails').onclick = passengerStep;
-    $('srwCaptchaForm').onsubmit = safe(e => {
-      e.preventDefault();
-      answer = $('srwCaptchaAnswer').value.trim().toUpperCase();
-      paymentStep();
-    });
-  }
-
-  function paymentStep() {
-    open(title + steps(3) + `
-      <div class="srw-note"><strong>DEMO CHECKOUT — ₹0.00</strong><p>This is a simulation for Roblox roleplay. No money moves and no real payment details are accepted.</p></div>
-      <form id="srwPaymentForm">
-        <div class="srw-pay">
-          <label><input type="radio" name="srwMethod" value="DEMO_UPI" checked> ◈ Demo UPI animation</label>
-          <label><input type="radio" name="srwMethod" value="DEMO_WALLET"> ◉ Demo Wallet animation</label>
-          <label><input type="radio" name="srwMethod" value="DEMO_CARD"> ▣ Demo Card animation (no card number)</label>
-        </div>
-        <div id="srwPayProgress" role="status" aria-live="polite"></div>
-        <div class="ticket-actions"><button type="button" class="secondary" id="srwBackCaptcha">← Back</button>
-          <button id="srwPayNow" type="submit" class="primary">Book Now • Complete Demo Checkout →</button></div>
-      </form>`, 'DEMO PAYMENT');
-    $('srwBackCaptcha').onclick = safe(() => verificationStep(false));
-    $('srwPaymentForm').onsubmit = safe(async e => {
-      e.preventDefault();
-      const button = $('srwPayNow');
-      if (button.disabled) return;
-      button.disabled = true;
-      const progress = $('srwPayProgress');
-      progress.innerHTML = '<p>Simulating secure checkout… no real payment is taking place.</p><div class="srw-progress"><span></span></div>';
-      try {
-        const demo = await api('/api/mock-payment', 'POST', {
-          captchaId:challenge.captchaId,
-          captchaAnswer:answer,
-          method:new FormData($('srwPaymentForm')).get('srwMethod')
-        });
-        await new Promise(resolve => setTimeout(resolve, 1100));
-        const booked = await api('/api/bookings', 'POST', {
-          ...details, paymentToken:demo.paymentToken
-        });
-        try { await loadTickets(); } catch (err) { console.warn('Ticket refresh:', err); }
-        try { await refreshAvailability(); } catch (err) { console.warn('Availability refresh:', err); }
-        showTicket(booked, true);
-        toast('Booking request submitted. Staff approval is required.');
-      } catch (err) {
-        progress.replaceChildren();
-        if (/captcha/i.test(err.message)) {
-          toast(err.message);
-          await verificationStep(true);
-        } else {
-          toast(err.message);
-        }
-      } finally {
-        button.disabled = false;
-      }
-    });
-  }
-
-  passengerStep();
-}
-
-async function loadTickets(){tickets=me.user?await api('/api/bookings'):[];$('ticketCount').textContent=tickets.filter(t=>['Pending','Confirmed'].includes(t.status)).length}
-function ticketMarkup(t){return '<div class="ticket-box"><div class="eyebrow">VIRTUAL PNR · '+esc(t.status).toUpperCase()+'</div><div class="pnr-code">'+esc(t.pnr)+'</div>'+[['Passenger',t.passenger],['Roblox',t.robloxUsername],['Discord','@'+t.discordUsername],['Train',t.trainId+' · '+t.trainName],['Journey',t.from+' → '+t.to],['Date',dateText(t.date)],['Time',t.departure+' → '+arrival(t)],['Coach / Quota',classes[t.coach]+' / '+quotas[t.quota]],['Coach / Seat',t.status==='Confirmed'?(t.coachId||'Coach '+(t.coachNumber||1))+' / '+t.seat:'Awaiting staff allocation'],['Berth / Seat Type',t.status==='Confirmed'?(t.berthType||'Refer to staff chart'):'Not yet assigned'],['Requested preference',t.preference],['Total','Free virtual ticket']].map(([k,v])=>'<div class="ticket-row"><span>'+esc(k)+'</span><span>'+esc(v)+'</span></div>').join('')+'</div>'}
-function showTicket(t, fresh = false) {
-  activeTicket = t;
-  const confirmed = t.status === 'Confirmed';
-  const pdfButton = confirmed ? '<button class="primary" id="download">Download PDF ↓</button>' : '';
-  const pendingMessage = t.status === 'Pending'
-    ? '<p class="srw-note">Request received. Your ticket is Pending administrator approval. PDF download will appear after confirmation.</p>'
-    : '';
-  open(
-    '<h2>' + (fresh && !confirmed ? 'Booking request received.' : confirmed ? 'Your confirmed Swift Rail ticket' : 'Your virtual ticket') + '</h2>' +
-    pendingMessage + ticketMarkup(t) + '<div class="ticket-actions">' + pdfButton +
-    '<button class="secondary" id="copy">Copy PNR</button>' +
-    (['Confirmed','Pending'].includes(t.status) ? '<button class="secondary danger" id="cancel">Cancel booking</button>' : '') +
-    '</div>'
-  );
-  if (confirmed && $('download')) $('download').onclick = safe(() => download(t));
-  $('copy').onclick = safe(async () => {
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(t.pnr);
-      toast('PNR copied');
-    } else toast(t.pnr);
-  });
-  if ($('cancel')) $('cancel').onclick = () => {
-    open('<h2>Cancel this journey?</h2><p>' + esc(t.pnr) + ' · ' + esc(t.from) + ' → ' + esc(t.to) + '</p>' +
-      '<div class="ticket-actions"><button class="primary" id="keep">Keep ticket</button>' +
-      '<button class="secondary danger" id="confirmCancel">Confirm cancellation</button></div>');
-    $('keep').onclick = () => showTicket(t);
-    $('confirmCancel').onclick = safe(async () => {
-      const updated = await api('/api/bookings/' + t.pnr + '/cancel', 'POST', {});
-      await loadTickets();
-      try { await refreshAvailability(); } catch {}
-      showTicket(updated);
-      toast('Virtual ticket cancelled');
-    });
-  };
-}
-
-function pnrForm(){if(!me.user)return signIn();open('<h2>Track your PNR</h2><p>Find tickets booked with your Discord account, across devices.</p><form id="pnrForm"><div class="modal-input"><label for="pnr">VIRTUAL PNR</label><input id="pnr" pattern="[Ss][Rr][A-Za-z0-9]{8}" maxlength="10" required placeholder="SRXXXXXXXX" style="text-transform:uppercase"></div><button class="primary full">Check status ↗</button></form>');$('pnrForm').onsubmit=safe(async e=>{e.preventDefault();showTicket(await api('/api/bookings/'+$('pnr').value.toUpperCase()))})}
-async function myTickets(){if(!me.user)return signIn();await loadTickets();open('<h2>My tickets</h2><p>Your Swift Rail bookings, linked to Discord.</p>'+tickets.map((t,i)=>'<div class="saved-ticket"><button class="secondary" data-ticket="'+i+'">View ↗</button><h3>'+esc(t.from)+' → '+esc(t.to)+'</h3><small>'+dateText(t.date)+' · '+esc(t.pnr)+' · '+esc(t.status)+'</small></div>').join('')+(tickets.length?'':'<div class="empty-state">No tickets yet. Find a train to begin.</div>'));document.querySelectorAll('[data-ticket]').forEach(b=>b.onclick=()=>showTicket(tickets[Number(b.dataset.ticket)]))}
-async function download(t){
-  if (t.status !== 'Confirmed') throw Error('PDF is available after staff confirmation only.');
-  const response=await fetch('/api/bookings/'+encodeURIComponent(t.pnr)+'/pdf',{credentials:'same-origin',cache:'no-store'});
-  if(!response.ok){let error={};try{error=await response.json()}catch{}throw Error(error.error||'PDF download failed (HTTP '+response.status+').')}
-  const mime=(response.headers.get('Content-Type')||'').toLowerCase();
-  if(!mime.includes('application/pdf'))throw Error('Server did not return a PDF. Please check the booking PDF endpoint.');
-  const blob=await response.blob();
-  const url=URL.createObjectURL(blob),a=document.createElement('a');
-  a.href=url;a.download='Swift-Rail-'+t.pnr+'.pdf';document.body.append(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),30000);
-}
-function saveBlob(value,name,type){const url=URL.createObjectURL(new Blob([value],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000)}
-// The portal UI never grants access. Every admin API call is independently authorized by the server.
-// Admin navigation: one server verification when entering, no extra catalog fetch on every tab.
-$('adminButton').onclick=safe(async()=>{
-  if(!me.user)return signIn();
-  catalog=await api('/api/admin/catalog');
-  catalog.faqs??=structuredClone(SWIFT_DEFAULT.faqs);
-  adminHome('overview');
-});
-
-function openV2Admin(){
-  const old=$('modal');if(old?.open)old.close();
-  return import('/public-upgrade.js?sr-v2=2').then(()=>{
-    const b=[...document.querySelectorAll('#srv2-bar button')].find(el=>el.textContent.includes('Admin Centre'));
-    if(!b)throw Error('Admin Centre V2 loaded, but its launcher is missing. Check browser Console.');
-    b.click();
-  });
-}
-// Ensure the independent V2 controls load even if the server did not inject the script tag.
-if(location.protocol.startsWith('http')){
-  import('/public-upgrade.js?sr-v2=2').catch(error=>{
-    console.warn('Swift Rail V2 is not available:',error.message);
-  });
-}
-
-function adminHome(tab='overview'){
-  adminTab=tab;
-  const currentCatalog=catalog;
-  currentCatalog.faqs??=structuredClone(SWIFT_DEFAULT.faqs);
-  open('<h2>Swift Rail control centre</h2><p>Manage routes, stations, and settings. Administrator access is verified by the server.</p><div class="admin-layout"><aside class="admin-nav">'+['overview','stations','trains','destinations','faqs','settings','bookings','audit'].map(t=>'<button class="secondary '+(t===tab?'selected':'')+'" data-tab="'+t+'">'+t[0].toUpperCase()+t.slice(1)+'</button>').join('')+'<button class="primary" id="launchV2">Admin Centre V2 ↗</button></aside><div id="adminBody"></div></div>','ADMIN PORTAL');
-  $('modal').classList.add('admin-dialog');
-  document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=safe(()=>adminHome(b.dataset.tab)));
-  $('launchV2').onclick=safe(openV2Admin);
-  const target=$('adminBody');
-
-  if(tab==='overview'){
-    target.innerHTML='<div class="stat-grid">'+[['Stations',catalog.stations.length],['Trains',catalog.trains.length],['Destinations',catalog.destinations.length]].map(([name,n])=>'<div class="stat"><strong>'+n+'</strong><small>'+name+'</small></div>').join('')+'</div><p>Manage your stations, trains, coach capacity, destinations, FAQs, website settings and announcements.</p><button class="secondary" id="exportCatalog">Export content backup</button><div class="modal-input"><label for="importCatalog">RESTORE CONTENT BACKUP (JSON)</label><input id="importCatalog" type="file" accept="application/json"></div>';
-    $('exportCatalog').onclick=()=>saveBlob(JSON.stringify(catalog,null,2),'Swift-Rail-content.json','application/json');
-    $('importCatalog').onchange=safe(async e=>{
-      const f=e.target.files[0];if(!f)return;
-      if(f.size>6000000)throw Error('Maximum backup size: 6 MB.');
-      const imported=JSON.parse(await f.text());
-      imported.revision=catalog.revision;
-      open('<h2>Restore content backup?</h2><p>Existing tickets remain unchanged.</p><button class="primary" id="restore">Restore content</button><button class="secondary" id="cancelRestore">Back</button>');
-      $('cancelRestore').onclick=()=>adminHome('overview');
-      $('restore').onclick=safe(async()=>{
-        catalog=await api('/api/admin/catalog','PUT',imported);
-        applyCatalog();adminHome('overview');toast('Backup restored');
-      });
-    });
-    return;
-  }
-
-  if(tab==='settings'){
-    // Settings is an actual panel, not a forced editor that traps Back navigation.
-    target.innerHTML='<div class="admin-toolbar"><strong>Website settings</strong><button class="primary" id="editSettings">Edit settings</button></div><p>Manage the brand, homepage text, announcement, and images.</p><button class="secondary" id="goOverview">← Back to Overview</button>';
-    $('editSettings').onclick=()=>editItem('settings',0);
-    $('goOverview').onclick=()=>adminHome('overview');
-    return;
-  }
-
-  if(tab==='bookings'||tab==='audit'){
-    target.innerHTML='<p>Loading '+esc(tab)+'…</p>';
-    api('/api/admin/'+tab).then(list=>{
-      if(adminTab!==tab||!document.getElementById('adminBody'))return;
-      target.innerHTML='<div class="admin-toolbar"><strong>'+esc(tab)+'</strong>'+(tab==='bookings'?'<button class="primary" id="pendingAdmin">Review Pending Bookings ↗</button>':'')+'</div>'+
-        (list.length?list.map(v=>'<div class="admin-row"><div><strong>'+esc(tab==='bookings'?v.pnr+' · '+v.passenger:v.action)+'</strong><small>'+esc(tab==='bookings'?v.from+' → '+v.to+' · '+v.date+' · '+v.status+' · Discord @'+v.discordUsername:v.actor+' · '+v.at)+'</small></div></div>').join(''):'<p>No records available.</p>');
-      if(tab==='bookings')$('pendingAdmin').onclick=safe(openV2Admin);
-    }).catch(err=>{if(document.getElementById('adminBody')===target)target.textContent='Could not load '+tab+': '+err.message});
-    return;
-  }
-
-  const list=Array.isArray(catalog[tab])?catalog[tab]:[];
-  target.innerHTML='<div class="admin-toolbar"><strong>'+esc(tab)+'</strong><div class="ticket-actions"><button class="primary" id="addItem">Add '+esc(tab.slice(0,-1))+' +</button><button class="secondary danger" id="removeAll">Remove All</button></div></div>'+
-    list.map((v,i)=>'<div class="admin-row"><div><strong>'+esc(v.name||v.title||v.question)+'</strong><small>'+esc(tab==='trains'?v.id+' · '+v.from+' → '+v.to+' · '+(v.active?'Active':'Inactive'):tab==='stations'?v.code+' · '+v.fullName:tab==='faqs'?v.answer:v.from+' → '+v.to)+'</small></div><div><button class="secondary" data-edit="'+i+'">Edit</button> <button class="secondary danger" data-delete="'+i+'">Remove</button></div></div>').join('')+
-    (!list.length?'<p>No entries yet.</p>':'');
-  $('addItem').onclick=()=>editItem(tab,-1);
-  $('removeAll').onclick=safe(async()=>{
-    const phrase='REMOVE ALL '+tab.toUpperCase();
-    if(prompt('Type '+phrase+' to delete every '+tab+' entry:')!==phrase)return;
-    // Authenticated server endpoint: refuses removing stations while trains still depend on them.
-    await api('/api/admin/remove-all-'+tab,'POST',{confirm:phrase});
-    catalog=await api('/api/admin/catalog');applyCatalog();adminHome(tab);
-    toast('Removed all '+tab);
-  });
-  document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editItem(tab,Number(b.dataset.edit)));
-  document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>{
-    const i=Number(b.dataset.delete);
-    open('<h2>Remove this item?</h2><p>For a train with booked tickets, consider setting Active to false instead.</p><div class="ticket-actions"><button class="primary" id="noDelete">Go back</button><button class="secondary danger" id="yesDelete">Remove item</button></div>');
-    $('noDelete').onclick=()=>adminHome(tab);
-    $('yesDelete').onclick=safe(async()=>{
-      const next=structuredClone(catalog);next[tab].splice(i,1);
-      catalog=await api('/api/admin/catalog','PUT',next);
-      applyCatalog();adminHome(tab);toast('Item removed');
-    });
-  });
-}
-
-function editItem(type,index){
-  const first=catalog.stations?.[0]?.name||'',second=catalog.stations?.[1]?.name||first;
-  const defaults={
-    faqs:{question:'',answer:''},
-    stations:{name:'',code:'',fullName:''},
-    trains:{id:'',name:'',from:first,to:second,departure:'09:00',minutes:120,capacity:72,classes:['SL'],active:true},
-    destinations:{title:'',from:first,to:second,subtitle:'',tag:'',image:'',style:'coast'}
-  };
-  const v=structuredClone(type==='settings'?{logoImage:'',...catalog.settings}:index<0?defaults[type]:catalog[type][index]);
-  const labels={question:'FAQ question',answer:'FAQ answer',name:'Name',code:'Station code',fullName:'Full station name',id:'Unique train ID',from:'Departure station',to:'Arrival station',departure:'Departure time',minutes:'Duration (minutes)',capacity:'Seats per coach class / date',classes:'Coach classes (SL, 3A, 2A, 1A, CC, EC, 2S)',active:'Service active',title:'Destination title',subtitle:'Destination subtitle',tag:'Card label',image:'Card image URL or upload',style:'Fallback card style',brand:'Brand name',headline:'Hero heading',description:'Hero description',eyebrow:'Hero top label',announcement:'Announcement',logoImage:'Server logo (PNG/JPEG/WebP URL or upload)',heroImage:'Hero image URL or upload',journeyHeading:'Destination section heading',journeySubtitle:'Destination section subtitle',footerText:'Footer description'};
-  const field=(key,value)=>{
-    let input;
-    if(key==='answer')input='<textarea name="answer" required maxlength="2000">'+esc(value)+'</textarea>';
-    else if(key==='from'||key==='to')input='<select name="'+key+'">'+catalog.stations.map(s=>'<option '+(s.name===value?'selected':'')+'>'+esc(s.name)+'</option>').join('')+'</select>';
-    else if(key==='active')input='<select name="active"><option value="true" '+(value?'selected':'')+'>Yes</option><option value="false" '+(!value?'selected':'')+'>No</option></select>';
-    else if(key==='style')input='<select name="style">'+['coast','desert','city','river'].map(s=>'<option '+(s===value?'selected':'')+'>'+s+'</option>').join('')+'</select>';
-    else if(key==='classes')input='<div class="coach-options">'+Object.entries(classes).map(([code,name])=>'<label class="coach-check"><input type="checkbox" name="coachOptions" value="'+code+'" '+(value.includes(code)?'checked':'')+'><span>'+esc(name)+'</span></label>').join('')+'</div>';
-    else if(key==='image'||key==='heroImage'||key==='logoImage')input='<input name="'+key+'" value="'+esc(value)+'" placeholder="https://…"><input type="file" data-image-field="'+key+'" accept="image/png,image/jpeg,image/webp">';
-    else input='<input name="'+key+'" value="'+esc(Array.isArray(value)?value.join(','):value)+'" type="'+(['minutes','capacity'].includes(key)?'number':key==='departure'?'time':'text')+'" required>';
-    return '<div class="'+(['description','announcement','footerText','image','heroImage','logoImage','classes','question','answer'].includes(key)?'wide':'')+'"><label>'+esc(labels[key]||key)+'</label>'+input+'</div>';
-  };
-  open('<h2>'+(index<0?'Add':'Edit')+' '+esc(type)+'</h2><form id="editForm"><div class="admin-editor">'+Object.entries(v).map(([k,val])=>field(k,val)).join('')+'</div><div id="editError" role="alert" style="color:#a21b24;font-weight:700;margin-top:10px"></div><div class="ticket-actions" style="margin-top:20px"><button class="primary" type="submit" id="saveEdit">Save changes</button><button class="secondary" type="button" id="backAdmin">Back</button></div></form>','CONTENT EDITOR');
-  $('modal').classList.add('admin-dialog');
-  const backTab=type==='settings'?'settings':type;
-  // Back changes the UI immediately. It NEVER reopens the same settings editor.
-  $('backAdmin').onclick=()=>adminHome(backTab);
-  document.querySelectorAll('[data-image-field]').forEach(input=>input.onchange=safe(async()=>{
-    const f=input.files[0];if(!f)return;
-    if(!['image/png','image/jpeg','image/webp'].includes(f.type)||f.size>750000)throw Error('Choose PNG, JPEG or WebP under 750 KB');
-    const imageData=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(f)});
-    $('editForm').elements[input.dataset.imageField].value=imageData;
-    toast('Image attached. Save changes to publish.');
-  }));
-  $('editForm').onsubmit=async event=>{
-    event.preventDefault();
-    const form=event.currentTarget,save=$('saveEdit'),errorBox=$('editError');
-    if(save.disabled)return;
-    errorBox.textContent='';save.disabled=true;save.textContent='Saving…';
-    try{
-      const values=Object.fromEntries(new FormData(form));
-      if(type==='trains'){
-        values.minutes=Number(values.minutes);values.capacity=Number(values.capacity);
-        values.active=values.active==='true';
-        values.classes=new FormData(form).getAll('coachOptions');
-        delete values.coachOptions;
-        if(!values.classes.length)throw Error('Select at least one coach class.');
-      }
-      const next=structuredClone(catalog);
-      if(type==='settings')next.settings=values;
-      else if(index<0)next[type].push(values);
-      else next[type][index]=values;
-      // Server checks Discord Admin role and validates the entire catalog.
-      catalog=await api('/api/admin/catalog','PUT',next);
-      applyCatalog();adminHome(backTab);toast('Changes saved for everyone');
-    }catch(error){
-      errorBox.textContent='Save failed: '+error.message;
-      errorBox.scrollIntoView({block:'nearest'});
-    }finally{
-      save.disabled=false;save.textContent='Save changes';
+  const css = el('style');
+  css.textContent = `
+    #srv2-bar { display:none!important; }
+    #sr-panel { color:#193456; font:14px system-ui,sans-serif; }
+    #sr-panel * { box-sizing:border-box; }
+    #sr-panel .sr-layout { display:grid; grid-template-columns:175px minmax(0,1fr); gap:18px; }
+    #sr-panel .sr-nav { display:flex; flex-direction:column; gap:7px; }
+    #sr-panel button { cursor:pointer; border:1px solid #dbb89c; padding:9px 12px; border-radius:9px; background:#fff1e3; color:#193456; font:600 13px system-ui; }
+    #sr-panel button:disabled { cursor:not-allowed; opacity:.5; }
+    #sr-panel button.selected,#sr-panel button.primary { background:#153965; border-color:#153965; color:#fff; }
+    #sr-panel button.danger { background:#ae2926; border-color:#ae2926; color:#fff; }
+    #sr-panel .sr-nav button { text-align:left; }
+    #sr-panel .sr-card { margin:10px 0; border:1px solid #dfc6ad; border-radius:12px; background:#fff0df; padding:13px; }
+    #sr-panel .sr-actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; align-items:center; }
+    #sr-panel .sr-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; }
+    #sr-panel .sr-field { display:flex; flex-direction:column; gap:5px; margin:8px 0; font-size:12px; font-weight:650; }
+    #sr-panel .sr-field input,#sr-panel .sr-field select,#sr-panel .sr-field textarea { width:100%; min-width:0; padding:10px; border-radius:8px; border:1px solid #c8a989; background:#fffaf4; color:#193456; font:14px system-ui; }
+    #sr-panel .sr-field input[type=checkbox] { width:auto; }
+    #sr-panel .sr-field textarea { min-height:80px; }
+    #sr-panel .sr-note { color:#60738a; font-size:12px; }
+    #sr-panel .sr-error { color:#961e22; background:#ffe9e7; padding:10px; border-radius:8px; margin:10px 0; }
+    #sr-panel .sr-good { color:#17633d; background:#e6f9ed; padding:10px; border-radius:8px; margin:10px 0; }
+    #sr-panel .sr-seats { display:grid; grid-template-columns:repeat(8,minmax(30px,1fr)); gap:5px; margin:12px 0; }
+    #sr-panel .sr-seats button { padding:10px 2px; background:#e1f4e9; }
+    #sr-panel .sr-seats button[aria-pressed=true] { background:#1b66ac; color:white; }
+    #sr-panel .sr-seats button:disabled { background:#f2cdcd; color:#8e3131; }
+    #sr-panel .sr-content { min-width:0; }
+    @media(max-width:700px) {
+      #sr-panel .sr-layout { grid-template-columns:1fr; }
+      #sr-panel .sr-nav { flex-direction:row; overflow-x:auto; }
+      #sr-panel .sr-nav button { white-space:nowrap; }
+      #sr-panel .sr-seats { grid-template-columns:repeat(6,minmax(28px,1fr)); }
     }
+  `;
+  css.textContent += `
+    #sr-panel .sr-nav button { transition: transform .15s ease,background .15s ease,box-shadow .15s ease; }
+    #sr-panel .sr-nav button:hover { transform:translateX(3px);box-shadow:0 3px 9px #17376522; }
+    #sr-panel .sr-card { animation:srCardIn .22s ease both;transition:transform .15s ease,box-shadow .15s ease; }
+    #sr-panel .sr-card:hover { transform:translateY(-2px);box-shadow:0 5px 16px #122d4d14; }
+    #sr-panel .sr-content { animation:srPanelIn .22s ease both; }
+    #sr-panel .sr-coach-card { min-width:0; }
+    #sr-panel .sr-coach-preview {font:600 12px system-ui;color:#305b81;word-break:break-word;margin:7px 0}
+    #sr-panel .sr-seats button {font-size:11px;display:grid;gap:1px;min-height:49px;align-content:center}
+    #sr-panel .sr-seats button small {font-size:9px;opacity:.8}
+    #sr-panel .sr-seat-key {font-size:12px;color:#536477;padding:6px 0}
+    @keyframes srPanelIn {from{opacity:.55;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes srCardIn {from{opacity:.5;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+    @media(prefers-reduced-motion:reduce){#sr-panel .sr-card,#sr-panel .sr-content{animation:none}#sr-panel button{transition:none}}
+    #sr-panel .sr-dest-preview {display:block;width:100%;height:132px;object-fit:cover;border-radius:10px;background:linear-gradient(120deg,#3a77a8,#f6ae59);margin:7px 0}
+    #sr-panel .sr-image-status {font-size:12px;font-weight:600;color:#47617c}
+  `;
+
+  css.textContent += `
+    /* The train visual is an unframed illustration, not a card or animation. */
+    .hero-art.sr-image-hero {
+      display:flex!important; position:relative; align-items:center;justify-content:center;
+      min-height:340px!important; padding:0!important; margin:0!important;
+      border:0!important; border-radius:0!important; box-shadow:none!important;
+      background:radial-gradient(ellipse at 52% 52%,rgba(255,240,224,.64),transparent 72%)!important;
+      overflow:visible!important; isolation:isolate;
+    }
+    .hero-art.sr-image-hero::before,.hero-art.sr-image-hero::after {content:none!important;display:none!important;}
+    .hero-art.sr-image-hero .sr-train-illustration {
+      display:block;width:min(100%,660px);height:410px;object-fit:cover;object-position:center;
+      border:0!important;border-radius:0!important;box-shadow:none!important;
+      -webkit-mask-image:radial-gradient(ellipse 76% 76% at 50% 50%,#000 58%,transparent 98%);
+      mask-image:radial-gradient(ellipse 76% 76% at 50% 50%,#000 58%,transparent 98%);
+      filter:saturate(1.04) contrast(1.02);
+    }
+    :root[data-theme="dark"] .hero-art.sr-image-hero {
+      background:radial-gradient(ellipse at 53% 47%,rgba(39,72,106,.6),transparent 74%)!important;
+    }
+    :root[data-theme="dark"] .hero-art.sr-image-hero .sr-train-illustration {
+      filter:saturate(.82) brightness(.79) contrast(1.12);
+    }
+    :root[data-theme="light"] .hero-art.sr-image-hero .sr-train-illustration {
+      filter:saturate(1.06) brightness(1.025);
+    }
+    #pauseMotion {display:none!important;}
+    :root[data-theme="dark"] #sr-panel>h2,
+    :root[data-theme="dark"] #sr-content>h3 {color:#EAF3FF!important;}
+    :root[data-theme="light"] #sr-panel>h2,
+    :root[data-theme="light"] #sr-content>h3 {color:#15375C!important;}
+    @media(max-width:650px){
+      .hero-art.sr-image-hero{min-height:270px!important;}
+      .hero-art.sr-image-hero .sr-train-illustration{height:300px;width:100%;}
+    }
+  `;
+
+  css.textContent += `
+    /* V9: unframed, text-free illustrated Indian train. Native page theme shows through alpha. */
+    .hero-art.sr-image-hero {
+      background:none!important;box-shadow:none!important;border:none!important;
+      border-radius:0!important;min-height:unset!important;padding:0!important;
+      overflow:visible!important;display:flex!important;align-items:flex-end!important;
+      justify-content:center!important;
+    }
+    .hero-art.sr-image-hero .sr-train-illustration {
+      width:min(100%,740px)!important;height:auto!important;max-height:440px!important;
+      object-fit:contain!important;object-position:center bottom!important;
+      mask:none!important;-webkit-mask-image:none!important;
+      background:none!important;border:none!important;box-shadow:none!important;
+      border-radius:0!important;filter:saturate(1.02) brightness(1.015)!important;
+    }
+    :root[data-theme="dark"] .hero-art.sr-image-hero,
+    [data-theme="dark"] .hero-art.sr-image-hero {
+      background:none!important;
+    }
+    :root[data-theme="dark"] .hero-art.sr-image-hero .sr-train-illustration,
+    [data-theme="dark"] .hero-art.sr-image-hero .sr-train-illustration {
+      filter:brightness(.78) contrast(1.14) saturate(.91)!important;
+    }
+    :root[data-theme="light"] .hero-art.sr-image-hero .sr-train-illustration {
+      filter:brightness(1.02) saturate(1.05)!important;
+    }
+    /* V9: one visible focus outline per station field (avoid nested double boxes). */
+    #searchForm .station-field input,
+    #searchForm .station-field input:hover,
+    #searchForm .station-field input:focus,
+    #searchForm input#from,
+    #searchForm input#to,
+    #searchForm input#from:focus,
+    #searchForm input#to:focus {
+      outline:none!important;box-shadow:none!important;
+      border:0!important;border-radius:0!important;background:transparent!important;
+    }
+    #searchForm .station-field:focus-within {
+      outline:2px solid #D96922!important;outline-offset:1px;
+      border-radius:12px;box-shadow:none!important;
+    }
+    #sr-panel .sr-archive-menu[hidden] { display:none!important; }
+    #sr-panel .sr-archive-menu { margin:10px 0; padding:12px 14px;
+      border:1px solid #ddb797;background:#fff2e7;border-radius:12px; }
+    @media(max-width:650px){
+      .hero-art.sr-image-hero { min-height:210px!important; }
+      .hero-art.sr-image-hero .sr-train-illustration { max-height:300px!important; }
+    }
+  `;
+
+  css.textContent += `
+    /* V10: the hero is an admin-managed URL image, never a hardcoded scene. */
+    .hero-art.sr-managed-hero {background:none!important;border:0!important;box-shadow:none!important;border-radius:0!important;min-height:0!important;}
+    .hero-art.sr-managed-hero.sr-hero-empty {display:none!important;}
+    .hero-art.sr-managed-hero .sr-hero-custom-img {display:block;width:min(100%,750px);max-height:440px;height:auto;object-fit:contain;border:0;box-shadow:none;background:none;}
+    :root[data-theme='dark'] .hero-art.sr-managed-hero .sr-hero-custom-img {filter:brightness(.84) saturate(.94);}
+    :root[data-theme='light'] .hero-art.sr-managed-hero .sr-hero-custom-img {filter:none;}
+    .hero:has(.hero-art.sr-hero-empty) {grid-template-columns:minmax(0,1fr)!important;}
+    #sr-panel .sr-dest-preview[hidden] {display:none!important;}
+    .destination-grid .destination.sr-v10-destination:not(.sr-photo-card) {background:#e7edee!important;}
+    .destination-grid .destination.sr-v10-destination:not(.sr-photo-card) .destination-bottom {color:#16385e;}
+    .sr-popular-panel {position:fixed;z-index:99999;background:#fff7ee;border:1px solid #e3ba94;box-shadow:0 20px 45px #132b4a40;border-radius:14px;padding:9px;max-height:350px;overflow:auto;color:#15375c;box-sizing:border-box;}
+    .sr-popular-heading {font:800 11px system-ui;letter-spacing:.09em;color:#9a6041;margin:7px 9px 8px;}
+    .sr-popular-choice {display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;border:0;background:transparent;color:#173653;padding:10px 12px;text-align:left;border-radius:8px;font:600 13px system-ui;cursor:pointer;}
+    .sr-popular-choice:hover,.sr-popular-choice:focus-visible {background:#ffdfc4;outline:none;}
+    .sr-popular-choice small {font-size:11px;color:#8e6e59;white-space:nowrap;}
+    .sr-popular-empty {padding:8px 10px;font:13px system-ui;color:#6b7a8d;}
+    :root[data-theme='dark'] .sr-popular-panel {background:#182941;color:#ebf4ff;border-color:#355274;}
+    :root[data-theme='dark'] .sr-popular-choice {color:#edf6ff;}
+    :root[data-theme='dark'] .sr-popular-choice:hover {background:#254563;}
+  `;
+  css.textContent += `
+    #sr-panel .sr-route-section { margin:19px 0 24px; padding:19px; border:2px solid #e7a76e; border-radius:15px; background:linear-gradient(120deg,#fff8ef,#fff1e0); box-shadow:0 5px 18px #a4571e13; }
+    #sr-panel .sr-route-section h3 { margin:0 0 8px; font-size:20px; color:#153965; }
+    #sr-panel .sr-route-summary { display:block; padding:10px 12px; border-radius:9px; color:#143c68; background:#e6f0ff; font-weight:700; font-size:13px; margin:12px 0; overflow-wrap:anywhere; }
+    #sr-panel .sr-route-section .sr-stop-rows { display:grid; gap:10px; }
+    #sr-panel .sr-route-section .sr-card { background:#fffaf4; }
+    #sr-panel .sr-route-section .sr-add-stop { border-color:#153965; background:#153965; color:#fff; padding:12px 17px; font-size:14px; }
+    #sr-panel .sr-route-version { color:#687991; font:600 11px system-ui; margin:3px 0 12px; }
+    @media(prefers-color-scheme:dark){#sr-panel .sr-route-section{background:#27334a;border-color:#f48d43;}#sr-panel .sr-route-section h3{color:#ffb874;}#sr-panel .sr-route-summary{background:#233d5d;color:#fff;}#sr-panel .sr-route-section .sr-card{background:#34435c;color:#fff}}
+  `;
+  document.head.append(css);
+
+  let session = null;
+  let catalog = null;
+  let limits = {};
+  let coachTypes = {};
+  let coachPlans = {};
+  let trainStopPlans = {};
+  let trainQueueLimits = {};
+  let trainDates = {};
+  let routeResultData = new Map();
+  let activeTab = 'overview';
+  let version = 0;
+
+  function error(e) {
+    console.error('Swift Rail Admin:', e);
+    const target = $('sr-content');
+    if (target) target.prepend(el('p', e?.message || String(e), 'sr-error'));
+  }
+  const btn = (label, task, cls = '') => {
+    const b = el('button', label, cls);
+    b.type = 'button';
+    b.addEventListener('click', () => Promise.resolve().then(task).catch(error));
+    return b;
   };
-}
+  const row = (...items) => {
+    const r = el('div', undefined, 'sr-actions');
+    r.append(...items);
+    return r;
+  };
+  const grid = (...items) => {
+    const g = el('div', undefined, 'sr-grid');
+    g.append(...items);
+    return g;
+  };
+  const field = (label, value = '', kind = 'text') => {
+    const wrapper = el('label', label, 'sr-field');
+    const input = el(kind === 'textarea' ? 'textarea' : kind === 'select' ? 'select' : 'input');
+    if (!['textarea', 'select'].includes(kind)) input.type = kind;
+    if (kind === 'checkbox') input.checked = !!value;
+    else if (kind !== 'select') input.value = value ?? '';
+    wrapper.append(input);
+    return { wrapper, input };
+  };
+  const selectField = (label, entries, chosen) => {
+    const f = field(label, '', 'select');
+    for (const item of entries) {
+      const o = el('option', item.label ?? item.value);
+      o.value = item.value;
+      if (String(item.value) === String(chosen)) o.selected = true;
+      f.input.append(o);
+    }
+    return f;
+  };
+  const showMessage = (target, message, good = false) =>
+    target.prepend(el('p', message, good ? 'sr-good' : 'sr-error'));
 
+  async function api(url, method = 'GET', data) {
+    const response = await fetch(url, {
+      method, cache: 'no-store', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session?.csrf || '' },
+      body: data === undefined ? undefined : JSON.stringify(data)
+    });
+    let result;
+    try { result = await response.json(); }
+    catch { throw Error(`Server returned HTTP ${response.status} instead of JSON.`); }
+    if (!response.ok) throw Error(result.error || `Request failed (${response.status}).`);
+    return result;
+  }
+  async function refreshCatalog() {
+    const [nextCatalog, nextLimits, types, plans, stopPlans, dateSettings] = await Promise.all([
+      api('/api/admin/catalog'),api('/api/admin/train-limits'),
+      api('/api/coach-types'),api('/api/admin/coach-plans'),
+      api('/api/admin/train-stops'),api('/api/admin/train-dates')
+    ]);
+    catalog = nextCatalog;
+    limits = nextLimits.limits || {};
+    coachTypes = types.types || {};
+    coachPlans = plans.plans || {};
+    trainStopPlans = stopPlans.plans || {};
+    trainQueueLimits = {};
+    trainDates = dateSettings.dates || {};
+  }
+  const stations = () => (catalog.stations || []).map(s => ({ value:s.name, label:`${s.fullName||s.name} (${s.code})` }));
+  const coachNames = {
+    SL:'Sleeper', '3A':'AC 3 Tier','3E':'AC 3 Tier Economy',
+    '2A':'AC 2 Tier','1A':'AC First', CC:'AC Chair Car',
+    EC:'Executive Chair Car','2S':'Second Sitting', EA:'Anubhuti',
+    FC:'First Class', EV:'AC Vistadome', VS:'Non-AC Vistadome',
+    GR3A:'Garib Rath AC 3 Tier', GRCC:'Garib Rath Chair Car'
+  };
+  const clock = (dep, minutes) => {
+    const [h,m] = String(dep || '00:00').split(':').map(Number);
+    const total = h * 60 + m + Number(minutes || 120);
+    return `${String(Math.floor(total/60)%24).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;
+  };
 
-function cleanFooterBranding() {
-  const footer = document.querySelector('footer');
-  if (!footer) return;
-  const walker = document.createTreeWalker(footer, NodeFilter.SHOW_TEXT);
-  let n;
-  while ((n = walker.nextNode())) {
-    let value = n.nodeValue;
-    // Keep the copyright symbol, but remove the year.
-    value = value.replace(/©\s*20\d{2}\b/g, '©');
-    // Remove owner attribution without touching a separate Contact Sucharit link.
-    value = value.replace(/\bOwner\s*[:\-–|]?\s*Sucharit(?:\s+Pal)?\b/gi, '');
-    value = value.replace(/\bOwned\s+by\s+Sucharit(?:\s+Pal)?\b/gi, '');
-    n.nodeValue = value;
+  function shell() {
+    const modal = $('modal');
+    if (!modal || !$('modalContent')) throw Error('Original Admin Portal dialog was not found.');
+    $('modalEyebrow').textContent = 'ADMIN PORTAL';
+    modal.classList.add('admin-dialog');
+    const root = el('div', undefined); root.id = 'sr-panel';
+    root.append(el('h2', 'Swift Rail Control Centre'));
+    const layout = el('div', undefined, 'sr-layout');
+    const nav = el('aside', undefined, 'sr-nav'); nav.id = 'sr-nav';
+    const content = el('section', undefined, 'sr-content sr-content'); content.id = 'sr-content';
+    layout.append(nav, content); root.append(layout);
+    $('modalContent').replaceChildren(root);
+    if (!modal.open) modal.showModal();
   }
-  footer.querySelectorAll('[data-owner],.footer-owner').forEach(e => e.remove());
-  // If a year was injected into its own element, clear it rather than removing ©.
-  footer.querySelectorAll('#year,.copyright-year').forEach(e => { e.textContent = ''; });
-}
+  const tabs = [
+    ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
+    ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'],
+    ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
+    ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
+    ['audit','Audit Log']
+  ];
+  function nav() {
+    const target = $('sr-nav');
+    if (!target) return;
+    target.replaceChildren(...tabs.map(([id, name]) => btn(name, () => changeTab(id), id === activeTab ? 'selected' : '')));
+  }
+  function page(title) {
+    const target = $('sr-content');
+    if (!target) return null;
+    target.replaceChildren(el('h3', title));
+    return target;
+  }
+  async function launch() {
+    shell();
+    page('Verifying Discord administrator access…');
+    try {
+      session = await api('/api/me');
+      if (!session.user) throw Error('Sign in with Discord first.');
+      // The server independently verifies admin privileges on every admin endpoint.
+      await refreshCatalog();
+      await changeTab('overview');
+    } catch (e) { error(e); }
+  }
+  async function changeTab(id) {
+    activeTab = id;
+    const request = ++version;
+    nav();
+    try {
+      switch (id) {
+        case 'overview': return overview();
+        case 'stations': case 'trains': case 'destinations': case 'faqs': return collection(id);
+        case 'settings': return settings();
+        case 'bookings': return await bookings(false, request);
+        case 'pending': return await bookings(true, request);
+        case 'queue': return await reservationQueue(request);
+        case 'booking-status': return await bookingStatus(request);
+        case 'auto-confirm': return autoConfirm();
+        case 'audit': return await audit(request);
+      }
+    } catch (e) { if (request === version) error(e); }
+  }
+  function overview() {
+    const out = page('Overview');
+    out.append(grid(...[['Stations',catalog.stations?.length||0],['Trains',catalog.trains?.length||0],['Destinations',catalog.destinations?.length||0]].map(([name,count]) => {
+      const card = el('div', undefined, 'sr-card');
+      card.append(el('h3', count), el('span', name)); return card;
+    })));
+    out.append(el('p','Manage website content, pending ticket approvals, train-wide booking quotas and staff seat assignment in one Admin Portal.','sr-note'));
+    out.append(row(
+      btn('Pending Approvals', () => changeTab('pending'), 'primary'),
+      btn('Manage Trains', () => changeTab('trains')),
+      btn('All Bookings / Exports', () => changeTab('bookings')),
+      btn('Booking Status', () => changeTab('booking-status'))
+    ));
+    out.append(btn('Export Catalog Backup', () => {
+      const u = URL.createObjectURL(new Blob([JSON.stringify(catalog,null,2)],{type:'application/json'}));
+      const a = el('a'); a.href=u; a.download='SwiftRail-catalog.json'; a.click();
+      setTimeout(() => URL.revokeObjectURL(u),15000);
+    }));
+  }
+  function collection(kind) {
+    const out = page(`Manage ${kind}`);
+    const items = catalog[kind] || [];
+    out.append(row(
+      btn('Add New', () => editItem(kind,-1), 'primary'),
+      btn(`Remove ALL ${kind}`, async () => {
+        const phrase=`REMOVE ALL ${kind.toUpperCase()}`;
+        if (!confirm(`Remove every ${kind} entry from the catalog? Existing booking records will remain available until you choose Clear All Bookings.`)) return;
+        await api(`/api/admin/remove-all-${kind}`,'POST',{confirm:phrase});
+        await refreshCatalog();
+        await repaintDestinations();
+        collection(kind);
+        showMessage($('sr-content'), `All ${kind} removed successfully.`, true);
+      }, 'danger')
+    ));
+    out.append(el('p',`${items.length} entries`,'sr-note'));
+    items.forEach((item,index) => {
+      const card = el('div',undefined,'sr-card');
+      card.append(el('strong',item.name||item.title||item.question||item.id||'Item'));
+      if (kind === 'trains') card.append(el('p',`${item.id} • ${item.from} → ${item.to} • ${item.departure}–${clock(item.departure,item.minutes)} • Max ${limits[item.id] ?? 10} bookings per date`,'sr-note'));
+      if (kind === 'stations') card.append(el('p',`${item.code} • ${item.fullName}`,'sr-note'));
+      card.append(row(
+        btn('Edit',()=>editItem(kind,index)),
+        btn('Remove',async()=>{
+          if (!confirm(`Remove ${item.name||item.title||item.question||'this item'}?`)) return;
+          if(kind==='stations'){
+            await api('/api/admin/station','DELETE',{revision:catalog.revision,code:item.code});
+          }else if(kind==='destinations'){
+            await api('/api/admin/destination','DELETE',{revision:catalog.revision,index});
+          }else{
+            const next=await api('/api/admin/catalog');
+            next[kind].splice(index,1);
+            await api('/api/admin/catalog','PUT',next);
+          }
+          await refreshCatalog();await repaintDestinations();await updatePopularStations();collection(kind);
+        },'danger')
+      ));
+      out.append(card);
+    });
+  }
+  // V10 station fields: Full Name + Code only. The server derives `name` for
+  // backwards compatibility and allows the first station to be added alone.
+  function stationEditor(index) {
+    const current = index >= 0 ? catalog.stations[index] : null;
+    const out = page(current ? 'Edit Station' : 'Add Station');
+    const form = el('form');
+    const name = field('Full Name', current?.fullName || current?.name || '');
+    const code = field('Station Code', current?.code || '');
+    name.input.required=true;name.input.maxLength=100;
+    name.input.placeholder='e.g. Waltan Terminus';
+    code.input.required=true;code.input.maxLength=8;
+    code.input.placeholder='e.g. WLTN';
+    code.input.autocapitalize='characters';
+    form.append(name.wrapper,code.wrapper);
+    const save=el('button','Save Station','primary');save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab('stations'))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;
+      save.disabled=true;
+      try {
+        await api('/api/admin/station','PUT',{
+          revision:catalog.revision,originalCode:current?.code || '',
+          code:code.input.value.trim().toUpperCase(),fullName:name.input.value.trim()
+        });
+        await refreshCatalog();
+        await updatePopularStations();
+        collection('stations');
+        showMessage($('sr-content'),'Station saved successfully.',true);
+      }catch(e){error(e);}finally{save.disabled=false;}
+    });
+    out.append(form);
+  }
 
-applyCatalog();
-cleanFooterBranding();
-// Load identity separately from catalog and tickets. A catalog or ticket API
-// failure must not make a correctly configured Discord sign-in appear disabled.
-(async()=>{
-  if(location.protocol==='file:')return;
-  try{
-    me=await api('/api/me');
-    online=!!me.configured;
-    if(me.user)$('loginButton').textContent='@'+me.user.username;
-  }catch(error){
-    console.warn('Swift Rail identity initialization:',error);
-    // The Sign In button still goes straight to the real OAuth endpoint.
+  function destinationEditor(index) {
+    const item=index>=0?catalog.destinations[index]:null;
+    const out=page(item?'Edit Destination':'Add Destination');
+    const form=el('form');
+    const title=field('Title',item?.title||'');
+    title.input.required=true;title.input.maxLength=80;
+    const choices=(catalog.stations||[]).map(st=>({value:st.name,label:`${st.fullName||st.name} (${st.code})`}));
+    const currentStation=item?.station || item?.to || item?.from || '';
+    const station=selectField('Station',[{value:'',label:'Select a saved station'},...choices],currentStation);
+    station.input.required=true;
+    const description=field('Description',item?.description||item?.subtitle||'','textarea');
+    description.input.maxLength=400;description.input.placeholder='Tell visitors what makes this destination special.';
+    const image=field('Image URL (HTTPS, optional)',item?.image||'');
+    image.input.placeholder='https://example.com/destination.jpg';
+    const preview=el('img',undefined,'sr-dest-preview');
+    preview.alt='Destination image preview';
+    preview.hidden=!item?.image;
+    if(item?.image)preview.src=item.image;
+    let pendingImage=null;
+    image.input.addEventListener('input',()=>{
+      pendingImage=null;
+      const address=image.input.value.trim();
+      preview.hidden=!address;
+      if(address && /^https:\/\//.test(address))preview.src=address;
+    });
+    const upload=field('Upload Image (PNG/JPEG/WebP, max 750 KB)','', 'file');
+    upload.input.accept='image/png,image/jpeg,image/webp';
+    upload.input.addEventListener('change',()=>{
+      const file=upload.input.files?.[0];if(!file)return;
+      if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>750000){
+        error(Error('Choose a PNG, JPEG or WebP image below 750 KB.'));return;
+      }
+      const reader=new FileReader();
+      reader.onload=()=>{
+        pendingImage=String(reader.result||'');
+        image.input.value='';
+        preview.hidden=false;preview.src=pendingImage;
+      };
+      reader.readAsDataURL(file);
+    });
+    form.append(title.wrapper,station.wrapper,description.wrapper,image.wrapper,upload.wrapper,preview);
+    const save=el('button','Save Destination','primary');save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab('destinations'))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;
+      save.disabled=true;
+      try{
+        await api('/api/admin/destination','PUT',{
+          revision:catalog.revision,index,
+          title:title.input.value.trim(),station:station.input.value,
+          description:description.input.value.trim(),
+          image:pendingImage ?? image.input.value.trim()
+        });
+        await refreshCatalog();await repaintDestinations();
+        collection('destinations');
+        showMessage($('sr-content'),'Destination saved successfully.',true);
+      }catch(e){error(e);}finally{save.disabled=false;}
+    });
+    out.append(form);
   }
-  try{
-    catalog=await api('/api/catalog');
-    applyCatalog();
-  }catch(error){
-    console.warn('Swift Rail catalog initialization:',error);
-    toast('Unable to refresh the train catalog. Please reload the page.');
+
+  function editItem(kind,index) {
+    if(kind==='stations')return stationEditor(index);
+    if(kind==='destinations')return destinationEditor(index);
+    if (kind === 'trains') return trainEditor(index);
+    const out = page(`${index<0?'Add':'Edit'} ${kind.slice(0,-1)}`);
+    const defaults={
+      stations:{name:'',code:'',fullName:''},
+      destinations:{title:'',from:catalog.stations?.[0]?.name||'',to:catalog.stations?.[1]?.name||'',subtitle:'',tag:'',image:'',style:'coast'},
+      faqs:{question:'',answer:''}
+    };
+    const original=structuredClone(index<0?defaults[kind]:catalog[kind][index]);
+    const fields={}; const form=el('form');
+    for (const [key,value] of Object.entries(original)) {
+      let f;
+      if (key==='from'||key==='to') f=selectField(key==='from'?'Departure Station':'Arrival Station',stations(),value);
+      else if (key==='style') f=selectField('Card Style',['coast','desert','city','river'].map(v=>({value:v})),value);
+      else f=field(key,value,key==='answer'?'textarea':typeof value==='number'?'number':'text');
+      fields[key]=f.input; form.append(f.wrapper);
+      if (key==='image') addImageUpload(form,f.input);
+    }
+    const save=el('button','Save Changes','primary'); save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab(kind))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault(); if (save.disabled) return;
+      save.disabled=true;
+      try {
+        const updated=structuredClone(original);
+        for (const [key,input] of Object.entries(fields)) updated[key]=typeof original[key]==='number'?Number(input.value):input.value.trim();
+        const next=await api('/api/admin/catalog');
+        if (index<0) next[kind].push(updated); else next[kind][index]=updated;
+        await api('/api/admin/catalog','PUT',next);
+        await refreshCatalog(); collection(kind);
+      } catch(e) { error(e); }
+      finally { save.disabled=false; }
+    });
+    out.append(form);
   }
-  if(me.user){
-    try{await loadTickets();}
-    catch(error){console.warn('Swift Rail tickets initialization:',error);}
+  function addImageUpload(form,target) {
+    const upload=field('Upload image (PNG/JPEG/WebP, max 750 KB)','', 'file');
+    upload.input.accept='image/png,image/jpeg,image/webp';
+    upload.input.addEventListener('change',()=>{
+      const file=upload.input.files?.[0]; if (!file) return;
+      if (!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>750000) return error(Error('Choose PNG/JPEG/WebP below 750 KB.'));
+      const reader=new FileReader(); reader.onload=()=>{target.value=reader.result;}; reader.readAsDataURL(file);
+    });
+    form.append(upload.wrapper);
   }
+  function trainEditor(index) {
+    const existing = index < 0 ? null : catalog.trains[index];
+    const initial = existing || {
+      id:'', name:'', from:catalog.stations?.[0]?.name||'',
+      to:catalog.stations?.[1]?.name||'',departure:'09:00',minutes:120,
+      capacity:72,classes:['SL'],active:true
+    };
+    const out=page(index<0?'Add Train':'Edit Train');
+    out.append(el('p','Train Editor V12 • Journey Date / Stop Stations / RAC / WL', 'sr-route-version'));
+    const form=el('form');
+    const id=field('Train Number',initial.id);
+    const name=field('Train Name',initial.name);
+    id.input.required=true;name.input.required=true;
+    if(existing)id.input.readOnly=true;
+    const from=selectField('Departure Station',stations(),initial.from);
+    const to=selectField('Arrival Station',stations(),initial.to);
+    const departure=field('Departure Time',initial.departure,'time');
+    const arrival=field('Arrival Time',clock(initial.departure,initial.minutes),'time');
+    const journeyDay=field('Journey Date — train available only on this date',trainDates[initial.id]||'','date');
+    journeyDay.input.required=true;
+    departure.input.required=true;arrival.input.required=true;
+    const max=field('Total Bookings Per Train (per journey date)',limits[initial.id]??10,'number');
+    max.input.min='1';max.input.max='10000';max.input.required=true;
+    const active=selectField('Service Active',[
+      {value:'true',label:'Yes'},{value:'false',label:'No'}
+    ],String(!!initial.active));
+    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,active.wrapper));
+    form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
+
+    // Ordered intermediate station editor. Station choices always come from
+    // the existing station catalog, excluding the train's endpoints.
+    const routeSection=el('section',undefined,'sr-route-section');
+    routeSection.id='sr-route-section';
+    routeSection.append(el('h3','Stop Stations • Train Route'));
+    routeSection.append(el('p','Select intermediate stations from your saved station list. The departure and arrival stations are excluded automatically. Arrange stops in travel order, and set arrival/departure times.','sr-note'));
+    const routeSummary=el('div',undefined,'sr-route-summary');
+    routeSummary.setAttribute('aria-live','polite');
+    routeSection.append(routeSummary);
+    const stopRows=el('div',undefined,'sr-stop-rows');
+    routeSection.append(stopRows);
+    form.append(routeSection);
+    const existingStops=trainStopPlans[initial.id]||[];
+    const stopValues=()=>Array.from(stopRows.querySelectorAll('[data-stop-row]')).map(row=>({
+      code:row.querySelector('[data-stop-station]')?.value||'',
+      arrival:row.querySelector('[data-stop-arrival]')?.value||'',
+      departure:row.querySelector('[data-stop-departure]')?.value||''
+    }));
+    const repaintStopRows=values=>{
+      stopRows.replaceChildren();
+      const savedStations=catalog.stations||[];
+      const readable=code=>savedStations.find(st=>st.code===code)?.name||code;
+      const countLabel=values.length===0?'Direct (0 stops)':values.length===1?'1 stop':`${values.length} stops`;
+      routeSummary.textContent=`Route: ${from.input.value||'Departure'} → ${values.map(v=>readable(v.code)).join(' → ')}${values.length?' → ':''}${to.input.value||'Arrival'} • ${countLabel}`;
+      const allowed=savedStations.filter(st=>![from.input.value,to.input.value].includes(st.name));
+      values.forEach((value,i)=>{
+        const item=el('div',undefined,'sr-card');item.dataset.stopRow=String(i);
+        const title=el('strong',`Stop ${i+1}`);
+        const options=allowed.map(st=>({value:st.code,label:`${st.fullName||st.name} (${st.code})`}));
+        if(value.code && !options.some(x=>x.value===value.code))options.unshift({value:value.code,label:`${value.code} — remove or change`});
+        const choice=selectField('Station',options,value.code);
+        const at=field('Arrival Time',value.arrival||'10:00','time');
+        const dep=field('Departure Time',value.departure||value.arrival||'10:05','time');
+        choice.input.dataset.stopStation='1';at.input.dataset.stopArrival='1';dep.input.dataset.stopDeparture='1';
+        choice.input.required=true;at.input.required=true;dep.input.required=true;
+        item.append(title,grid(choice.wrapper,at.wrapper,dep.wrapper),row(
+          btn('Move Up',()=>{const arr=stopValues();if(i>0){[arr[i-1],arr[i]]=[arr[i],arr[i-1]];repaintStopRows(arr);}}),
+          btn('Move Down',()=>{const arr=stopValues();if(i<arr.length-1){[arr[i+1],arr[i]]=[arr[i],arr[i+1]];repaintStopRows(arr);}}),
+          btn('Remove Stop',()=>repaintStopRows(stopValues().filter((_,index)=>index!==i)),'danger')
+        ));
+        stopRows.append(item);
+      });
+    };
+    const stopRowButton=btn('+ Add Intermediate Stop',()=>{
+      const values=stopValues();
+      if(values.length>=60)throw Error('Maximum 60 intermediate stops.');
+      const used=new Set(values.map(x=>x.code));
+      const options=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name)&&!used.has(st.code));
+      if(!options.length)throw Error('Add another eligible station in Stations first.');
+      const minutesOf=value=>{const parts=String(value||'').split(':').map(Number);return Number.isFinite(parts[0])&&Number.isFinite(parts[1])?parts[0]*60+parts[1]:NaN;};
+      const start=minutesOf(departure.input.value),end=minutesOf(arrival.input.value);
+      const duration=(end-start+1440)%1440;
+      if(!Number.isFinite(duration)||duration<3)throw Error('Set valid departure/arrival times at least 3 minutes apart before adding a stop.');
+      const prior=values.length?(minutesOf(values.at(-1).departure)-start+1440)%1440:0;
+      const remaining=duration-prior;
+      if(remaining<3)throw Error('Not enough travel time for another stop. Adjust stop or train arrival times.');
+      const arrive=prior+Math.floor(remaining/2),leave=arrive+1;
+      const timeOf=offset=>{const total=(start+offset)%1440;return `${String(Math.floor(total/60)).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;};
+      values.push({code:options[0].code,arrival:timeOf(arrive),departure:timeOf(leave)});
+      repaintStopRows(values);
+    },'sr-add-stop');
+    stopRowButton.id='sr-add-stop';
+    routeSection.append(stopRowButton);
+    from.input.addEventListener('change',()=>repaintStopRows(stopValues()));
+    to.input.addEventListener('change',()=>repaintStopRows(stopValues()));
+    repaintStopRows(existingStops);
+
+    form.append(el('h3','Automatic RAC / Waiting List'));
+    form.append(el('p','RAC and WL positions are allocated automatically according to this train’s booking capacity and coach composition. No manual RAC/WL settings are required. This is a Swift Rail simulation, not the official reservation system.','sr-note'));
+
+    form.append(el('h3','Coach Composition • Auto-numbered'));
+    form.append(el('p','Enter the number of coaches for each class. Example: 3AC = 5 → B1–B5, Sleeper = 10 → S1–S10. Choose the actual rake variant; berth capacities differ between ICF and LHB.','sr-note'));
+    const composition=el('div',undefined,'sr-grid');
+    const saved=new Map((coachPlans[initial.id]||[]).map(x=>[x.code,x]));
+    const controls={};
+    const previewCount=()=>{
+      for(const [code,control] of Object.entries(controls)){
+        const count=Number(control.count.value)||0;
+        const type=coachTypes[code],variant=type.variants[Number(control.variant.value)];
+        const ids=Array.from({length:Math.min(count,30)},(_,i)=>`${type.prefix}${i+1}`);
+        control.preview.textContent=count
+          ? `${ids.join(' · ')}  |  ${variant[1]} seats/coach • ${count*variant[1]} physical places`
+          : 'No coaches selected';
+      }
+    };
+    for(const [code,type] of Object.entries(coachTypes)){
+      const prior=saved.get(code);
+      const card=el('div',undefined,'sr-card sr-coach-card');
+      card.append(el('strong',`${type.name} (${code}) — ${type.prefix}1…`));
+      const count=field('Number of coaches',prior?.count||0,'number');
+      count.input.min='0';count.input.max='30';count.input.step='1';
+      const variation=selectField('Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+` • ${v[1]} seats`})),prior?.variant||0);
+      const preview=el('p','','sr-coach-preview');
+      controls[code]={count:count.input,variant:variation.input,preview};
+      count.input.addEventListener('input',previewCount);
+      variation.input.addEventListener('change',previewCount);
+      card.append(count.wrapper,variation.wrapper,preview);
+      composition.append(card);
+    }
+    form.append(composition);
+    previewCount();
+    form.append(el('p','Coach IDs and berth types are generated automatically. For coach-specific deviations or unusual tourist rakes, check the actual rake chart before using the preset.','sr-note'));
+    const save=el('button','Save Train, Stops & Coaches','primary');save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab('trains'))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;save.disabled=true;
+      try{
+        if(!from.input.value||!to.input.value||from.input.value===to.input.value)throw Error('Choose two different stations.');
+        if(!departure.input.value||!arrival.input.value||departure.input.value===arrival.input.value)throw Error('Enter different departure and arrival times.');
+        const quota=Number(max.input.value);
+        if(!Number.isInteger(quota)||quota<1||quota>10000)throw Error('Total bookings must be 1–10,000.');
+        const plan=Object.entries(controls).map(([code,c])=>({code,count:Number(c.count.value),variant:Number(c.variant.value)})).filter(x=>x.count>0);
+        if(!plan.length)throw Error('Select at least one reserved coach.');
+        if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
+        if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
+        const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true'};
+        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan,stops:stopValues()});
+        await refreshCatalog();
+        collection('trains');
+      }catch(e){error(e);}finally{save.disabled=false;}
+    });
+    out.append(form);
+  }
+  function settings() {
+    const out=page('Website Settings');
+    const form=el('form');
+    const controls={};
+    for(const [key,value] of Object.entries(catalog.settings||{})) {
+      if(key==='heroImage')continue;
+      const f=field(key,value,['description','footerText'].includes(key)?'textarea':'text');
+      controls[key]=f.input;form.append(f.wrapper);
+      if(key==='heroImage'||key==='logoImage')addImageUpload(form,f.input);
+    }
+    const save=el('button','Save Changes','primary');save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab('overview'))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;save.disabled=true;
+      try{
+        const next=await api('/api/admin/catalog');
+        for(const [key,input] of Object.entries(controls))next.settings[key]=input.value;
+        await api('/api/admin/catalog','PUT',next);
+        await refreshCatalog();
+        const target=page('Settings Saved');
+        target.append(el('p','Settings saved. Refresh the public website to see your changes.','sr-good'),
+          btn('Back to Settings',()=>changeTab('settings')),btn('Overview',()=>changeTab('overview')));
+      }catch(e){error(e);}finally{save.disabled=false;}
+    });
+    out.append(form);
+
+    // Discord announcements are server announcements, NOT private DMs.
+    const announceSection=el('section',undefined,'sr-card');
+    announceSection.append(el('h3','Discord Booking Announcements'));
+    announceSection.append(el('p','Choose the Discord server channel and role to notify whenever an administrator opens or closes bookings. The bot will publish an English embed with the Swift Rail booking link and moderation rules.','sr-note'));
+    const channelPicker=selectField('Announcement Channel',[{value:'',label:'Loading channels…'}],'');
+    const rolePicker=selectField('Role to Mention',[{value:'',label:'Loading roles…'}],'');
+    announceSection.append(channelPicker.wrapper,rolePicker.wrapper);
+    const announceInfo=el('p','','sr-note');
+    announceInfo.setAttribute('aria-live','polite');
+    announceSection.append(announceInfo);
+    const announceSave=btn('Save Discord Announcement Settings',async()=>{
+      announceSave.disabled=true;
+      try{
+        const result=await api('/api/admin/discord-announcements','PUT',{
+          channelId:channelPicker.input.value,roleId:rolePicker.input.value
+        });
+        showMessage(announceSection,result.channelId?'Discord announcements configured.':'Discord announcements disabled.',true);
+      }finally{announceSave.disabled=false;}
+    },'primary');
+    announceSection.append(row(announceSave));
+    out.append(announceSection);
+    api('/api/admin/discord-announcements').then(data=>{
+      if(!channelPicker.input.isConnected)return;
+      const channelChoices=[{value:'',label:'Disable announcements'},...(data.channels||[]).map(channel=>({value:channel.id,label:`#${channel.name}`}))];
+      const roleChoices=[{value:'',label:'No role selected'},...(data.roles||[]).map(role=>({value:role.id,label:`@${role.name}${role.mentionable?'':' (mention permission required)'}`}))];
+      const fill=(control,options,selected)=>{
+        control.replaceChildren(...options.map(entry=>{
+          const option=el('option',entry.label);option.value=entry.value;
+          if(String(entry.value)===String(selected||''))option.selected=true;
+          return option;
+        }));
+        if(selected&&!options.some(x=>x.value===selected)){
+          const option=el('option','Previously selected — channel or role unavailable');
+          option.value=selected;option.selected=true;control.prepend(option);
+        }
+      };
+      fill(channelPicker.input,channelChoices,data.channelId);
+      fill(rolePicker.input,roleChoices,data.roleId);
+      if(data.error){announceInfo.textContent=`Discord list unavailable: ${data.error}`;announceSave.disabled=true;}
+      else announceInfo.textContent='Bot needs View Channel, Send Messages, Embed Links and permission to mention the selected role. Never use @everyone for these announcements.';
+    }).catch(error=>{if(announceInfo.isConnected){announceInfo.textContent=error.message;announceSave.disabled=true;}});
+
+    // Image is intentionally blank until an HTTPS URL is configured.
+    const heroSection=el('div',undefined,'sr-card');
+    heroSection.append(el('h3','Homepage Train Image'));
+    heroSection.append(el('p','Paste an HTTPS image URL to show it on the homepage. Leave the field blank to show no image.','sr-note'));
+    const heroLink=field('Homepage Image URL (HTTPS)','');
+    heroLink.input.placeholder='https://example.com/railway-image.png';
+    heroSection.append(heroLink.wrapper);
+    const heroPreview=el('img',undefined,'sr-dest-preview');
+    heroPreview.alt='Homepage image preview';
+    heroPreview.hidden=true;
+    heroSection.append(heroPreview);
+    heroLink.input.addEventListener('input',()=>{
+      const u=heroLink.input.value.trim();
+      heroPreview.hidden=!/^https:\/\//.test(u);
+      if(!heroPreview.hidden)heroPreview.src=u;
+    });
+    const heroButton=btn('Save Homepage Image',async()=>{
+      const u=heroLink.input.value.trim();
+      heroButton.disabled=true;
+      try{
+        const result=await api('/api/admin/hero-image','PUT',{url:u});
+        setHeroArtwork(result.url);
+        showMessage(heroSection,result.url?'Homepage image saved.':'Homepage image cleared.',true);
+      }finally{heroButton.disabled=false;}
+    },'primary');
+    const clearHero=btn('Clear Image',async()=>{
+      heroLink.input.value='';
+      heroButton.disabled=true;
+      try{
+        await api('/api/admin/hero-image','PUT',{url:''});
+        setHeroArtwork('');heroPreview.hidden=true;
+        showMessage(heroSection,'Homepage image cleared.',true);
+      }finally{heroButton.disabled=false;}
+    });
+    heroSection.append(row(heroButton,clearHero));
+    out.append(heroSection);
+    api('/api/admin/hero-image').then(r=>{
+      if(!heroLink.input.isConnected)return;
+      heroLink.input.value=r.url||'';
+      heroPreview.hidden=!r.url;
+      if(r.url)heroPreview.src=r.url;
+    }).catch(e=>{if(heroLink.input.isConnected)showMessage(heroSection,e.message);});
+
+    // Destination cover images are managed INSIDE Settings, not just in Destinations.
+    out.append(el('h3','Explore Our Destinations • Cover Images'));
+    out.append(el('p','Replace the colored Goa, Jaipur, Chennai and other destination cards with your own photos. Upload PNG/JPEG/WebP (max 750 KB), or paste a public HTTPS image URL.','sr-note'));
+    for(const [index,destination] of (catalog.destinations||[]).entries()) {
+      const card=el('div',undefined,'sr-card');
+      card.append(el('strong',destination.title||`Destination ${index+1}`));
+      const cover=el('img',undefined,'sr-dest-preview');
+      cover.alt=`Cover preview for ${destination.title||'destination'}`;
+      const imageIsSafe=value=>typeof value==='string' && (
+        /^https:\/\/[^\s<>"']{1,2000}$/.test(value) ||
+        /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value)
+      );
+      const current=destination.image||'';
+      if(imageIsSafe(current))cover.src=current;
+      card.append(cover);
+      const image=field('Cover image URL (HTTPS)',current);
+      card.append(image.wrapper);
+      image.input.addEventListener('input',()=>{
+        pendingPhoto='';
+        if(imageIsSafe(image.input.value.trim()))cover.src=image.input.value.trim();
+      });
+      let pendingPhoto='';
+      const upload=field('Upload photo','', 'file');
+      upload.input.accept='image/png,image/jpeg,image/webp';
+      card.append(upload.wrapper);
+      upload.input.addEventListener('change',()=>{
+        const file=upload.input.files?.[0];if(!file)return;
+        if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>750000){
+          error(Error('Please choose a PNG, JPEG or WebP image under 750 KB.'));return;
+        }
+        const reader=new FileReader();
+        reader.onload=()=>{
+          pendingPhoto=String(reader.result||'');
+          image.input.value=''; // Never put a huge base64 payload inside the URL input.
+          cover.src=pendingPhoto;
+        };
+        reader.readAsDataURL(file);
+      });
+      const saveImage=btn('Save Destination Image',async()=>{
+        const value=pendingPhoto || image.input.value.trim();
+        if(value && !imageIsSafe(value))throw Error('Use an HTTPS image URL or upload a PNG/JPEG/WebP file.');
+        saveImage.disabled=true;
+        try{
+          await api('/api/admin/destination-image','PUT',{
+            index, expectedTitle:destination.title, image:value
+          });
+          await refreshCatalog();
+          await repaintDestinations();
+          pendingPhoto='';
+          image.input.value=catalog.destinations[index]?.image||'';
+          const info=el('p','Destination image saved and applied to the website.','sr-good');
+          card.append(info);
+        }finally{saveImage.disabled=false;}
+      },'primary');
+      card.append(row(saveImage,btn('Remove Image',async()=>{
+        if(!confirm('Remove this destination cover image and restore the default background?'))return;
+        await api('/api/admin/destination-image','PUT',{
+          index, expectedTitle:destination.title, image:''
+        });
+        await refreshCatalog();
+        await repaintDestinations();
+        settings();
+      })));
+      out.append(card);
+    }
+    // Only a configured Discord guild role can use Duty Pass. The backend
+    // verifies membership against Discord for every booking request.
+    const roleCard=el('div',undefined,'sr-card');
+    roleCard.append(el('h3','Duty Pass / Staff Role Security'));
+    roleCard.append(el('p','Enter the Discord staff role ID. Only users with this exact role may book through Duty Pass. Leave blank to disable Duty Pass. Administrator access alone does not grant eligibility.','sr-note'));
+    const roleInput=field('Discord Staff Role ID','');
+    roleInput.input.placeholder='Example: 1234567890123456789';
+    roleInput.input.inputMode='numeric';
+    roleInput.input.maxLength=22;
+    roleCard.append(roleInput.wrapper);
+    const roleFeedback=el('p','','sr-note');
+    roleCard.append(roleFeedback);
+    const roleSave=btn('Save Duty Pass Role',async()=>{
+      const id=roleInput.input.value.trim();
+      if(id && !/^\d{16,22}$/.test(id))throw Error('Enter a valid Discord role ID, or leave empty to disable.');
+      roleSave.disabled=true;
+      try {
+        const saved=await api('/api/admin/duty-pass-role','PUT',{roleId:id});
+        roleFeedback.textContent=saved.configured?'Staff role saved. Server-side check active.':'Duty Pass quota disabled.';
+        roleFeedback.className='sr-good';
+      } finally {roleSave.disabled=false;}
+    },'primary');
+    roleCard.append(row(roleSave));
+    out.append(roleCard);
+    api('/api/admin/duty-pass-role').then(d=>{
+      if(roleInput.input.isConnected){
+        roleInput.input.value=d.roleId||'';
+        roleFeedback.textContent=d.configured?'Current role security is enabled.':'No role selected. Duty Pass is disabled.';
+      }
+    }).catch(e=>{if(roleFeedback.isConnected)roleFeedback.textContent='Could not load role setting: '+e.message;});
+  }
+  async function downloadBookingArchive(format,scope) {
+    const url=`/api/admin/bookings/export.${format}?scope=${encodeURIComponent(scope)}`;
+    const response=await fetch(url,{credentials:'same-origin',cache:'no-store'});
+    if(!response.ok){
+      let message='Could not generate the booking archive.';
+      try{message=(await response.json()).error||message;}catch{}
+      throw Error(message);
+    }
+    const type=response.headers.get('content-type')||'';
+    if(format==='pdf'&&!type.includes('application/pdf'))throw Error('The server did not return a PDF file.');
+    if(format==='xlsx'&&!type.includes('spreadsheetml.sheet'))throw Error('The server did not return an Excel workbook.');
+    const name=`SwiftRail-${scope==='confirmed'?'Confirmed':'All'}-Bookings-${new Date().toISOString().slice(0,10)}.${format}`;
+    const address=URL.createObjectURL(await response.blob());
+    const link=el('a');link.href=address;link.download=name;document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(address),30000);
+  }
+  async function clearAllBookings(total) {
+    if(!Number.isSafeInteger(total)||total<0)throw Error('Booking count could not be verified. Refresh the page.');
+    if(total===0){showMessage($('sr-content'),'There are no bookings to clear.',true);return;}
+    const warning=`This will permanently delete all ${total} booking records, including confirmed tickets. Previous PNRs and PDF downloads will stop working. Export a backup first. Continue?`;
+    if(!confirm(warning))return;
+    if(prompt('Type DELETE ALL BOOKINGS to permanently delete every ticket:')!=='DELETE ALL BOOKINGS')return;
+    const response=await api('/api/admin/clear-all-bookings','POST',{
+      confirm:'DELETE ALL BOOKINGS',expectedCount:total
+    });
+    await changeTab('bookings');
+    showMessage($('sr-content'),`${response.deleted} bookings permanently cleared.`,true);
+  }
+  async function bookings(pending,request) {
+    page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
+    const [list,countData]=await Promise.all([
+      api(pending?'/api/admin/pending':'/api/admin/bookings'),
+      api('/api/admin/booking-count')
+    ]);
+    if(request!==version) return;
+    const out=page(pending?'Pending Approvals':'All Bookings');
+    out.append(el('p',`${countData.total} total bookings • ${countData.byStatus.Confirmed||0} confirmed • ${countData.byStatus.Pending||0} pending`, 'sr-note'));
+    const toolbar=row(btn('Refresh',()=>changeTab(pending?'pending':'bookings')));
+    if(!pending){
+      const archiveMenu=el('div',undefined,'sr-archive-menu');
+      archiveMenu.hidden=true;
+      archiveMenu.append(
+        el('p','Choose a download format for all booking records, including confirmed, pending, cancelled and rejected tickets.','sr-note'),
+        row(
+          btn('Export as Excel (.xlsx)',()=>downloadBookingArchive('xlsx','all'),'primary'),
+          btn('Export as PDF (.pdf)',()=>downloadBookingArchive('pdf','all'),'primary')
+        )
+      );
+      const exportButton=btn('Export All Booking Data',()=>{
+        archiveMenu.hidden=!archiveMenu.hidden;
+        exportButton.setAttribute('aria-expanded',String(!archiveMenu.hidden));
+      },'primary');
+      exportButton.setAttribute('aria-expanded','false');
+      toolbar.append(
+        btn('Clear All Bookings',()=>clearAllBookings(countData.total),'danger'),
+        exportButton
+      );
+      out.append(toolbar,archiveMenu);
+      out.append(el('p','Export a PDF or Excel backup before clearing records. Deletion is permanent.','sr-note'));
+    }else{
+      out.append(toolbar);
+    }
+    if(!list.length) {out.append(el('p','No bookings found.','sr-note'));return;}
+    for(const b of list) {
+      const card=el('div',undefined,'sr-card');
+      const displayStatus=b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status;
+      card.append(el('strong',`${b.pnr} • ${b.passenger} • ${displayStatus}`),el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
+      if(b.status==='Pending') card.append(row(btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),btn('Reject',()=>rejectBooking(b.pnr),'danger')));
+      if(b.status==='Confirmed') card.append(el('p',`Coach ${b.coachNumber||1}, Seat ${b.seat}`,'sr-note'));
+      out.append(card);
+    }
+  }
+  async function reservationQueue(request) {
+    page('RAC / Waiting List').append(el('p','Loading reservation queue…','sr-note'));
+    const records=await api('/api/admin/reservation-queue');
+    if(request!==version)return;
+    const out=page('RAC / Waiting List');
+    out.append(el('p','Swift Rail simulated RAC provides a shared sitting place, not a confirmed berth. Waitlisted passengers receive no seat until promoted. Final seat confirmation remains a staff action.','sr-note'));
+    out.append(row(
+      btn('Refresh Queue',()=>changeTab('queue')),
+      btn('Process Queue / Promote',async()=>{
+        const result=await api('/api/admin/process-queue','POST',{});
+        await changeTab('queue');showMessage($('sr-content'),`${result.upgraded} requests promoted. Check Pending Approvals for seat allocation.`,true);
+      },'primary'),
+      btn('Pending Approvals',()=>changeTab('pending'))
+    ));
+    if(!records.length){out.append(el('p','No RAC or waitlisted requests.','sr-note'));return;}
+    for(const b of records){
+      const card=el('div',undefined,'sr-card');
+      card.append(el('strong',`${b.displayStatus} • ${b.pnr} • ${b.passenger}`),
+        el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
+      out.append(card);
+    }
+  }
+  async function allocate(pnr) {
+    const request=++version;
+    page(`Seat Allocation • ${pnr}`).append(el('p','Loading live coach/berth map…','sr-note'));
+    const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
+    if(request!==version)return;
+    const out=page(`Manual Seat Allocation • ${pnr}`);
+    if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab('pending')));return;}
+    out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
+    out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
+    const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
+    out.append(chooser.wrapper);
+    const seats=el('div',undefined,'sr-seats');
+    const selection=el('p','Select an available seat.','sr-note');out.append(seats,selection);
+    let picked=null;
+    const draw=()=>{
+      picked=null;seats.replaceChildren();
+      const coach=data.coaches.find(c=>c.id===chooser.input.value);if(!coach)return;
+      for(const seat of coach.seats){
+        const b=btn(String(seat.number),()=>{
+          picked=seat.number;
+          seats.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+          selection.textContent=`${coach.id} • Berth ${seat.number} • ${seat.label} • Bay/row ${seat.bay}`;
+        });
+        b.append(el('small',seat.code));b.disabled=seat.taken;
+        b.title=`${coach.id} / ${seat.number} — ${seat.label}`+(seat.taken?' (Occupied)':' (Available)');
+        seats.append(b);
+      }
+    };
+    chooser.input.addEventListener('change',draw);draw();
+    out.append(row(
+      btn('Confirm Coach + Seat',async()=>{
+        if(!picked)throw Error('Choose a free berth first.');
+        await api(`/api/admin/tickets/${pnr}/confirm`,'POST',{coachId:chooser.input.value,seat:picked});
+        await changeTab('pending');
+      },'primary'),
+      btn('Reject',()=>rejectBooking(pnr),'danger'),
+      btn('Back',()=>changeTab('pending'))
+    ));
+  }
+  function rejectBooking(pnr) {
+    const out=page(`Reject Booking • ${pnr}`);
+    const reason=field('Reason','Rejected by Swift Rail staff','textarea');
+    out.append(reason.wrapper,row(
+      btn('Confirm Rejection',async()=>{
+        if(!confirm(`Reject booking ${pnr}?`))return;
+        await api(`/api/admin/tickets/${pnr}/reject`,'POST',{reason:reason.input.value.trim()});
+        await changeTab('pending');
+      },'danger'),btn('Back',()=>changeTab('pending'))
+    ));
+  }
+  async function bookingStatus(request) {
+    page('Booking OPEN/CLOSED').append(el('p','Loading…','sr-note'));
+    const s=await api('/api/booking-status'); if(request!==version)return;
+    const out=page('Booking OPEN/CLOSED');
+    out.append(el('p',s.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',s.open?'sr-good':'sr-error'));
+    out.append(btn(s.open?'Close Bookings':'Open Bookings',async()=>{
+      const result=await api('/api/admin/booking-status','PUT',{open:!s.open});
+      await changeTab('booking-status');
+      if(result.announcement==='sent'){
+        showMessage($('sr-content'),'Discord channel announcement posted successfully.',true);
+      }else if(result.announcement==='failed'||result.announcement==='not_configured'){
+        showMessage($('sr-content'),result.message||'Booking status updated, but no Discord announcement was sent.');
+      }
+    },s.open?'danger':'primary'));
+  }
+  function autoConfirm() {
+    const out=page('Emergency Auto Confirm');
+    out.append(el('p','This confirms all pending bookings that still have physical seats, while respecting each train’s maximum booking quota.','sr-note'));
+    out.append(btn('Auto Confirm All Pending',async()=>{
+      if(prompt('Type AUTO CONFIRM PENDING')!=='AUTO CONFIRM PENDING')return;
+      const r=await api('/api/admin/auto-confirm','POST',{confirm:'AUTO CONFIRM PENDING'});
+      const target=page('Auto Confirm Results');
+      target.append(el('p',`${r.confirmed} confirmed • ${r.skipped} skipped`,'sr-good'),btn('View Pending',()=>changeTab('pending')));
+    },'danger'));
+  }
+  async function audit(request) {
+    page('Audit Log').append(el('p','Loading…','sr-note'));
+    const rows=await api('/api/admin/audit'); if(request!==version)return;
+    const out=page('Audit Log');
+    for(const r of rows) {
+      const card=el('div',undefined,'sr-card');
+      card.append(el('strong',r.action),el('p',`${r.at} • Actor ${r.actor}`,'sr-note')); out.append(card);
+    }
+  }
+
+  // --- Customer-facing fixes, independent of which app.js version is cached. ---
+  const wizardCSS = el('style');
+  wizardCSS.textContent = `
+    .destination.sr-photo-card {
+      background-image:linear-gradient(180deg,rgba(12,27,48,.06),rgba(12,27,48,.74)),var(--sr-cover) !important;
+      background-size:cover !important;background-position:center !important;
+      color:#fff !important;
+    }
+    .destination.sr-photo-card::before,.destination.sr-photo-card::after {opacity:0!important;pointer-events:none}
+    #sr-booking-wizard {color:#18345b;font:14px system-ui,sans-serif}
+    #sr-booking-wizard *{box-sizing:border-box}
+    #sr-booking-wizard .srw-steps{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 18px}
+    #sr-booking-wizard .srw-step{font-size:12px;font-weight:700;color:#556d85;background:#ecf0f7;padding:9px 12px;border-radius:99px}
+    #sr-booking-wizard .srw-step.active{background:#153965;color:#fff}
+    #sr-booking-wizard .srw-step.done{background:#d7f6e4;color:#126842}
+    #sr-booking-wizard .srw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+    #sr-booking-wizard label.srw-field{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:700;margin:10px 0}
+    #sr-booking-wizard .srw-field input,#sr-booking-wizard .srw-field select{padding:12px;border:1px solid #d9b796;border-radius:9px;background:#fff8f1;color:#18345b;width:100%;font-size:15px}
+    #sr-booking-wizard .srw-actions{display:flex;gap:10px;flex-wrap:wrap;margin:15px 0}
+    #sr-booking-wizard button{padding:11px 17px;border-radius:9px;border:1px solid #d9b796;background:#fff3e4;color:#17365e;font-weight:750;cursor:pointer}
+    #sr-booking-wizard button.primary{background:#e36216;color:white;border-color:#e36216}
+    #sr-booking-wizard button:disabled{opacity:.55;cursor:not-allowed}
+    #sr-booking-wizard .srw-captcha{font:900 30px ui-monospace,monospace;letter-spacing:8px;text-align:center;color:#173b65;padding:23px 6px;margin:15px 0;border:2px dashed #c2ac98;border-radius:14px;background:repeating-linear-gradient(110deg,#fff5e7 0 9px,#fbe7ce 10px 12px);user-select:none}
+    #sr-booking-wizard .srw-notice{padding:12px;background:#fff0dc;border:1px solid #e9c7a6;border-radius:10px;margin:12px 0;color:#663d18}
+    #sr-booking-wizard .srw-error{padding:12px;background:#ffe3e3;color:#962b26;border-radius:9px;margin:10px 0}
+    #sr-booking-wizard .srw-payment{display:grid;gap:10px;margin:16px 0}
+    #sr-booking-wizard .srw-payment label{display:flex;gap:12px;align-items:center;border:1px solid #e6c7a8;border-radius:12px;padding:14px;background:#fff7ed;cursor:pointer}
+    #sr-booking-wizard .srw-payment input{accent-color:#d85b17}
+    #sr-booking-wizard .srw-payment label:has(input:checked){background:#e5effd;border-color:#285A91;box-shadow:0 0 0 1px #285A91}
+    #sr-booking-wizard .srw-fake-card{position:relative;overflow:hidden;background:linear-gradient(123deg,#102B4D,#245F8C 64%,#153A67);border-radius:19px;color:#fff;padding:24px;min-height:208px;box-shadow:0 18px 30px #0d2e5640;animation:srw-card-enter .35s ease;max-width:485px}
+    #sr-booking-wizard .srw-fake-card::before{content:'';position:absolute;right:-45px;top:-75px;width:250px;height:250px;border:2px solid #ffffff27;border-radius:50%;pointer-events:none}
+    #sr-booking-wizard .srw-card-top{display:flex;justify-content:space-between;gap:10px;align-items:center;font-weight:800;letter-spacing:1px}
+    #sr-booking-wizard .srw-fake-chip{width:35px;height:26px;border-radius:6px;background:linear-gradient(140deg,#EBD5A6,#B99552);box-shadow:inset 0 0 0 2px #fff4}
+    #sr-booking-wizard .srw-card-id{font:bold 22px ui-monospace,monospace;letter-spacing:1px;margin:26px 0 16px;overflow-wrap:anywhere}
+    #sr-booking-wizard .srw-card-bottom{display:grid;grid-template-columns:1fr 100px 72px;gap:8px}
+    #sr-booking-wizard .srw-card-bottom small{display:block;color:#D4E3F3;font-size:9px;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px}
+    #sr-booking-wizard .srw-card-bottom strong{font-size:12px;overflow-wrap:anywhere}
+    #sr-booking-wizard .srw-demo-stamp{display:inline-block;background:#F8BE7940;border:1px solid #ffffff75;border-radius:6px;padding:4px 7px;font-size:10px}
+    #sr-booking-wizard .srw-readonly-grid{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;margin:14px 0;max-width:485px}
+    #sr-booking-wizard .srw-readonly-grid label{display:block;font-size:10px;color:#5a6780;font-weight:700}
+    #sr-booking-wizard .srw-readonly-grid input{display:block;width:100%;box-sizing:border-box;padding:8px 6px;border-radius:7px;border:1px solid #c6d4e3;background:#f1f6fb;color:#203a5d;font:bold 12px ui-monospace,monospace;margin-top:5px}
+    @keyframes srw-card-enter{from{transform:translateY(8px) scale(.98);opacity:.5}to{transform:translateY(0) scale(1);opacity:1}}
+    @media(max-width:430px){#sr-booking-wizard .srw-card-id{font-size:17px}#sr-booking-wizard .srw-readonly-grid{grid-template-columns:1fr 1fr}#sr-booking-wizard .srw-card-bottom{grid-template-columns:1fr 1fr}}
+    #sr-booking-wizard .srw-track{height:8px;border-radius:99px;background:#f6dfcc;margin:12px 0;overflow:hidden}
+    #sr-booking-wizard .srw-track span{display:block;background:linear-gradient(90deg,#16345d,#fa7d2d);width:0;height:100%;animation:srw-fill 1.3s ease forwards}
+    @keyframes srw-fill{to{width:100%}}
+    @media(prefers-reduced-motion:reduce){#sr-booking-wizard .srw-track span{animation:none;width:100%}}
+    #sr-booking-wizard .srw-type-cursor {display:inline-block;color:#F5C987;animation:srwBlink .65s step-end infinite;vertical-align:baseline}
+    @keyframes srwBlink{50%{opacity:0}}
+    #sr-booking-wizard .srw-fake-card{transition:background .3s ease,box-shadow .3s ease}
+    #sr-booking-wizard .srw-fake-card:has(+ .srw-readonly-grid){will-change:transform}
+    #sr-booking-wizard .srw-payment label{transition:transform .15s ease,box-shadow .15s ease}
+    #sr-booking-wizard .srw-payment label:hover{transform:translateY(-1px)}
+  `;
+  document.head.append(wizardCSS);
+
+  const safeText = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const safePhoto = value => typeof value === 'string' && (
+    /^https:\/\/[^\s<>"']{1,2000}$/.test(value) ||
+    (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value) && value.length <= 1100000)
+  );
+
+  let latestCoverCatalog = [];
+  async function repaintDestinations(source) {
+    const publicData=source||await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'})
+      .then(async r=>{if(!r.ok)throw Error('Public destinations could not be loaded.');return r.json();});
+    const holder=document.querySelector('.destination-grid');
+    if(!holder)return;
+    latestCoverCatalog=publicData.destinations||[];
+    holder.replaceChildren();
+    latestCoverCatalog.forEach((destination,index)=>{
+      const card=el('button');card.type='button';
+      card.className='destination sr-v10-destination';
+      card.dataset.routeIndex=String(index);
+      const heading=el('span',undefined,'destination-top');
+      heading.append(el('span',(destination.station||destination.to||destination.from||'').toUpperCase()),el('b','↗'));
+      const content=el('span',undefined,'destination-bottom');
+      content.append(el('small','DESTINATION'),el('strong',destination.title||''),
+        el('span',destination.description||destination.subtitle||''));
+      card.append(heading,content);
+      if(safePhoto(destination.image)){
+        card.style.setProperty('--sr-cover',`url("${destination.image}")`);
+        card.classList.add('sr-photo-card','has-image');
+      }
+      holder.append(card);
+    });
+  }
+  // Use a capturing handler so legacy app.js cannot trigger a search with
+  // the old two-station destination data. Only Going To is selected.
+  const destinationContainer=document.querySelector('.destination-grid');
+  if(destinationContainer){
+    destinationContainer.addEventListener('click',event=>{
+      const card=event.target.closest?.('.destination[data-route-index]');
+      if(!card)return;
+      const item=latestCoverCatalog[Number(card.dataset.routeIndex)];
+      if(!item)return;
+      event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+      const station=item.station||item.to||item.from;
+      const destination=$('to'),origin=$('from');
+      if(origin){origin.value='';origin.dispatchEvent(new Event('input',{bubbles:true}));}
+      if(destination){destination.value=station;destination.dispatchEvent(new Event('input',{bubbles:true}));}
+      if(origin)origin.focus();
+      document.querySelector('#searchForm')?.scrollIntoView({behavior:'smooth',block:'center'});
+    },true);
+    // Repaint after old app.js overwrites cards on catalog refresh. Only
+    // observe child changes, not our own image styling.
+    let scheduled=false;
+    new MutationObserver(()=>{
+      if(scheduled)return;
+      const first=destinationContainer.querySelector('.destination');
+      if(!first||first.classList.contains('sr-v10-destination'))return;
+      scheduled=true;
+      queueMicrotask(()=>{scheduled=false;void repaintDestinations().catch(e=>console.warn('Destination refresh:',e.message));});
+    }).observe(destinationContainer,{childList:true});
+  }
+  void repaintDestinations().catch(e=>console.warn('Swift Rail destination cards:',e.message));
+
+  const wField = (label,id,value='',type='text',extra='') =>
+    `<label class="srw-field" for="${id}">${label}<input id="${id}" type="${type}" value="${safeText(value)}" ${extra}></label>`;
+  const wSelect = (label,id,items,current='') =>
+    `<label class="srw-field" for="${id}">${label}<select id="${id}" required>${items.map(o=>`<option value="${safeText(o)}" ${current===o?'selected':''}>${safeText(o)}</option>`).join('')}</select></label>`;
+
+  // This wizard supersedes the old app.js passenger form, even when the old
+  // frontend is still cached. A real server-side captcha + demo token is used.
+  async function bookingWizard(train) {
+    const user = await fetch('/api/me',{credentials:'same-origin',cache:'no-store'}).then(r=>r.json());
+    if(!user.user){ window.location.href='/auth/discord'; return; }
+    if(train.quota==='DP'){
+      const r=await fetch('/api/duty-pass-eligibility',{credentials:'same-origin',cache:'no-store'});
+      const permission=await r.json();
+      if(!r.ok || !permission.eligible)throw Error('Duty Pass is restricted to members with the configured Discord staff role. Ask an administrator to configure this role in Admin Portal → Settings.');
+    }
+    if(train.quota==='TQ'){
+      throw Error('Tatkal is no longer available. Please select General quota.');
+    }
+    const details = {
+      trainId:train.id,date:train.date,coach:train.coach,from:train.from,to:train.to,
+      quota:train.quota||'GN',discordUsername:user.user.username
+    };
+    const labels = {
+      SL:'Sleeper', '3A':'AC 3 Tier', '3E':'AC 3 Tier Economy',
+      '2A':'AC 2 Tier','1A':'AC First Class',CC:'AC Chair Car',
+      EC:'Executive Chair Car','2S':'Second Sitting',EA:'Anubhuti',
+      FC:'First Class',EV:'AC Vistadome',VS:'Vistadome',
+      GR3A:'Garib Rath AC 3 Tier',GRCC:'Garib Rath Chair Car'
+    };
+    const sleeping=['SL','3A','3E','GR3A'].includes(train.coach);
+    const preferences = sleeping
+      ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
+      : ['No preference','Window','Aisle'];
+    let captcha = null;
+    let captchaAnswer = '';
+    let busy = false;
+
+    const writePage = (step, html, heading) => {
+      const modal=$('modal');
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW';
+      modal.classList.remove('admin-dialog');
+      const root=el('div');root.id='sr-booking-wizard';
+      root.innerHTML=`<h2>${safeText(heading)}</h2>
+        <p>${safeText(train.name)} • ${safeText(train.from)} → ${safeText(train.to)} • ${safeText(train.date)} • ${safeText(labels[train.coach]||train.coach)}</p>
+        <div class="srw-steps">${['Passenger Details','Captcha','Demo Payment'].map((name,i)=>
+          `<span class="srw-step ${i+1===step?'active':i+1<step?'done':''}">${i+1}. ${name}</span>`).join('')}</div>${html}`;
+      $('modalContent').replaceChildren(root);
+      if(!modal.open) modal.showModal();
+      return root;
+    };
+    const message = (error) => {
+      const root=$('sr-booking-wizard');
+      if(root)root.prepend(el('p',error?.message||String(error),'srw-error'));
+    };
+    const safeAction = fn => event => {
+      Promise.resolve().then(()=>fn(event)).catch(message);
+    };
+    const request = async (route,method='GET',data) => {
+      const res=await fetch(route,{
+        method,credentials:'same-origin',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-CSRF-Token':user.csrf||''},
+        body:data===undefined?undefined:JSON.stringify(data)
+      });
+      let payload;
+      try{payload=await res.json();}catch{throw Error(`Server returned HTTP ${res.status}; update swift-upgrade.mjs.`);}
+      if(!res.ok)throw Error(payload.error||`HTTP ${res.status}`);
+      return payload;
+    };
+
+    function detailsStep() {
+      writePage(1,`<form id="srw-details-form">
+        ${wField('PASSENGER DISPLAY NAME','srw-name',details.passenger||'','text','minlength="2" maxlength="40" required')}
+        <div class="srw-grid">
+          ${wField('ROBLOX USERNAME','srw-roblox',details.robloxUsername||'','text','pattern="[A-Za-z0-9_]{3,20}" maxlength="20" required')}
+          ${wField('DISCORD USERNAME','srw-discord',user.user.username,'text','readonly')}
+        </div>
+        <div class="srw-grid">
+          ${wSelect('SEAT / BERTH PREFERENCE','srw-preference',preferences,details.preference)}
+          ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
+        </div>
+        <p class="srw-notice">Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
+        </form>`,'Passenger Details');
+      $('srw-details-form').onsubmit=safeAction(async event=>{
+        event.preventDefault();
+        details.passenger=$('srw-name').value.trim();
+        details.robloxUsername=$('srw-roblox').value.trim();
+        details.preference=$('srw-preference').value;
+        details.boardingNote=$('srw-note').value.trim();
+        await captchaStep(true);
+      });
+    }
+
+    async function captchaStep(fresh=true) {
+      if(fresh || !captcha)captcha=await request('/api/booking-captcha');
+      writePage(2,`<div class="srw-notice">Type the six characters shown below to continue.</div>
+        <div class="srw-captcha" aria-label="Verification characters">${safeText(captcha.captchaText)}</div>
+        <form id="srw-captcha-form">
+          ${wField('ENTER CAPTCHA','srw-answer','','text','required minlength="6" maxlength="6" autocomplete="off" style="text-transform:uppercase"')}
+          <div class="srw-actions">
+            <button type="button" id="srw-regenerate">↻ New Captcha</button>
+            <button type="button" id="srw-back-details">← Back</button>
+            <button class="primary" type="submit">Next → Demo Payment</button>
+          </div>
+        </form>`,'Captcha Verification');
+      $('srw-regenerate').onclick=safeAction(()=>captchaStep(true));
+      $('srw-back-details').onclick=detailsStep;
+      $('srw-captcha-form').onsubmit=safeAction(event=>{
+        event.preventDefault();
+        captchaAnswer=$('srw-answer').value.trim().toUpperCase();
+        paymentStep();
+      });
+    }
+
+    function paymentStep() {
+      writePage(3,`<div class="srw-notice"><strong>DEMO CHECKOUT • INR 0.00</strong>
+        <p>Enjoy the virtual card experience. This is fictional, no money is charged, and no real card or bank information is required.</p></div>
+        <form id="srw-pay-form">
+          <h3>Choose your virtual card</h3>
+          <div class="srw-payment">
+            <label><input name="srw-network" type="radio" value="Velo" checked> ◈ <strong>Velo</strong> — fictional express card</label>
+            <label><input name="srw-network" type="radio" value="RupeRail"> ◆ <strong>RupeRail</strong> — fictional domestic card</label>
+            <label><input name="srw-network" type="radio" value="MasterTrack"> ◉ <strong>MasterTrack</strong> — fictional premium card</label>
+          </div>
+          <div class="srw-fake-card" aria-label="Fictional Swift Rail payment card, not a usable financial card">
+            <div class="srw-card-top"><span>SWIFT RAIL • <span id="srw-card-network">Velo</span></span><span class="srw-fake-chip" aria-hidden="true"></span></div>
+            <div class="srw-demo-stamp">DEMO ONLY • NOT A REAL CARD</div>
+            <div class="srw-card-id" id="srw-card-preview-number"></div>
+            <div class="srw-card-bottom"><div><small>Cardholder</small><strong id="srw-card-preview-name"></strong></div>
+              <div><small>Valid thru</small><strong id="srw-card-preview-exp"></strong></div>
+              <div><small>Sim code</small><strong id="srw-card-preview-cvv"></strong></div></div>
+          </div>
+          <div class="srw-readonly-grid">
+            <label>Fictional Card ID<input id="srw-card-number" readonly tabindex="-1"></label>
+            <label>Demo Expiry<input id="srw-card-exp" readonly tabindex="-1"></label>
+            <label>Demo CVV<input id="srw-card-cvv" readonly tabindex="-1"></label>
+          </div>
+          <p class="srw-notice">Everything above is generated automatically. Card ID starts with letters, cannot be used for real payments, and the demo verification code never leaves this page.</p>
+          <div id="srw-progress" aria-live="polite"></div>
+          <div class="srw-actions">
+            <button type="button" id="srw-back-captcha">← Back</button>
+            <button class="primary" type="submit" id="srw-submit">Complete Demo & Book Now</button>
+          </div>
+        </form>`,'Demo Payment');
+      const rnd = (max) => {
+        const a=new Uint32Array(1);
+        crypto.getRandomValues(a);
+        return a[0] % max;
+      };
+      let demoGeneration=0;
+      // A rapid, smooth typing reveal after changing the fictional card.
+      // The generated SR-prefixed card identifier cannot be a real card number.
+      const createDemoCard=()=>{
+        const generation=++demoGeneration;
+        const net=new FormData($('srw-pay-form')).get('srw-network')||'Velo';
+        const groups=Array.from({length:3},()=>String(rnd(10000)).padStart(4,'0'));
+        const fictitiousId='SR'+String(rnd(100)).padStart(2,'0')+' '+groups.join(' ');
+        const exp=String(1+rnd(12)).padStart(2,'0')+'/'+String(28+rnd(9));
+        const cvv=String(rnd(1000)).padStart(3,'0');
+        const cardholder=String(details.passenger||'PASSENGER').toUpperCase();
+        const preview=[
+          ['srw-card-preview-number','srw-card-number',fictitiousId],
+          ['srw-card-preview-name',null,cardholder],
+          ['srw-card-preview-exp','srw-card-exp',exp],
+          ['srw-card-preview-cvv','srw-card-cvv',cvv]
+        ];
+        $('srw-card-network').textContent=net;
+        for(const [display,input] of preview){
+          $(display).textContent='';
+          if(input)$(input).value='';
+        }
+        const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        const reveal=async()=>{
+          for(const [display,input,str] of preview){
+            for(let i=1;i<=str.length;i++){
+              if(generation!==demoGeneration || !$(display))return;
+              $(display).textContent=str.slice(0,i)+(i<str.length && !reduced?' ▍':'');
+              if(input)$(input).value=str.slice(0,i);
+              if(!reduced)await new Promise(resolve=>setTimeout(resolve,17));
+            }
+          }
+        };
+        void reveal();
+      };
+      $('srw-pay-form').querySelectorAll('[name="srw-network"]').forEach(r=>r.onchange=createDemoCard);
+      createDemoCard();
+      $('srw-back-captcha').onclick=safeAction(()=>captchaStep(false));
+      $('srw-pay-form').onsubmit=safeAction(async event=>{
+        event.preventDefault();
+        if(busy)return;
+        busy=true;
+        $('srw-submit').disabled=true;
+        try{
+          $('srw-progress').innerHTML='<p>Processing your fictional checkout…</p><div class="srw-track"><span></span></div>';
+          const demoCardBrand=new FormData($('srw-pay-form')).get('srw-network');
+          const demo=await request('/api/mock-payment','POST',{
+            captchaId:captcha.captchaId,captchaAnswer,
+            method:'DEMO_CARD'
+          });
+          await new Promise(resolve=>setTimeout(resolve,1300));
+          const ticket=await request('/api/bookings','POST',{
+            ...details,demoCardBrand,paymentToken:demo.paymentToken
+          });
+          if(typeof window.loadTickets==='function'){
+            try{await window.loadTickets();}catch(err){console.warn('Ticket refresh:',err.message);}
+          }
+          if(typeof window.refreshAvailability==='function'){
+            try{await window.refreshAvailability();}catch(err){console.warn('Availability refresh:',err.message);}
+          }
+          if(typeof window.showTicket==='function'){
+            window.showTicket(ticket,true);
+          }else{
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
+          }
+        }catch(err){
+          if(/captcha/i.test(err.message)){await captchaStep(true);message(err);}
+          else message(err);
+        }finally{
+          busy=false;
+          if($('srw-submit'))$('srw-submit').disabled=false;
+        }
+      });
+    }
+    detailsStep();
+  }
+
+  // Tatkal is removed from Swift Rail now.
+  const quotaChoice=$('quota');
+  if(quotaChoice){
+    quotaChoice.querySelectorAll('option').forEach(option=>{
+      if(String(option.value||'').toUpperCase()==='TQ') option.remove();
+    });
+    if(quotaChoice.value==='TQ') quotaChoice.value='GN';
+  }
+
+  // V10: Managed homepage image. Empty URL => no artwork at all.
+  let currentHeroURL='';
+  function setHeroArtwork(url){
+    currentHeroURL=typeof url==='string' ? url.trim() : '';
+    const art=document.querySelector('.hero-art');
+    if(!art)return;
+    art.dataset.swiftHeroVersion='10';
+    art.classList.remove('sr-static-hero','motion-paused','custom-image');
+    art.classList.add('sr-managed-hero');
+    art.classList.toggle('sr-hero-empty',!currentHeroURL);
+    art.style.removeProperty('background-image');
+    const img=art.querySelector('.sr-hero-custom-img');
+    if(!currentHeroURL){
+      art.replaceChildren();
+    }else if(!img||img.getAttribute('src')!==currentHeroURL){
+      const picture=el('img');
+      picture.className='sr-hero-custom-img';
+      picture.alt='Indian railway homepage artwork';
+      picture.src=currentHeroURL;picture.loading='eager';picture.decoding='async';
+      art.replaceChildren(picture);
+    }
+    const pause=document.getElementById('pauseMotion');
+    if(pause)pause.hidden=true;
+  }
+  async function loadHeroArtwork(){
+    try{
+      const r=await fetch('/api/hero-image',{cache:'no-store',credentials:'same-origin'});
+      if(!r.ok)throw Error(`Hero image API returned HTTP ${r.status}`);
+      const data=await r.json();
+      setHeroArtwork(data.url||'');
+    }catch(e){
+      console.warn('Homepage artwork:',e.message);
+      // Do not show the legacy AI-style board if the setting is unavailable.
+      setHeroArtwork('');
+    }
+  }
+  setHeroArtwork('');
+  void loadHeroArtwork();
+  window.addEventListener('load',()=>{setHeroArtwork(currentHeroURL);});
+
+  // Empty departure/arrival on every fresh page load, with simple single-field focus styling.
+  function initializeEmptyStations(){
+    const form=$('searchForm');
+    if(!form)return;
+    for(const id of ['from','to']){
+      const input=$(id);
+      if(!input)continue;
+      input.value='';input.defaultValue='';input.removeAttribute('value');
+      input.removeAttribute('list');
+      input.setAttribute('autocomplete','off');
+      input.setAttribute('placeholder','Select a station');
+      const helper=$(id+'Code');
+      if(helper)helper.textContent='Select a station';
+    }
+  }
+  initializeEmptyStations();
+  window.addEventListener('pageshow',event=>{
+    // BFCache pages can otherwise restore old station selections.
+    if(event.persisted)initializeEmptyStations();
+  });
+
+  // Popular Stations: click/focus any route field for quick selection. This
+  // uses only saved stations and deliberately disables native datalist popups.
+  let popularStationCache=[];
+  let popularPanel=null;
+  let activeStationInput=null;
+  async function updatePopularStations(){
+    const response=await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'});
+    if(!response.ok)throw Error('Could not load station suggestions.');
+    const data=await response.json();
+    popularStationCache=Array.isArray(data.stations)?data.stations:[];
+    return popularStationCache;
+  }
+  function closePopularStations(){
+    if(popularPanel){popularPanel.remove();popularPanel=null;}
+    activeStationInput=null;
+  }
+  function showPopularStations(input){
+    if(!input)return;
+    activeStationInput=input;
+    if(!popularPanel){
+      popularPanel=el('div',undefined,'sr-popular-panel');
+      popularPanel.setAttribute('role','listbox');
+      document.body.append(popularPanel);
+    }
+    const rect=input.getBoundingClientRect();
+    popularPanel.style.left=`${Math.max(10,rect.left)}px`;
+    popularPanel.style.top=`${Math.min(window.innerHeight-80,rect.bottom+8)}px`;
+    popularPanel.style.width=`${Math.max(230,Math.min(420,rect.width+95))}px`;
+    popularPanel.replaceChildren();
+    popularPanel.append(el('div','POPULAR STATIONS','sr-popular-heading'));
+    const query=input.value.trim().toLowerCase();
+    const choices=popularStationCache.filter(st=>
+      !query||String(st.name||'').toLowerCase().includes(query)||
+      String(st.fullName||'').toLowerCase().includes(query)||
+      String(st.code||'').toLowerCase().includes(query)
+    ).slice(0,8);
+    if(!choices.length){popularPanel.append(el('p','No matching stations.','sr-popular-empty'));return;}
+    for(const station of choices){
+      const item=el('button',undefined,'sr-popular-choice');item.type='button';
+      item.setAttribute('role','option');
+      item.append(el('strong',station.fullName||station.name),el('small',station.code||''));
+      item.addEventListener('pointerdown',event=>event.preventDefault());
+      item.addEventListener('click',()=>{
+        input.value=station.name || station.fullName || station.code || '';
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        const helper=$(input.id+'Code');
+        if(helper)helper.textContent=[station.code,station.fullName||station.name].filter(Boolean).join(' · ');
+        closePopularStations();
+        if(input.id==='from')$('to')?.focus();else input.blur();
+      });
+      popularPanel.append(item);
+    }
+  }
+  for(const id of ['from','to']){
+    const input=$(id);
+    if(!input)continue;
+    input.removeAttribute('list');
+    input.addEventListener('focus',async()=>{
+      try{await updatePopularStations();if(document.activeElement===input)showPopularStations(input);}
+      catch(e){console.warn('Popular stations:',e.message);}
+    });
+    input.addEventListener('click',()=>{
+      if(popularStationCache.length)showPopularStations(input);
+    });
+    input.addEventListener('input',()=>{
+      if(popularPanel&&activeStationInput===input)showPopularStations(input);
+    });
+    input.addEventListener('keydown',event=>{
+      if(event.key==='Escape')closePopularStations();
+    });
+  }
+  document.addEventListener('pointerdown',event=>{
+    if(popularPanel && !popularPanel.contains(event.target) &&
+      event.target!==activeStationInput)closePopularStations();
+  },true);
+  window.addEventListener('scroll',closePopularStations,true);
+  window.addEventListener('resize',closePopularStations);
+
+  // Route search repair: the legacy app.js keeps its own station catalog from
+  // the time the page loaded. V10 station creation updates the live server, but
+  // does not refresh that old snapshot. The old validation consequently reports
+  // "Choose two different stations" for two new valid stations.
+  //
+  // Read the CURRENT catalog for each search and handle the request before the
+  // older submit handler. Keep the existing results renderer and booking flow.
+  function decorateRouteCards(){
+    const list=$('trainList');if(!list)return;
+    for(const card of list.querySelectorAll('.train-card')){
+      const trainId=card.querySelector('.train-number')?.textContent?.trim();
+      const data=routeResultData.get(trainId);if(!data)continue;
+      const duration=card.querySelector('.duration');
+      if(duration){
+        const minutes=data.minutes||0;
+        const time=`${Math.floor(minutes/60)}h ${minutes%60}m`;
+        duration.textContent=`${time} · ${data.stops===0?'Direct':data.stops===1?'1 stop':data.stops+' stops'}`;
+      }
+      for(const tile of card.querySelectorAll('.coach-tile')){
+        const entry=data.classes?.[tile.dataset.coach];
+        if(!entry)continue;
+        const seats=tile.querySelector('.coach-seats');
+        const label=tile.querySelector('.coach-action');
+        if(entry.queue==='RAC'){
+          if(seats)seats.textContent=`RAC ${entry.nextRac||1} · Next position`;
+          if(label)label.textContent='Join RAC →';
+        }else if(entry.queue==='WAITLIST'){
+          if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
+          if(label)label.textContent='Join Waiting List →';
+        }else if(entry.queue==='FULL'){
+          tile.disabled=true;if(seats)seats.textContent='FULL';
+          if(label)label.textContent='No more requests';
+        }
+      }
+    }
+  }
+  const routeForm=$('searchForm');
+  if(routeForm){
+    let routeRequestSequence=0;
+    const normaliseStation=value=>String(value??'').trim().replace(/\s+/g,' ').toLocaleLowerCase('en');
+    const stationAliases=station=>[station.name,station.fullName,station.code]
+      .filter(Boolean).map(normaliseStation);
+    const matchStation=(stations,entry)=>{
+      const input=normaliseStation(entry);
+      if(!input)return null;
+      const direct=stations.filter(st=>stationAliases(st).includes(input));
+      if(direct.length===1)return direct[0];
+      if(direct.length>1)return null;
+      // Friendly support for a UNIQUE typed station-name prefix (3+ chars).
+      if(input.length<3)return null;
+      const prefix=stations.filter(st=>
+        [st.name,st.fullName].filter(Boolean).some(name=>normaliseStation(name).startsWith(input)));
+      return prefix.length===1 ? prefix[0] : null;
+    };
+    const sameStation=(a,b)=>{
+      const codeA=normaliseStation(a.code),codeB=normaliseStation(b.code);
+      if(codeA&&codeB)return codeA===codeB;
+      return normaliseStation(a.name||a.fullName)===normaliseStation(b.name||b.fullName);
+    };
+    const isTrainStation=(trainValue,station)=>stationAliases(station).includes(normaliseStation(trainValue));
+    const showRouteError=message=>{
+      const toastTarget=$('toast');
+      if(toastTarget){
+        toastTarget.textContent=message;
+        toastTarget.classList.add('show');
+      }else alert(message);
+    };
+    routeForm.addEventListener('submit',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      const currentRequest=++routeRequestSequence;
+      const rawFrom=$('from')?.value||'';
+      const rawTo=$('to')?.value||'';
+      const travelDate=$('date')?.value||'';
+      const quota=$('quota')?.value||'GN';
+      void (async()=>{
+        if(!$('date')?.checkValidity()){
+          $('date')?.reportValidity();return;
+        }
+        const response=await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'});
+        if(!response.ok)throw Error(`Could not load saved stations (HTTP ${response.status}).`);
+        const live=await response.json();
+        if(!Array.isArray(live.stations)||!Array.isArray(live.trains))
+          throw Error('Station catalog response is incomplete. Please reload the page.');
+        const from=matchStation(live.stations,rawFrom);
+        const to=matchStation(live.stations,rawTo);
+        if(!from||!to)throw Error('Choose valid departure and arrival stations from Popular Stations.');
+        if(sameStation(from,to))throw Error('Departure and arrival stations must be different.');
+        if(currentRequest!==routeRequestSequence)return;
+        const fromName=from.name||from.fullName||from.code;
+        const toName=to.name||to.fullName||to.code;
+        $('from').value=fromName;
+        $('to').value=toName;
+        for(const [field,station] of [['from',from],['to',to]]){
+          const helper=$(field+'Code');
+          if(helper)helper.textContent=[station.code,station.fullName||station.name].filter(Boolean).join(' · ');
+        }
+        closePopularStations();
+        // The back end now understands ordered intermediate station stops,
+        // segment-wise seat reuse, and RAC / waiting list queues.
+        if(typeof renderResults!=='function'||typeof results==='undefined')
+          throw Error('Train search renderer is unavailable. Please refresh the page.');
+        if(typeof searchSequence!=='undefined')searchSequence++;
+        const searchURL='/api/route-search?'+new URLSearchParams({
+          from:fromName,to:toName,date:travelDate
+        }).toString();
+        const serviceResponse=await fetch(searchURL,{cache:'no-store',credentials:'same-origin'});
+        if(!serviceResponse.ok){
+          let detail='Unable to search station routes.';
+          try{detail=(await serviceResponse.json()).error||detail;}catch{}
+          throw Error(detail);
+        }
+        const routeData=await serviceResponse.json();
+        if(currentRequest!==routeRequestSequence)return;
+        const serviceList=Array.isArray(routeData.trains)?routeData.trains:[];
+        const nextRouteDetails=new Map(serviceList.map(service=>[service.id,service]));
+        results=serviceList.map(service=>{
+          const base=live.trains.find(train=>train.id===service.id);
+          if(!base)return null;
+          const availability={};
+          for(const [code,details] of Object.entries(service.classes||{})){
+            const open=Number(details.seats)||0;
+            availability[code]=open>0?open:(details.queue==='RAC'||details.queue==='WAITLIST'?1:0);
+          }
+          return {...base,from:service.from,to:service.to,
+            departure:service.departure,minutes:service.minutes,
+            date:travelDate,quota,availabilityError:false,
+            available:availability,routeStops:service.stops,
+            routeClassDetails:service.classes||{}};
+        }).filter(Boolean);
+        routeResultData=nextRouteDetails;
+        const output=$('results');
+        if(output)output.hidden=false;
+        const heading=$('resultsTitle');
+        if(heading)heading.textContent=fromName+' → '+toName;
+        const meta=$('resultsMeta');
+        if(meta){
+          const friendlyDate=typeof dateText==='function'?dateText(travelDate):travelDate;
+          meta.textContent=`${friendlyDate} · ${quota==='DP'?'Duty Pass / Staff':'General'} · ${results.length} services · Choose your coach below`;
+        }
+        if(typeof online!=='undefined')online=true;
+        if(currentRequest!==routeRequestSequence)return;
+        renderResults();
+        decorateRouteCards();
+        output?.scrollIntoView({behavior:'smooth',block:'start'});
+      })().catch(error=>{
+        if(currentRequest===routeRequestSequence){
+          console.warn('Swift Rail route search:',error);
+          showRouteError(error.message);
+        }
+      });
+    },true);
+  }
+
+  // Legacy sort and availability refreshes should retain route stop labels
+  // and RAC / Waiting List availability instead of reverting to 'Direct'.
+  const legacySort=$('sort');
+  if(legacySort)legacySort.addEventListener('change',()=>queueMicrotask(decorateRouteCards));
+  if(typeof window.refreshAvailability==='function'){
+    const previousAvailabilityRefresh=window.refreshAvailability;
+    window.refreshAvailability=async function(...args){
+      if(routeResultData.size&&$('results')?.hidden===false){
+        $('searchForm')?.requestSubmit();
+        return;
+      }
+      return previousAvailabilityRefresh.apply(this,args);
+    };
+  }
+
+  // Capture booking clicks before older app.js handlers. This eliminates the
+  // old "Request virtual ticket" dialog without requiring a third-file edit.
+  document.addEventListener('click',event=>{
+    const coachButton=event.target.closest?.('.coach-tile[data-coach]');
+    if(!coachButton || coachButton.disabled)return;
+    event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+    (async()=>{
+      const id=coachButton.closest('.train-card')?.querySelector('.train-number')?.textContent?.trim();
+      if(!id)throw Error('Train number not found. Search again.');
+      const publicData=await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'})
+        .then(async r=>{if(!r.ok)throw Error('Train list could not load.');return r.json();});
+      const train=publicData.trains.find(t=>t.id===id);
+      if(!train)throw Error('Train was updated. Please search again.');
+      const selectedRoute=routeResultData.get(id);
+      if(!selectedRoute)throw Error('Choose a route from Find a Train before booking.');
+      await bookingWizard({
+        ...train,from:selectedRoute.from,to:selectedRoute.to,
+        departure:selectedRoute.departure,minutes:selectedRoute.minutes,
+        coach:coachButton.dataset.coach,
+        date:$('date')?.value,quota:$('quota')?.value||'GN'
+      });
+    })().catch(err=>{
+      console.error('Swift Rail Book Now:',err);
+      const toast=$('toast');if(toast){toast.textContent=err.message;toast.classList.add('show');}
+      else alert(err.message);
+    });
+  },true);
+
+  // Older app.js versions expose a download button even for Pending tickets.
+  // Enforce the same confirmation-only rule in the UI and on the backend.
+  if(typeof window.showTicket === 'function'){
+    const previous=window.showTicket;
+    window.showTicket=function(ticket,fresh){
+      const outcome=previous(ticket,fresh);
+      if(!['Confirmed','Rejected'].includes(ticket?.status)){
+        $('download')?.remove();
+      }
+      if(ticket?.status==='Rejected'){
+        const reason=String(ticket.reason||'').trim()||'Reason not recorded';
+        const title=document.querySelector('#modalContent h2');
+        if(title)title.textContent='Rejected booking';
+        const ticketBox=document.querySelector('#modalContent .ticket-box');
+        if(ticketBox){
+          ticketBox.querySelectorAll('.ticket-row').forEach(existing=>{
+            const cells=existing.querySelectorAll('span');
+            if(cells.length<2)return;
+            if(cells[0].textContent==='Coach / Seat')cells[1].textContent='Not allocated (rejected)';
+            if(cells[0].textContent==='Berth / Seat Type')cells[1].textContent='Not assigned (rejected)';
+          });
+          const row=el('div',undefined,'ticket-row sr-rejection-row');
+          row.style.cssText='background:#fff1ef;border-left:3px solid #b83a3a;padding:10px;border-radius:8px;align-items:start;';
+          const caption=el('span','Rejection Reason');
+          const explanation=el('span',reason);
+          explanation.style.cssText='font-weight:650;white-space:pre-wrap;overflow-wrap:anywhere;color:#992b31;text-align:right;';
+          row.append(caption,explanation);
+          ticketBox.append(row);
+        }
+        const toolbar=document.querySelector('#modalContent .ticket-actions');
+        if(toolbar && !$('download')){
+          const button=el('button','Download Rejection PDF ↓');
+          button.type='button';button.id='download';button.className='primary';
+          button.onclick=()=>{window.download(ticket).catch(error=>{
+            console.error('Rejected ticket PDF:',error);
+            alert(error?.message||'Could not download the rejection PDF.');
+          });};
+          toolbar.prepend(button);
+        }
+      }
+      if(ticket && ['RAC','Waitlisted'].includes(ticket.status)){
+        const label=ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:
+          `WL ${ticket.queueNumber||1}`;
+        const info=el('p',ticket.status==='RAC'
+          ? `${label} — shared sitting reservation only. A full berth requires promotion and staff assignment.`
+          : `${label} — no berth allocated. Wait for promotion; do not treat this as a confirmed boarding pass.`, 'sr-note');
+        $('modalContent')?.prepend(info);
+        const toolbar=document.querySelector('#modalContent .ticket-actions');
+        if(toolbar && !$('cancel')){
+          const cancel=btn('Cancel This Request',async()=>{
+            if(!confirm(`Cancel ${label} reservation ${ticket.pnr}?`))return;
+            const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/cancel`,{
+              method:'POST',credentials:'same-origin',
+              headers:{'Content-Type':'application/json','X-CSRF-Token':(await fetch('/api/me',{credentials:'same-origin'}).then(r=>r.json())).csrf},
+              body:'{}'
+            });
+            const result=await response.json();
+            if(!response.ok)throw Error(result.error||'Could not cancel this request.');
+            if(typeof window.loadTickets==='function')await window.loadTickets();
+            window.showTicket(result);
+          },'danger');
+          toolbar.append(cancel);
+        }
+      }
+      return outcome;
+    };
+  }
+  if(typeof window.download === 'function'){
+    window.download=async function(ticket){
+      if(!['Confirmed','Rejected'].includes(ticket?.status))throw Error('PDF is available only for confirmed or rejected bookings.');
+      const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/pdf`,{credentials:'same-origin',cache:'no-store'});
+      if(!response.ok){
+        let message='Could not download this ticket PDF.';
+        try{message=(await response.json()).error||message;}catch{}
+        throw Error(message);
+      }
+      if(!(response.headers.get('Content-Type')||'').toLowerCase().includes('application/pdf'))throw Error('Server did not return a PDF.');
+      const url=URL.createObjectURL(await response.blob());
+      const a=el('a');a.href=url;
+      a.download=`Swift-Rail-${ticket.pnr}${ticket.status==='Rejected'?'-Rejected':''}.pdf`;
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    };
+  }
+
+  // Add rejection reasons to the My Tickets list without replacing the
+  // original booking list, navigation or staff-only Admin Portal implementation.
+  if(typeof window.myTickets==='function'){
+    const oldMyTickets=window.myTickets;
+    window.myTickets=async function(...args){
+      const result=await oldMyTickets.apply(this,args);
+      const content=$('modalContent');
+      if(!content || !/^My tickets$/i.test(content.querySelector('h2')?.textContent?.trim()||''))return result;
+      try{
+        const response=await fetch('/api/bookings',{credentials:'same-origin',cache:'no-store'});
+        if(!response.ok)return result;
+        const all=await response.json();
+        if(!Array.isArray(all))return result;
+        content.querySelectorAll('.saved-ticket').forEach((card,index)=>{
+          const ticket=all[index];
+          if(ticket?.status!=='Rejected')return;
+          const note=el('p',`Rejection reason: ${String(ticket.reason||'').trim()||'Reason not recorded'}`);
+          note.style.cssText='color:#992b31;background:#fff1ef;border-radius:7px;padding:8px 10px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;';
+          card.append(note);
+          const button=el('button','Download Rejection PDF ↓');
+          button.type='button';button.className='secondary';
+          button.style.marginTop='8px';
+          button.onclick=()=>{window.download(ticket).catch(error=>{
+            console.error('Rejected ticket PDF:',error);
+            alert(error?.message||'Could not download the rejection PDF.');
+          });};
+          card.append(button);
+        });
+      }catch(error){console.warn('My Tickets reason display:',error.message);}
+      return result;
+    };
+  }
+
+  // Keep old list button text from showing 'Choose coach' on stale app.js.
+  const trainList=$('trainList');
+  if(trainList){
+    const updateLabels=()=>trainList.querySelectorAll('.coach-action').forEach(n=>{
+      if(n.textContent?.includes('Choose coach')||n.textContent?.includes('Request virtual ticket'))n.textContent='Book Now ↗';
+    });
+    new MutationObserver(updateLabels).observe(trainList,{childList:true,subtree:true});
+    updateLabels();
+  }
+
+  // Intercept the original Admin Portal link, keeping its same modal.
+  const adminButton=$('adminButton');
+  if(adminButton) adminButton.addEventListener('click',event=>{
+    event.preventDefault(); event.stopImmediatePropagation();
+    void launch();
+  },true);
+
+  // Compatibility with the previous app.js "Admin Centre V2" link.
+  const hiddenBar=el('div'); hiddenBar.id='srv2-bar';
+  hiddenBar.append(btn('Admin Centre V2',launch));
+  document.body.append(hiddenBar);
 })();
-if('IntersectionObserver'in window){const observer=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('visible');observer.unobserve(e.target)}}),{threshold:.08});document.querySelectorAll('.content-section,.why-section,.closing,.feature').forEach(el=>{el.classList.add('reveal');observer.observe(el)})}
-
-let scrollPending=false;window.addEventListener('scroll',()=>{if(scrollPending)return;scrollPending=true;requestAnimationFrame(()=>{const max=document.documentElement.scrollHeight-window.innerHeight;$('scrollProgress').style.transform='scaleX('+(max>0?Math.min(window.scrollY/max,1):0)+')';scrollPending=false})},{passive:true});
-
-
-const pauseButton=$('pauseMotion');if(pauseButton)pauseButton.onclick=()=>{const panel=document.querySelector('.motion-panel'),paused=panel.classList.toggle('motion-paused');pauseButton.textContent=paused?'Play animation':'Pause animation';pauseButton.setAttribute('aria-pressed',String(paused))};
-let hoverFrame=0;document.addEventListener('pointermove',event=>{if(event.pointerType!=='mouse'||window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return;const target=event.target.closest('button,a,.train-card,.destination,.faq-item,.modal-input,.station-field,.date-field,.quota-field');if(!target)return;cancelAnimationFrame(hoverFrame);hoverFrame=requestAnimationFrame(()=>{const rect=target.getBoundingClientRect();target.style.setProperty('--pointer-x',(event.clientX-rect.left)+'px');target.style.setProperty('--pointer-y',(event.clientY-rect.top)+'px')})},{passive:true});
