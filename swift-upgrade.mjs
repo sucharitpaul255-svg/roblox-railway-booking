@@ -233,9 +233,35 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex')) &&
       String(response || '').trim().toUpperCase() === captchaAnswer(nonce);
   }
+  function buildEmbed(b){
+    const statusColor = b.status==='Confirmed' ? 0x16a34a : b.status==='Rejected' || b.status==='Cancelled' ? 0xdc2626 : 0x2563eb;
+    const quotaName = ({GN:'General',DP:'Duty Pass / Staff'})[b.quota] || 'General';
+    const seatText = b.status==='Confirmed'
+      ? `${b.coachId || 'Coach pending'} • ${b.seat || '—'}${b.berthType ? ` • ${b.berthType}` : ''}`
+      : 'Seat will appear after admin confirmation';
+    const fields = [
+      {name:'Passenger', value: clean(b.passenger || 'Not provided'), inline:true},
+      {name:'Train', value: clean(`${b.trainId || '—'} • ${b.trainName || '—'}`), inline:true},
+      {name:'Route', value: clean(`${b.from || '—'} → ${b.to || '—'}`), inline:false},
+      {name:'Journey', value: clean(`${b.date || '—'} • ${b.departure || '—'} • ${b.coach || '—'}`), inline:true},
+      {name:'Status', value: clean(b.status || 'Pending'), inline:true},
+      {name:'Quota', value: clean(quotaName), inline:true},
+      {name:'Seat / Berth', value: clean(seatText), inline:false}
+    ];
+    if(b.robloxUsername) fields.push({name:'Roblox username', value: clean(b.robloxUsername), inline:true});
+    if(b.preference) fields.push({name:'Preference', value: clean(b.preference), inline:true});
+    if(b.reason && ['Rejected','Cancelled'].includes(b.status)) fields.push({name:'Reason', value: clean(b.reason), inline:false});
+    return {
+      title:`Swift Rail • ${clean(b.pnr)}`,
+      description:'Your virtual booking status on Swift Rail.',
+      color:statusColor,
+      fields,
+      footer:{text:'PDF download is available only after confirmation.'}
+    };
+  }
   function interaction(i){if(i.type!==2)return null;const sub=i.data?.options?.find(o=>o.type===1),name=i.data?.name;const answer=(embed,privateReply=false)=>({type:4,data:{embeds:[embed],flags:privateReply?64:0}});
     if((name==='swift'&&sub?.name==='status')||name==='ticket-status'){const open=isOpen();return answer({title:open?'🟢 Swift Rail Bookings Open':'🔴 Swift Rail Bookings Closed',description:open?'Booking requests require manual staff approval.':'Please wait for bookings to reopen.',color:open?0x16a34a:0xdc2626});}
-    if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
+    if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number'||x.name==='pnr')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
     return null;
   }
   async function pdf(res, b) {
@@ -271,10 +297,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       ? String(Math.floor(arrivalTotal/60)%24).padStart(2,'0')+':'+String(arrivalTotal%60).padStart(2,'0')
       : '—';
     const arrivedNextDay = arrivalTotal>=1440;
-    const ageDescription = Number.isInteger(Number(b.age)) && Number(b.age)>0 ? `${b.age} years` : 'Not recorded';
-    const citizenship = b.citizenship==='Other'
-      ? (b.countryName ? `Other • ${b.countryName}` : 'Other')
-      : (b.citizenship||'Not provided');
     const berth = b.status==='Confirmed'
       ? `${b.seat}  •  ${b.berthType || 'Assigned seat'}` : 'Not allocated';
     const quota = ({GN:'General',TQ:'Tatkal',DP:'Staff / Duty Pass'})[b.quota]||b.quota||'General';
@@ -320,11 +342,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     doc.font('Helvetica-Bold').fontSize(13).fillColor(N).text('PASSENGER DETAILS',52,407);
     separator(432);
     pair('Passenger display name',b.passenger,53,442,235);
-    pair('Age / Gender',`${ageDescription}  •  ${b.gender||'Not recorded'}`,310,442,229);
-    pair('Roblox username',b.robloxUsername,53,485,235);
-    pair('Citizenship / country',citizenship,310,485,229);
-    pair('Discord username',b.discordUsername?`@${b.discordUsername}`:'Not provided',53,528,235);
-    pair('Requested berth / seat',b.preference||'No preference',310,528,229);
+    pair('Roblox username',b.robloxUsername||'Not provided',310,442,229);
+    pair('Discord username',b.discordUsername?`@${b.discordUsername}`:'Not provided',53,485,235);
+    pair('Requested berth / seat',b.preference||'No preference',310,485,229);
+    pair('Booking quota',quota,53,528,235);
+    pair('Demo payment style',payMethod,310,528,229);
 
     // COACH / SEAT ALLOCATION.
     rounded(34,592,527,99,'#EBF8F4');
@@ -332,8 +354,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     separator(624);
     two('Coach / Class',`${coachId}  •  ${b.coach}`,53,636,205);
     two('Seat / Berth',berth,265,636,260);
-    doc.font('Helvetica').fontSize(8).fillColor('#4C7E70')
-      .text(`Booking Quota: ${quota}`,53,670,{width:479});
 
     // FICTITIOUS PAYMENT / PROCESSING RECEIPT.
     rounded(34,703,527,77,'#FFF1E3');
@@ -470,29 +490,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const s=await auth(req);csrf(req,s);if(!isOpen())fail(423,'Bookings are closed.');const data=await body(req),t=train(data.trainId);
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       if(!/^\d{4}-\d{2}-\d{2}$/.test(String(data.date||''))||data.date<new Date(Date.now()-86400000).toISOString().slice(0,10))fail(400,'Invalid journey date.');
-      if(!['GN','TQ','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
+      if(data.quota==='TQ')fail(400,'Tatkal quota has been removed from Swift Rail. Please use General quota.');
+      if(!['GN','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
-      if (!integer(data.age,1,120)) fail(400,'Enter a valid passenger age (1–120).');
-      if (!['Male','Female','Other','Prefer not to say'].includes(data.gender)) fail(400,'Choose a valid gender option.');
-      if (!['Indian','Other'].includes(data.citizenship)) fail(400,'Select Indian or Other citizenship.');
-      const countryName = String(data.countryName || '').trim();
-      if (data.citizenship === 'Other' && !/^[\p{L}\p{M} .'-]{2,60}$/u.test(countryName))
-        fail(400, 'Enter your country name (2–60 letters).');
       const demoCardBrand = String(data.demoCardBrand || 'Swift Demo Card').trim();
       if (!['Swift Demo Card','Velo','RupeRail','MasterTrack'].includes(demoCardBrand))
         fail(400, 'Invalid fictional card design.');
       if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
-
-      // Swift Rail roleplay rule: Tatkal opens exactly in the last 24 hours
-      // before scheduled departure (India Standard Time). IRCTC has a
-      // different calendar-day opening rule; this is intentionally virtual.
-      if(data.quota==='TQ') {
-        const departureMs=Date.parse(`${data.date}T${t.departure}:00+05:30`);
-        const until=departureMs-Date.now();
-        if(!Number.isFinite(until) || until<=0 || until>86400000)
-          fail(409,'Swift Rail Tatkal opens only within 24 hours before this train departs (IST). Choose General quota for advance bookings.');
-      }
       if(data.quota==='DP' && !(await roleEligible(s.user.id)))
         fail(403,'Duty Pass requires the specific Discord staff role configured in Admin Portal.');
       let b;db.exec('BEGIN IMMEDIATE');try{
@@ -502,7 +507,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if (!demoPayment) fail(409,'Demo payment verification expired or already used. Restart the booking flow.');
         if(count(t.id,data.date)>=limit(t.id))fail(409,'This train has reached its total booking limit for the date.');
         if(available(t,data.date,data.coach)<1)fail(409,'No available seats in this class.');
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),age:Number(data.age),gender:data.gender,citizenship:data.citizenship,countryName:data.citizenship==='Other'?countryName:'India',demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,'Pending',JSON.stringify(b));
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         db.exec('COMMIT');
