@@ -59,7 +59,83 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_demo_payments(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER);
     CREATE TABLE IF NOT EXISTS swift_dm_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,pnr TEXT,user_id TEXT,kind TEXT,delivered INTEGER,detail TEXT,at TEXT);
     CREATE INDEX IF NOT EXISTS idx_swift_dm_logs_at ON swift_dm_logs(id DESC);
+    -- Store uploaded covers as binary blobs, not huge data URLs inside catalog JSON.
+    CREATE TABLE IF NOT EXISTS swift_destination_photos(
+      digest TEXT PRIMARY KEY,
+      mime TEXT NOT NULL,
+      content BLOB NOT NULL,
+      added_at TEXT NOT NULL
+    );
+
   `);
+  // Content-addressed photos keep catalog payloads small and prevent the
+  // old data:image/base64 catalog-bloat issue from recurring.
+  const publicBase = /^https:\/\//.test(String(env.BASE_URL || ''))
+    ? String(env.BASE_URL).replace(/\/+$/,'')
+    : 'https://swiftrail-ticket-booking-bot.injectcloud.space';
+  const coverURL = digest => `${publicBase}/api/destination-cover/${digest}`;
+  function photoFromDataURL(value) {
+    const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(value);
+    if (!match || match[2].length > 1400000) throw Error('Upload a PNG, JPG or WebP under 750 KB.');
+    const data = Buffer.from(match[2], 'base64');
+    if (data.byteLength > 750000 || data.byteLength < 20)
+      throw Error('Destination photo must be between 20 bytes and 750 KB.');
+    const png = data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+    const jpeg = data[0]===255 && data[1]===216 && data[2]===255;
+    const webp = data.toString('ascii',0,4)==='RIFF' && data.toString('ascii',8,12)==='WEBP';
+    const mime = 'image/'+match[1];
+    if (!(mime==='image/png' && png || mime==='image/jpeg' && jpeg || mime==='image/webp' && webp))
+      throw Error('Photo contents do not match PNG/JPEG/WebP format.');
+    return {data,mime};
+  }
+  function storePhoto(data,mime) {
+    const digest=crypto.createHash('sha256').update(data).digest('hex');
+    db.prepare('INSERT OR IGNORE INTO swift_destination_photos(digest,mime,content,added_at) VALUES(?,?,?,?)')
+      .run(digest,mime,data,new Date().toISOString());
+    return coverURL(digest);
+  }
+  // Upgrade V5's existing inline cover images on startup. The migration is
+  // deliberately non-fatal so a bad photo never prevents the bot from starting.
+  try {
+    const row=db.prepare('SELECT body FROM catalog WHERE id=1').get();
+    if(row) {
+      const snapshot=JSON.parse(row.body);
+      let changed=false;
+      for(const destination of snapshot.destinations || []) {
+        const old=destination.image;
+        if(typeof old==='string' && old.startsWith('data:image/')) {
+          try {
+            const photo=photoFromDataURL(old);
+            destination.image=storePhoto(photo.data,photo.mime);
+            changed=true;
+          } catch(e) {
+            console.warn('Swift Rail legacy destination photo migration skipped:',e.message);
+          }
+        }
+      }
+      if(changed) db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(snapshot));
+    }
+  } catch(error) {
+    console.warn('Swift Rail photo recovery skipped without stopping web server:',error.message);
+  }
+  db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('duty_pass_role_id',?)")
+    .run(String(env.DISCORD_STAFF_ROLE_ID || '').trim());
+  const dutyRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='duty_pass_role_id'").get()?.value || '').trim();
+  async function roleEligible(userId) {
+    const role=dutyRole();
+    if(!/^\d{16,22}$/.test(role) || !env.DISCORD_BOT_TOKEN || !env.DISCORD_GUILD_ID) return false;
+    try {
+      const r=await fetch(`${API}/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID)}/members/${encodeURIComponent(userId)}`,{
+        headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`},signal:AbortSignal.timeout(9000)
+      });
+      if(!r.ok) return false;
+      const member=await r.json();
+      return Array.isArray(member.roles) && member.roles.includes(role);
+    } catch(e) {
+      console.warn('Swift Rail Duty Pass permission check failed:',e.message);
+      return false;
+    }
+  }
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const isOpen=()=>db.prepare("SELECT value FROM swift_settings WHERE key='booking_open'").get()?.value==='1';
   const train=id=>getCatalog().trains.find(t=>t.id===id);
@@ -257,7 +333,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     two('Coach / Class',`${coachId}  •  ${b.coach}`,53,636,205);
     two('Seat / Berth',berth,265,636,260);
     doc.font('Helvetica').fontSize(8).fillColor('#4C7E70')
-      .text(`Quota: ${quota}     |     Booking limit: ${limit(b.trainId)} passengers per journey date`,53,670,{width:479});
+      .text(`Booking Quota: ${quota}`,53,670,{width:479});
 
     // FICTITIOUS PAYMENT / PROCESSING RECEIPT.
     rounded(34,703,527,77,'#FFF1E3');
@@ -286,7 +362,39 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(total<1||total>100)fail(400,'Select 1 to 100 reserved passenger coaches.');return out;
   }
   async function handle(req,res,p,url){
-    if (p === '/api/booking-captcha' && req.method === 'GET') {
+    const coverMatch=p.match(/^\/api\/destination-cover\/([a-f0-9]{64})$/);
+    if(coverMatch && (req.method==='GET'||req.method==='HEAD')) {
+      const photo=db.prepare('SELECT mime,content FROM swift_destination_photos WHERE digest=?').get(coverMatch[1]);
+      if(!photo) fail(404,'Destination cover not found.');
+      res.writeHead(200,{
+        'Content-Type':photo.mime,
+        'Cache-Control':'public, max-age=31536000, immutable',
+        'X-Content-Type-Options':'nosniff',
+        'Content-Length':photo.content.byteLength
+      });
+      res.end(req.method==='HEAD' ? undefined : photo.content);
+      return true;
+    }
+    if(p==='/api/duty-pass-eligibility' && req.method==='GET') {
+      const session=await auth(req);
+      const role=dutyRole();
+      return send(res,200,{eligible:await roleEligible(session.user.id),configured:/^\d{16,22}$/.test(role)});
+    }
+    if(p==='/api/admin/duty-pass-role' && req.method==='GET') {
+      await auth(req,true);
+      return send(res,200,{roleId:dutyRole(),configured:/^\d{16,22}$/.test(dutyRole())});
+    }
+    if(p==='/api/admin/duty-pass-role' && req.method==='PUT') {
+      const session=await auth(req,true);csrf(req,session);
+      const data=await body(req);
+      const roleId=String(data.roleId??'').trim();
+      if(roleId && !/^\d{16,22}$/.test(roleId))fail(400,'Enter a valid Discord role ID or leave blank to disable Duty Pass.');
+      db.prepare("INSERT INTO swift_settings(key,value) VALUES('duty_pass_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(roleId);
+      audit(session,roleId?'Duty Pass role configured':'Duty Pass disabled');
+      return send(res,200,{ok:true,roleId,configured:!!roleId});
+    }
+    if (p === '/api/booking-captcha'  && req.method === 'GET') {
       const s = await auth(req);
       return send(res, 200, captchaFor(s.user.id));
     }
@@ -333,12 +441,17 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }
       const value = String(data.image ?? '');
       const httpsImage = /^https:\/\/[^\s<>"']{1,2000}$/.test(value);
-      const inlineImage = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value) && value.length <= 1100000;
-      if (value && !httpsImage && !inlineImage) {
-        fail(400, 'Use an HTTPS image URL or PNG/JPEG/WebP photo under 750 KB.');
+      if(value && !httpsImage && !value.startsWith('data:image/'))
+        fail(400,'Use an HTTPS image URL or PNG/JPEG/WebP photo under 750 KB.');
+      let stored=value;
+      if(value.startsWith('data:image/')) {
+        try {
+          const photo=photoFromDataURL(value);
+          stored=storePhoto(photo.data,photo.mime);
+        } catch(error) { fail(400,error.message); }
       }
       const next = structuredClone(current);
-      next.destinations[index].image = value;
+      next.destinations[index].image = stored;
       db.prepare('UPDATE catalog SET body=?, revision=revision+1 WHERE id=1')
         .run(JSON.stringify(next));
       audit(s, `Destination photo ${value ? 'saved' : 'removed'}: ${next.destinations[index].title}`);
@@ -371,11 +484,17 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         fail(400, 'Invalid fictional card design.');
       if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
 
-      if(data.quota==='DP'){
-        let staff=false;try{if(env.DISCORD_BOT_TOKEN&&env.DISCORD_GUILD_ID){const resp=await fetch(`${API}/guilds/${env.DISCORD_GUILD_ID}/members/${encodeURIComponent(s.user.id)}`,{headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`},signal:AbortSignal.timeout(10000)});if(resp.ok)staff=(await resp.json()).roles?.includes(env.DISCORD_STAFF_ROLE_ID)||false;}}catch{}
-        if(!staff){try{await auth(req,true);staff=true;}catch{}}
-        if(!staff)fail(403,'Duty Pass is staff-only.');
+      // Swift Rail roleplay rule: Tatkal opens exactly in the last 24 hours
+      // before scheduled departure (India Standard Time). IRCTC has a
+      // different calendar-day opening rule; this is intentionally virtual.
+      if(data.quota==='TQ') {
+        const departureMs=Date.parse(`${data.date}T${t.departure}:00+05:30`);
+        const until=departureMs-Date.now();
+        if(!Number.isFinite(until) || until<=0 || until>86400000)
+          fail(409,'Swift Rail Tatkal opens only within 24 hours before this train departs (IST). Choose General quota for advance bookings.');
       }
+      if(data.quota==='DP' && !(await roleEligible(s.user.id)))
+        fail(403,'Duty Pass requires the specific Discord staff role configured in Admin Portal.');
       let b;db.exec('BEGIN IMMEDIATE');try{
         const paymentHash = crypto.createHash('sha256').update(data.paymentToken).digest('hex');
         const demoPayment = db.prepare('SELECT token_hash FROM swift_demo_payments WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL')
