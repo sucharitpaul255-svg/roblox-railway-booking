@@ -1,4 +1,3 @@
-
 import { createSwiftUpgrade } from './swift-upgrade.mjs';
 
 import http from 'node:http';
@@ -104,7 +103,6 @@ const getCatalog = () => {
 const sessions = new Map();
 const pending = new Map();
 const limits = new Map();
-const permissionCache = new Map();
 
 const cookie = (name, value, age) =>
   `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}` +
@@ -118,8 +116,8 @@ const cookies = req =>
       .map(v => v.trim().split('='))
   );
 
-// Safe JSON response
-function json(res, status, body) {
+// Prevent duplicate HTTP responses.
+function json(res, status, responseBody) {
   if (
     res.headersSent ||
     res.writableEnded ||
@@ -133,11 +131,14 @@ function json(res, status, body) {
     'Cache-Control': 'no-store'
   });
 
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(responseBody));
 }
 
 function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
+  throw Object.assign(
+    new Error(message),
+    { status }
+  );
 }
 
 async function discord(endpoint, token, bot = false) {
@@ -152,8 +153,6 @@ async function discord(endpoint, token, bot = false) {
   );
 
   if (!r.ok) {
-    console.error('Discord API failed:', endpoint, r.status);
-
     fail(
       r.status === 404 ? 403 : 503,
       'Discord verification unavailable. Sign in again or try later.'
@@ -175,90 +174,51 @@ async function sessionFor(req) {
   return s;
 }
 
-// Discord permission cache
 async function permissions(s) {
-  const key = String(s.user.id);
-  const cached = permissionCache.get(key);
+  const [member, roles, guild] = await Promise.all([
+    discord(
+      `/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`,
+      s.token
+    ),
+    discord(
+      `/guilds/${env.DISCORD_GUILD_ID}/roles`,
+      env.DISCORD_BOT_TOKEN,
+      true
+    ),
+    discord(
+      `/guilds/${env.DISCORD_GUILD_ID}`,
+      env.DISCORD_BOT_TOKEN,
+      true
+    )
+  ]);
 
-  if (cached?.value && cached.expires > Date.now()) {
-    return cached.value;
-  }
+  member.guild_id = env.DISCORD_GUILD_ID;
 
-  if (cached?.inflight) {
-    return cached.inflight;
-  }
+  const admin = isAdmin(
+    member,
+    roles,
+    guild.owner_id,
+    s.user.id
+  );
 
-  const inflight = (async () => {
-    const [roles, guild] = await Promise.all([
-      discord(
-        `/guilds/${env.DISCORD_GUILD_ID}/roles`,
-        env.DISCORD_BOT_TOKEN,
-        true
-      ),
-      discord(
-        `/guilds/${env.DISCORD_GUILD_ID}`,
-        env.DISCORD_BOT_TOKEN,
-        true
-      )
-    ]);
+  // The optional role grants access to every Admin Portal endpoint, not
+  // merely permission to see the portal button. Server-side checks are mandatory.
+  // Empty or invalid IDs never grant access; server owner/admins stay authorized.
+  const portalRoleId = String(env.ADMIN_PORTAL_ROLE_ID || '').trim();
+  const portalRoleGranted = /^\d{16,22}$/.test(portalRoleId) &&
+    Array.isArray(member.roles) && member.roles.includes(portalRoleId);
+  const portalAdmin = admin || portalRoleGranted;
 
-    let member;
-
-    try {
-      member = await discord(
-        `/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`,
-        s.token
-      );
-    } catch (error) {
-      console.warn(
-        'OAuth member check failed; using bot membership lookup.'
-      );
-
-      member = await discord(
-        `/guilds/${env.DISCORD_GUILD_ID}/members/${encodeURIComponent(key)}`,
-        env.DISCORD_BOT_TOKEN,
-        true
-      );
-    }
-
-    member.guild_id = env.DISCORD_GUILD_ID;
-
-    const admin = isAdmin(
-      member,
-      roles,
-      guild.owner_id,
-      key
-    );
-
-    return {
-      admin,
-      staff: admin || (
+  return {
+    admin: portalAdmin,
+    staff:
+      portalAdmin ||
+      (
         !!env.DISCORD_STAFF_ROLE_ID &&
         Array.isArray(member.roles) &&
         member.roles.includes(env.DISCORD_STAFF_ROLE_ID)
       )
-    };
-  })();
-
-  permissionCache.set(key, { inflight });
-
-  try {
-    const value = await inflight;
-
-    permissionCache.set(key, {
-      value,
-      expires: Date.now() + 30000
-    });
-
-    return value;
-  } catch (error) {
-    permissionCache.delete(key);
-    console.error(
-      'Discord permission verification failed:',
-      error.message
-    );
-    throw error;
-  }
+  };
 }
 
 async function auth(req, admin = false) {
@@ -271,7 +231,7 @@ async function auth(req, admin = false) {
   if (admin && !(await permissions(s)).admin) {
     fail(
       403,
-      'Your Discord server Administrator permission is required.'
+      'Discord Administrator permission or the configured Admin Portal role is required.'
     );
   }
 
@@ -315,7 +275,7 @@ function audit(s, action) {
   );
 }
 
-// Keep upgraded booking features
+// Preserve all Swift Rail upgrade features.
 const upgrade = createSwiftUpgrade({
   db,
   env,
@@ -346,7 +306,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, base);
     const p = url.pathname;
 
-    // Discord interaction endpoint
+    // Discord slash command interaction endpoint
     if (
       p === '/discord/interactions' &&
       req.method === 'POST'
@@ -406,7 +366,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // Rate limiting
+    // API rate limiting
     if (p.startsWith('/api') || p.startsWith('/auth')) {
       const key = req.socket.remoteAddress;
       const now = Date.now();
@@ -438,16 +398,22 @@ const server = http.createServer(async (req, res) => {
       fail(403, 'Invalid request origin.');
     }
 
-    // Booking status, PDF and admin upgrades
+    // Enhanced features:
+    // - Booking status
+    // - Admin booking controls
+    // - Remove all trains
+    // - Ticket PDF
+    // - Ticket updates
     if (await upgrade.handle(req, res, p, url)) {
       return;
     }
 
+    // Public train catalog
     if (p === '/api/catalog' && req.method === 'GET') {
       return json(res, 200, getCatalog());
     }
 
-    // Seat availability
+    // Live seat availability
     if (
       p === '/api/availability' &&
       req.method === 'GET'
@@ -494,7 +460,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Current user
+    // Signed-in Discord user
     if (p === '/api/me' && req.method === 'GET') {
       const s = await sessionFor(req);
 
@@ -512,12 +478,7 @@ const server = http.createServer(async (req, res) => {
 
       try {
         permission = await permissions(s);
-      } catch (error) {
-        console.warn(
-          'Could not load Discord permissions:',
-          error.message
-        );
-      }
+      } catch {}
 
       return json(res, 200, {
         user: {
@@ -531,13 +492,16 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Discord login
+    // Discord OAuth login
     if (
       p === '/auth/discord' &&
       req.method === 'GET'
     ) {
       if (!configured) {
-        fail(503, 'Discord is not configured. See SETUP.md.');
+        fail(
+          503,
+          'Discord is not configured. See SETUP.md.'
+        );
       }
 
       const state = crypto.randomBytes(24).toString('hex');
@@ -665,7 +629,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
 
-    // Booking history
+    // Get My Tickets
     if (
       p === '/api/bookings' &&
       req.method === 'GET'
@@ -683,7 +647,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // New booking
+    // Create ticket booking
     if (
       p === '/api/bookings' &&
       req.method === 'POST'
@@ -691,6 +655,7 @@ const server = http.createServer(async (req, res) => {
       const s = await auth(req);
       csrf(req, s);
 
+      // Booking OPEN/CLOSED enforcement
       if (!upgrade.isOpen()) {
         fail(
           423,
@@ -789,6 +754,7 @@ const server = http.createServer(async (req, res) => {
 
         db.exec('COMMIT');
 
+        // Send formatted Discord DM
         void upgrade.notify(b, 'BOOKED');
 
         return json(res, 201, b);
@@ -799,7 +765,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Ticket lookup / cancel
+    // Ticket lookup and cancellation
     if (
       /^\/api\/bookings\/SR[A-Z0-9]{8}(\/cancel)?$/.test(p)
     ) {
@@ -849,7 +815,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Admin endpoints
+    // Admin API
     if (p.startsWith('/api/admin/')) {
       const s = await auth(req, true);
 
@@ -932,7 +898,7 @@ const server = http.createServer(async (req, res) => {
       fail(405, 'Method not allowed');
     }
 
-    // Website files
+    // Serve website files safely.
     const files = {
       '/': 'index.html',
       '/index.html': 'index.html',
@@ -963,12 +929,14 @@ const server = http.createServer(async (req, res) => {
 
     const filepath = path.join(publicRoot, file);
 
+    // Check existence BEFORE sending headers.
     if (!fs.existsSync(filepath)) {
       fail(404, 'File not found');
     }
 
     let content = fs.readFileSync(filepath);
 
+    // Add upgrade controls only when the script exists.
     if (
       file === 'index.html' &&
       fs.existsSync(path.join(publicRoot, 'public-upgrade.js')) &&
@@ -987,15 +955,17 @@ const server = http.createServer(async (req, res) => {
       'Cache-Control': 'no-cache'
     });
 
-    return res.end(
+    res.end(
       req.method === 'HEAD'
         ? undefined
         : content
     );
 
   } catch (e) {
+
     console.error('Swift Rail request error:', e);
 
+    // Prevent ERR_HTTP_HEADERS_SENT crash.
     if (res.headersSent) {
       if (!res.writableEnded && !res.destroyed) {
         res.destroy();
@@ -1011,7 +981,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Clean old sessions
+// Expired session cleanup
 setInterval(() => {
   const now = Date.now();
 
@@ -1028,22 +998,24 @@ setInterval(() => {
   }
 }, 60000).unref();
 
-// Start website server
+// Start web server
 server.listen(port, () => {
   console.log(
     `Swift Rail: ${base} | Discord ${
-      configured ? 'configured' : 'not configured'
+      configured ? 'configured' : 'not configured (see SETUP.md)'
     }`
   );
 });
 
-// Discord Online presence
-if (env.DISCORD_BOT_TOKEN) {
+// Discord Gateway connection
+// Keeps the bot Online while the application is running.
+if (process.env.DISCORD_BOT_TOKEN) {
+
   const gateway = new Client({
     intents: [GatewayIntentBits.Guilds]
   });
 
-  gateway.once('clientReady', () => {
+  gateway.once('ready', () => {
     console.log(
       `Discord Gateway connected as ${gateway.user.tag}`
     );
@@ -1058,42 +1030,23 @@ if (env.DISCORD_BOT_TOKEN) {
   });
 
   gateway.on('error', error => {
-    console.error('Discord Gateway error:', error.message);
+    console.error(
+      'Discord Gateway error:',
+      error.message
+    );
   });
 
-  gateway.login(env.DISCORD_BOT_TOKEN)
-    .catch(error => {
-      console.error(
-        'Discord Gateway login failed:',
-        error.message
-      );
-    });
+  gateway.login(
+    process.env.DISCORD_BOT_TOKEN
+  ).catch(error => {
+    console.error(
+      'Discord Gateway login failed:',
+      error.message
+    );
+  });
+
 } else {
   console.warn(
     'Discord Gateway disabled: DISCORD_BOT_TOKEN is missing'
-  );
-}
-
-// Automatically register only the two Swift Rail commands.
-if (
-  env.DISCORD_BOT_TOKEN &&
-  env.DISCORD_CLIENT_ID &&
-  env.DISCORD_GUILD_ID
-) {
-  import('./register-commands.mjs')
-    .then(() => {
-      console.log(
-        'Swift Rail slash commands synchronized.'
-      );
-    })
-    .catch(error => {
-      console.error(
-        'Swift Rail command synchronization failed:',
-        error.message
-      );
-    });
-} else {
-  console.warn(
-    'Skipping command sync: Discord configuration is missing.'
   );
 }
