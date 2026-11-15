@@ -1,164 +1,254 @@
+// Swift Rail — coach-aware ticket backend. Complete replacement.
 import crypto from 'node:crypto';
+import { validateCatalog } from './domain.mjs';
 
 const API = 'https://discord.com/api/v10';
-const COLORS = { green: 0x16a34a, red: 0xdc2626, blue: 0x175aa5, gold: 0xd69e32 };
-const clean = v => String(v ?? 'N/A').replace(/[@`]/g, '').slice(0, 150);
+const PNR = /^SR[A-F0-9]{8}$/;
+const CORE = new Set(['SL', '3A', '2A', '1A', 'CC', 'EC', '2S']);
+// Railway Board coach prefixes. Layout variants are coach-design dependent.
+const TYPES = {
+  SL:   {name:'Sleeper',prefix:'S',variants:[['LHB 80',80,'three'],['ICF 72',72,'three']]},
+  '3A': {name:'AC 3 Tier',prefix:'B',variants:[['LHB 72',72,'three'],['ICF 64',64,'three']]},
+  '3E': {name:'AC 3 Tier Economy',prefix:'M',variants:[['Current 80',80,'three'],['Early LHB 83 (verify berth 81–83)',83,'three']]},
+  '2A': {name:'AC 2 Tier',prefix:'A',variants:[['LHB 52',52,'two'],['ICF 46',46,'two']]},
+  '1A': {name:'AC First Class',prefix:'H',variants:[['LHB 24',24,'first'],['ICF 18',18,'first']]},
+  CC:   {name:'AC Chair Car',prefix:'C',variants:[['LHB 78',78,'chair5'],['Older 73',73,'chair5']]},
+  EC:   {name:'Executive Chair Car',prefix:'E',variants:[['Executive 56',56,'chair4'],['Variant 52',52,'chair4']]},
+  '2S': {name:'Second Sitting',prefix:'D',variants:[['LHB 108',108,'chair6'],['Older 102',102,'chair6']]},
+  EA:   {name:'Anubhuti Class',prefix:'K',variants:[['Anubhuti 56',56,'chair4']]},
+  FC:   {name:'Non-AC First Class',prefix:'F',variants:[['First Class 26 (verify rake)',26,'first'],['First Class 18 (verify rake)',18,'first']]},
+  EV:   {name:'AC Vistadome',prefix:'EV',variants:[['LHB 44',44,'chair4'],['Custom 40 (verify rake)',40,'chair4']]},
+  VS:   {name:'Non-AC Vistadome',prefix:'DV',variants:[['Tourist 44 (verify rake)',44,'chair4'],['Tourist 40 (verify rake)',40,'chair4']]},
+  GR3A: {name:'Garib Rath AC 3 Tier',prefix:'G',variants:[['Garib Rath 81',81,'nine'],['Garib Rath 78',78,'nine']]},
+  GRCC: {name:'Garib Rath Chair Car',prefix:'J',variants:[['Chair Car 78 (verify rake)',78,'chair5']]}
+};
+const clean = x => String(x ?? '—').replace(/[@`]/g,'').slice(0,160);
+const integer = (x,min,max) => Number.isInteger(Number(x)) && Number(x)>=min && Number(x)<=max;
+const clock = x => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(x));
 
-export function createSwiftUpgrade({ db, env, auth, csrf, body, json, fail, getCatalog, audit }) {
-  db.exec(`CREATE TABLE IF NOT EXISTS swift_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    INSERT OR IGNORE INTO swift_settings(key,value) VALUES('booking_open','1');`);
-  const isOpen = () => db.prepare("SELECT value FROM swift_settings WHERE key='booking_open'").get()?.value === '1';
-
-  function bookingEmbed(ticket, action = 'BOOKED') {
-    const cancelled = ticket.status === 'Cancelled';
-    return {
-      title: action === 'UPDATED' ? '🚆 Swift Rail • Ticket Updated' : cancelled ? '❌ Swift Rail • Ticket Cancelled' : '🎫 Swift Rail • Ticket Confirmed',
-      color: cancelled ? COLORS.red : action === 'UPDATED' ? COLORS.gold : COLORS.green,
-      description: 'Your virtual railway reservation details are listed below.',
-      fields: [
-        { name: '🔖 PNR', value: `\`${clean(ticket.pnr)}\``, inline: true },
-        { name: '📌 Status', value: clean(ticket.status), inline: true },
-        { name: '🚆 Train', value: clean(ticket.trainName), inline: false },
-        { name: '🗺️ Journey', value: `${clean(ticket.from)} → ${clean(ticket.to)}`, inline: false },
-        { name: '📅 Date', value: clean(ticket.date), inline: true },
-        { name: '💺 Coach / Seat', value: `${clean(ticket.coach)} / ${clean(ticket.seat)}`, inline: true },
-        { name: '👤 Passenger', value: clean(ticket.passenger), inline: true }
-      ],
-      footer: { text: 'Swift Rail • Roblox roleplay booking • No real-money ticket' },
-      timestamp: new Date().toISOString()
-    };
+function position(kind, n) {
+  const i = n-1;
+  if (kind === 'three') {
+    const labels = [['LB','Lower berth'],['MB','Middle berth'],['UB','Upper berth'],['LB','Lower berth'],['MB','Middle berth'],['UB','Upper berth'],['SL','Side lower'],['SU','Side upper']];
+    return {...{code:labels[i%8][0],label:labels[i%8][1]},bay:Math.floor(i/8)+1};
   }
+  if (kind === 'nine') {
+    const labels = [['LB','Lower berth'],['MB','Middle berth'],['UB','Upper berth'],['LB','Lower berth'],['MB','Middle berth'],['UB','Upper berth'],['SL','Side lower'],['SM','Side middle'],['SU','Side upper']];
+    return {code:labels[i%9][0],label:labels[i%9][1],bay:Math.floor(i/9)+1};
+  }
+  if (kind === 'two') {
+    const labels = [['LB','Lower berth'],['UB','Upper berth'],['LB','Lower berth'],['UB','Upper berth'],['SL','Side lower'],['SU','Side upper']];
+    return {code:labels[i%6][0],label:labels[i%6][1],bay:Math.floor(i/6)+1};
+  }
+  if (kind === 'first') return {code:i%2===0?'LB':'UB',label:(i%2===0?'Lower berth':'Upper berth')+' — first-class compartment (verify cabin/coupe chart)',bay:Math.floor(i/4)+1};
+  // Sitting layouts are typical schematic labels, not a guarantee of rake geometry.
+  const cols = kind==='chair6'?6:kind==='chair5'?5:4;
+  const index=i%cols;
+  const label=index===0||index===cols-1?'Window':index===1||index===cols-2?'Aisle':'Middle';
+  return {code:label==='Window'?'W':label==='Aisle'?'A':'M',label:label+' seat (typical; verify coach chart)',bay:Math.floor(i/cols)+1};
+}
+const variant = (code, index=0) => TYPES[code].variants[index] || TYPES[code].variants[0];
 
-  async function discordCall(route, data) {
-    if (!env.DISCORD_BOT_TOKEN) throw new Error('DISCORD_BOT_TOKEN not configured');
-    const response = await fetch(API + route, {
-      method: 'POST',
-      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(data), signal: AbortSignal.timeout(10000)
+export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,audit}) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS swift_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    INSERT OR IGNORE INTO swift_settings(key,value) VALUES('booking_open','1');
+    CREATE TABLE IF NOT EXISTS swift_coaches(train_id TEXT NOT NULL,class_name TEXT NOT NULL,seats INTEGER NOT NULL,coaches INTEGER NOT NULL,PRIMARY KEY(train_id,class_name));
+    CREATE TABLE IF NOT EXISTS swift_train_limits(train_id TEXT PRIMARY KEY,max_bookings INTEGER NOT NULL CHECK(max_bookings BETWEEN 1 AND 10000));
+    CREATE TABLE IF NOT EXISTS swift_train_coach_plans(train_id TEXT PRIMARY KEY,plan_json TEXT NOT NULL);
+  `);
+  const send=(res,status,value)=>{json(res,status,value);return true;};
+  const isOpen=()=>db.prepare("SELECT value FROM swift_settings WHERE key='booking_open'").get()?.value==='1';
+  const train=id=>getCatalog().trains.find(t=>t.id===id);
+  const limit=id=>db.prepare('SELECT max_bookings FROM swift_train_limits WHERE train_id=?').get(id)?.max_bookings??10;
+  const getTicket=pnr=>{const row=db.prepare('SELECT body FROM bookings WHERE pnr=?').get(pnr);return row?JSON.parse(row.body):null;};
+  const count=(id,date,statuses=['Pending','Confirmed'])=>{
+    const placeholders=statuses.map(()=>'?').join(',');
+    return db.prepare(`SELECT COUNT(*) AS n FROM bookings WHERE train_id=? AND date=? AND status IN (${placeholders})`).get(id,date,...statuses).n;
+  };
+  function plan(t) {
+    const record=db.prepare('SELECT plan_json FROM swift_train_coach_plans WHERE train_id=?').get(t.id);
+    if(record) return JSON.parse(record.plan_json);
+    return t.classes.filter(code=>TYPES[code]).map(code=>{
+      const prior=db.prepare('SELECT seats,coaches FROM swift_coaches WHERE train_id=? AND class_name=?').get(t.id,code);
+      let v=0;
+      if(prior) { const found=TYPES[code].variants.findIndex(x=>x[1]===prior.seats); if(found>=0)v=found; }
+      return {code,count:Math.min(30,Math.max(1,Number(prior?.coaches||1))),variant:v,seats:prior?.seats||variant(code,v)[1]};
     });
-    if (!response.ok) throw new Error(`Discord API ${response.status}: ${(await response.text()).slice(0,200)}`);
-    return response.json();
   }
-
-  async function notify(ticket, action = 'BOOKED') {
-    if (!ticket?.userId) return false;
-    try {
-      const dm = await discordCall('/users/@me/channels', { recipient_id: ticket.userId });
-      await discordCall(`/channels/${dm.id}/messages`, {
-        embeds: [bookingEmbed(ticket, action)], allowed_mentions: { parse: [] }
-      });
-      return true;
-    } catch (error) {
-      console.warn('Ticket DM could not be sent (DMs may be disabled):', error.message);
-      return false;
-    }
+  function physical(t) {
+    return plan(t).flatMap(entry=>Array.from({length:entry.count},(_,i)=>({
+      id:`${TYPES[entry.code].prefix}${i+1}`,number:i+1,classCode:entry.code,
+      seats:entry.seats||variant(entry.code,entry.variant)[1],
+      layout:variant(entry.code,entry.variant)[2],variant:entry.variant
+    })));
   }
-
-  const slash = (embeds, ephemeral = false) => ({
-    type: 4,
-    data: { embeds: Array.isArray(embeds) ? embeds : [embeds], flags: ephemeral ? 64 : 0, allowed_mentions: { parse: [] } }
+  const classCoaches=(t,code)=>physical(t).filter(x=>x.classCode===code);
+  function occupied(t,date,code){
+    const used=new Map();
+    const rows=db.prepare("SELECT body FROM bookings WHERE train_id=? AND date=? AND coach=? AND status='Confirmed'").all(t.id,date,code);
+    for(const row of rows){const b=JSON.parse(row.body);const coachId=b.coachId || `${TYPES[code]?.prefix||'S'}${b.coachNumber||1}`;
+      if(!used.has(coachId))used.set(coachId,new Set());used.get(coachId).add(Number(b.seat));}
+    return used;
+  }
+  function available(t,date,code) {
+    const used=occupied(t,date,code);
+    let free=0;
+    for(const coach of classCoaches(t,code)) for(let n=1;n<=coach.seats;n++) if(!used.get(coach.id)?.has(n))free++;
+    return Math.max(0,Math.min(free,limit(t.id)-count(t.id,date)));
+  }
+  function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
+  function assign(b, coachId, seatNumber) {
+    const t=train(b.trainId);if(!t)fail(409,'This train was removed.');
+    const coaches=classCoaches(t,b.coach);
+    const coach=coaches.find(x=>x.id===coachId);
+    if(!coach||!integer(seatNumber,1,coach.seats))fail(400,'Choose a valid coach and berth.');
+    if(occupied(t,b.date,b.coach).get(coach.id)?.has(Number(seatNumber)))fail(409,'That berth is already occupied. Refresh the map.');
+    if(count(t.id,b.date,['Confirmed'])>=limit(t.id))fail(409,'Train-wide booking limit reached.');
+    const pos=position(coach.layout,Number(seatNumber));
+    Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
+    delete b.reason;update(b);
+  }
+  function choose(b){
+    const t=train(b.trainId);if(!t)return null;
+    const used=occupied(t,b.date,b.coach);
+    const pref=String(b.preference||'').toLowerCase();
+    const candidates=[];
+    for(const coach of classCoaches(t,b.coach))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))candidates.push({coachId:coach.id,seat:n,pos:position(coach.layout,n)});
+    const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
+    return (specific?candidates.find(x=>x.pos.label.startsWith(specific)):null)||candidates[0]||null;
+  }
+  const buildEmbed=(b,kind='UPDATED')=>({
+    title:`Swift Rail • ${({REQUESTED:'⏳ Request received',CONFIRMED:'✅ Ticket confirmed',REJECTED:'❌ Request rejected',CANCELLED:'🚫 Cancelled',UPDATED:'🎫 Ticket status'})[kind]||'Ticket status'}`,
+    color:({Pending:0xf59e0b,Confirmed:0x16a34a,Rejected:0xdc2626,Cancelled:0x64748b})[b.status]||0x173765,
+    description:b.status==='Pending'?'Your request awaits staff approval and coach/seat allocation.':b.status==='Confirmed'?'Your virtual ticket is confirmed.':b.status==='Rejected'?`Reason: ${clean(b.reason)}`:'Swift Rail virtual railway reservation.',
+    fields:[{name:'PNR',value:`\`${clean(b.pnr)}\``,inline:true},{name:'Status',value:clean(b.status),inline:true},{name:'Train',value:`${clean(b.trainId)} • ${clean(b.trainName)}`},{name:'Journey',value:`${clean(b.from)} → ${clean(b.to)} | ${clean(b.date)}`},{name:'Class',value:clean(b.coach),inline:true},{name:'Allocated seat',value:b.status==='Confirmed'?`${clean(b.coachId||b.coach)} • ${b.seat} • ${clean(b.berthType||'Allocated')}`:'Awaiting staff',inline:true}],
+    footer:{text:'Swift Rail • Roblox roleplay • No real payment'},timestamp:new Date().toISOString()
   });
-
-  function interaction(interaction) {
-    if (interaction.type !== 2) return null;
-    const command = interaction.data?.name;
-    const sub = interaction.data?.options?.find(o => o.type === 1);
-    const status = command === 'ticket-status' || (command === 'swift' && sub?.name === 'status');
-    const pnr = command === 'pnr' || (command === 'swift' && sub?.name === 'pnr');
-    if (status) {
-      const open = isOpen();
-      return slash({
-        title: open ? '🟢 Swift Rail • Ticket Booking OPEN' : '🔴 Swift Rail • Ticket Booking CLOSED',
-        color: open ? COLORS.green : COLORS.red,
-        description: open ? 'Bookings are currently open. Visit the Swift Rail website to reserve a virtual train ticket.' : 'Ticket bookings are temporarily closed. Please wait for an official announcement before booking resumes.',
-        footer: { text: 'Live status • Swift Rail Ticket Booking' },
-        timestamp: new Date().toISOString()
-      });
-    }
-    if (pnr) {
-      const opts = command === 'pnr' ? interaction.data.options : sub?.options;
-      const code = String(opts?.find(o => o.name === 'number')?.value || '').trim().toUpperCase();
-      const userId = interaction.member?.user?.id || interaction.user?.id;
-      const row = /^SR[A-F0-9]{8}$/.test(code) ? db.prepare('SELECT body FROM bookings WHERE pnr=? AND user_id=?').get(code, userId) : null;
-      return row ? slash(bookingEmbed(JSON.parse(row.body), 'UPDATED'), true) : slash({
-        title: '🔎 Ticket Not Found', color: COLORS.red,
-        description: 'No ticket matches that PNR under your Discord account. Check the number and try again.',
-        footer: { text: 'For privacy, only the booking owner can view their PNR.' }
-      }, true);
-    }
+  async function discordPost(path,data){const resp=await fetch(API+path,{method:'POST',headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(10000)});if(!resp.ok)throw Error(`Discord HTTP ${resp.status}`);return resp.json();}
+  async function notify(b,kind){if(!env.DISCORD_BOT_TOKEN||!b?.userId)return false;try{const channel=await discordPost('/users/@me/channels',{recipient_id:b.userId});await discordPost(`/channels/${channel.id}/messages`,{embeds:[buildEmbed(b,kind)],allowed_mentions:{parse:[]}});return true;}catch(e){console.warn('Swift ticket DM:',e.message);return false;}}
+  function interaction(i){if(i.type!==2)return null;const sub=i.data?.options?.find(o=>o.type===1),name=i.data?.name;const answer=(embed,privateReply=false)=>({type:4,data:{embeds:[embed],flags:privateReply?64:0}});
+    if((name==='swift'&&sub?.name==='status')||name==='ticket-status'){const open=isOpen();return answer({title:open?'🟢 Swift Rail Bookings Open':'🔴 Swift Rail Bookings Closed',description:open?'Booking requests require manual staff approval.':'Please wait for bookings to reopen.',color:open?0x16a34a:0xdc2626});}
+    if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
     return null;
   }
-
-  async function handle(req, res, p, url) {
-    if (p === '/api/booking-status' && req.method === 'GET') {
-      json(res, 200, { open: isOpen(), message: isOpen() ? 'Ticket booking is open.' : 'Ticket booking is currently closed. Please wait for an official announcement.' });
-      return true;
+  async function pdf(res,b){const {default:PDFDocument}=await import('pdfkit');const doc=new PDFDocument({size:'A4',margin:0,info:{Title:`Swift Rail ${b.pnr}`}});doc.on('error',e=>{console.warn('PDF:',e.message);if(!res.destroyed)res.destroy(e);});res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="SwiftRail-${b.pnr}.pdf"`,'Cache-Control':'no-store'});doc.pipe(res);
+    const dark='#14335e',accent='#ed6f2e';doc.rect(0,0,595,206).fill(dark);doc.rect(0,0,595,9).fill(accent);doc.fillColor('white').font('Helvetica-Bold').fontSize(34).text('SWIFT RAIL',40,43);doc.font('Helvetica').fontSize(11).fillColor('#bfdafa').text('VIRTUAL RAILWAY RESERVATION',43,95);doc.roundedRect(35,126,525,59,12).fill('#224b82');doc.fillColor('white').font('Helvetica-Bold').fontSize(19).text(b.pnr,53,143);doc.fontSize(11).fillColor('#ffd28a').text(b.status.toUpperCase(),412,150,{width:115,align:'right'});
+    doc.roundedRect(34,229,527,451,12).fill('#f4f8ff');doc.fillColor(dark).fontSize(18).text('JOURNEY DETAILS',55,253);doc.moveTo(55,287).lineTo(535,287).strokeColor('#cad7e5').stroke();doc.fontSize(19).text(clean(b.from),56,305,{width:205});doc.fillColor(accent).text('>',272,305,{width:30});doc.fillColor(dark).text(clean(b.to),331,305,{width:206,align:'right'});
+    const data=[['Passenger',b.passenger],['Train',`${b.trainId} • ${b.trainName}`],['Journey date',b.date],['Departure',b.departure],['Class',b.coach],['Coach ID',b.status==='Confirmed'?(b.coachId||`Coach ${b.coachNumber||1}`):'Awaiting approval'],['Seat / Berth',b.status==='Confirmed'?`${b.seat} • ${b.berthType||'Assigned'}`:'Not yet assigned']];let y=372;for(const [k,v]of data){doc.font('Helvetica-Bold').fontSize(10).fillColor('#72829a').text(k.toUpperCase(),57,y,{width:160});doc.font('Helvetica').fontSize(12).fillColor(dark).text(clean(v),226,y-1,{width:299,ellipsis:true,height:27});y+=39;}
+    doc.roundedRect(43,701,510,56,10).fill('#fff0e1');doc.font('Helvetica-Bold').fontSize(12).fillColor(dark).text(b.status==='Confirmed'?'CONFIRMED VIRTUAL TICKET':'STAFF ALLOCATION REQUIRED',60,721);doc.font('Helvetica').fontSize(9).fillColor('#657a92').text('Roblox roleplay only • Not valid on real Indian Railways • No payment',44,788,{width:508,align:'center'});doc.end();
+  }
+  function duration(dep,arr){if(!clock(dep)||!clock(arr))fail(400,'Use 24-hour HH:MM times.');const [h1,m1]=dep.split(':').map(Number),[h2,m2]=arr.split(':').map(Number);let n=h2*60+m2-h1*60-m1;if(n<=0)n+=1440;return n;}
+  function validatePlan(input){
+    if(!Array.isArray(input)||input.length>14)fail(400,'Invalid coach plan.');const out=[];let total=0;const ids=new Set();
+    for(const item of input){if(!TYPES[item.code])fail(400,'Unknown coach type.');if(!integer(item.count,0,30)||!integer(item.variant,0,TYPES[item.code].variants.length-1))fail(400,'Invalid coach count or model.');
+      if(out.some(x=>x.code===item.code))fail(400,'Duplicate coach type.');const count=Number(item.count),v=Number(item.variant),seats=variant(item.code,v)[1];total+=count;
+      for(let i=1;i<=count;i++){const id=`${TYPES[item.code].prefix}${i}`;if(ids.has(id))fail(400,`Coach number ${id} appears twice. Choose non-overlapping types.`);ids.add(id);}
+      if(count)out.push({code:item.code,count,variant:v,seats});
     }
-    if (p === '/api/admin/booking-status' && req.method === 'PUT') {
-      const s = await auth(req, true); csrf(req, s);
-      const payload = await body(req);
-      if (typeof payload.open !== 'boolean') fail(400, 'Expected an open boolean.');
-      db.prepare("UPDATE swift_settings SET value=? WHERE key='booking_open'").run(payload.open ? '1' : '0');
-      audit(s, payload.open ? 'Booking opened' : 'Booking closed');
-      json(res, 200, { open: isOpen() }); return true;
+    if(total<1||total>100)fail(400,'Select 1 to 100 reserved passenger coaches.');return out;
+  }
+  async function handle(req,res,p,url){
+    if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
+    if(p==='/api/catalog'&&req.method==='GET'){
+      const source=getCatalog();const trains=source.trains.map(t=>({...t,classes:plan(t).map(p=>p.code)}));
+      return send(res,200,{...source,trains});
     }
-    if (p === '/api/admin/remove-all-trains' && req.method === 'POST') {
-      const s = await auth(req, true); csrf(req, s);
-      const payload = await body(req);
-      if (payload.confirm !== 'REMOVE ALL TRAINS') fail(400, 'Confirmation must be REMOVE ALL TRAINS');
-      const row = db.prepare('SELECT body FROM catalog WHERE id=1').get();
-      const catalog = JSON.parse(row.body); catalog.trains = [];
-      db.prepare('UPDATE catalog SET body=?, revision=revision+1 WHERE id=1').run(JSON.stringify(catalog));
-      audit(s, 'Removed all active trains (ticket history preserved)');
-      json(res, 200, { ok: true, trains: 0 }); return true;
+    if(p==='/api/booking-status'&&req.method==='GET')return send(res,200,{open:isOpen()});
+    if(p==='/api/admin/booking-status'&&req.method==='PUT'){const s=await auth(req,true);csrf(req,s);const b=await body(req);if(typeof b.open!=='boolean')fail(400,'Expected boolean open.');db.prepare("UPDATE swift_settings SET value=? WHERE key='booking_open'").run(b.open?'1':'0');audit(s,b.open?'Bookings opened':'Bookings closed');return send(res,200,{open:b.open});}
+    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,available(t,date,x.code)])),remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,date))}))});}
+    if(p==='/api/bookings'&&req.method==='POST'){
+      const s=await auth(req);csrf(req,s);if(!isOpen())fail(423,'Bookings are closed.');const data=await body(req),t=train(data.trainId);
+      if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(String(data.date||''))||data.date<new Date(Date.now()-86400000).toISOString().slice(0,10))fail(400,'Invalid journey date.');
+      if(!['GN','TQ','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
+      if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
+      if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
+      if(data.quota==='DP'){
+        let staff=false;try{if(env.DISCORD_BOT_TOKEN&&env.DISCORD_GUILD_ID){const resp=await fetch(`${API}/guilds/${env.DISCORD_GUILD_ID}/members/${encodeURIComponent(s.user.id)}`,{headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`},signal:AbortSignal.timeout(10000)});if(resp.ok)staff=(await resp.json()).roles?.includes(env.DISCORD_STAFF_ROLE_ID)||false;}}catch{}
+        if(!staff){try{await auth(req,true);staff=true;}catch{}}
+        if(!staff)fail(403,'Duty Pass is staff-only.');
+      }
+      let b;db.exec('BEGIN IMMEDIATE');try{
+        if(count(t.id,data.date)>=limit(t.id))fail(409,'This train has reached its total booking limit for the date.');
+        if(available(t,data.date,data.coach)<1)fail(409,'No available seats in this class.');
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
+        db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,'Pending',JSON.stringify(b));db.exec('COMMIT');
+      }catch(e){db.exec('ROLLBACK');throw e;}
+      void notify(b,'REQUESTED');return send(res,201,b);
     }
-    const match = p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
-    if (match && req.method === 'PATCH') {
-      const s = await auth(req, true); csrf(req, s);
-      const payload = await body(req);
-      if (!['Confirmed', 'Cancelled'].includes(payload.status)) fail(400, 'Invalid ticket status.');
-      const row = db.prepare('SELECT body FROM bookings WHERE pnr=?').get(match[1]);
-      if (!row) fail(404, 'Ticket not found.');
-      const ticket = JSON.parse(row.body); ticket.status = payload.status;
-      db.prepare('UPDATE bookings SET status=?,body=? WHERE pnr=?').run(ticket.status, JSON.stringify(ticket), ticket.pnr);
-      audit(s, `Ticket ${ticket.pnr} updated to ${ticket.status}`);
-      void notify(ticket, 'UPDATED');
-      json(res, 200, ticket); return true;
+    if(p==='/api/admin/train-limits'&&req.method==='GET'){await auth(req,true);return send(res,200,{limits:Object.fromEntries(getCatalog().trains.map(t=>[t.id,limit(t.id)]))});}
+    if(p==='/api/admin/coach-plans'&&req.method==='GET'){await auth(req,true);return send(res,200,{plans:Object.fromEntries(getCatalog().trains.map(t=>[t.id,plan(t)]))});}
+    if(p==='/api/admin/train-with-limit'&&req.method==='PUT'){
+      const s=await auth(req,true);csrf(req,s);const data=await body(req);const cap=Number(data.maxBookings);
+      if(!integer(cap,1,10000))fail(400,'Total Bookings must be 1–10,000.');
+      const current=getCatalog();if(Number(data.revision)!==current.revision)fail(409,'Catalog changed; refresh Admin Portal.');
+      const incoming=data.train;if(!incoming||typeof incoming!=='object')fail(400,'Train details required.');
+      const orig=String(data.originalId||''),old=orig?current.trains.find(t=>t.id===orig):null;
+      if(orig&&!old)fail(404,'Train not found.');if(orig&&orig!==incoming.id)fail(400,'Train number cannot change after creation.');
+      if(!orig&&current.trains.some(t=>t.id===incoming.id))fail(409,'Train number already exists.');
+      const coachPlan=validatePlan(data.coachPlan);
+      const allowedCore=coachPlan.filter(x=>CORE.has(x.code)).map(x=>x.code);
+      // Core domain validation only knows the original seven classes. Keep that
+      // schema valid and store extended class types in our separate coach plan.
+      const legacyClasses=allowedCore.length?allowedCore:['SL'];
+      const merged={...old,...incoming,minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72)};
+      const next={...current,trains:orig?current.trains.map(x=>x.id===orig?merged:x):[...current.trains,merged]};
+      const checked=validateCatalog(next);
+      const maxUsed=Number(db.prepare("SELECT MAX(n) AS m FROM (SELECT COUNT(*) AS n FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed') GROUP BY date)").get(merged.id)?.m||0);
+      if(maxUsed>cap)fail(409,`Already ${maxUsed} active tickets on a date; raise the train-wide limit.`);
+      const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed')").all(merged.id).map(x=>JSON.parse(x.body));
+      for(const b of bookings){const group=coachPlan.find(x=>x.code===b.coach);
+        if(!group)fail(409,`Existing ticket ${b.pnr} requires ${b.coach}. Restore that coach type.`);
+        if(b.status==='Confirmed'){
+          const expectedId=`${TYPES[b.coach].prefix}${b.coachNumber||1}`;
+          if((b.coachId&&b.coachId!==expectedId)||(b.coachNumber||1)>group.count||Number(b.seat)>group.seats)fail(409,`Coach configuration conflicts with confirmed ticket ${b.pnr}.`);
+        }
+      }
+      db.exec('BEGIN IMMEDIATE');try{
+        db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(checked));
+        db.prepare('INSERT INTO swift_train_limits(train_id,max_bookings) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET max_bookings=excluded.max_bookings').run(merged.id,cap);
+        db.prepare('INSERT INTO swift_train_coach_plans(train_id,plan_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET plan_json=excluded.plan_json').run(merged.id,JSON.stringify(coachPlan));
+        db.exec('COMMIT');
+      }catch(e){db.exec('ROLLBACK');throw e;}
+      audit(s,`Train ${merged.id} saved: ${cap} bookings; ${coachPlan.reduce((n,x)=>n+x.count,0)} coaches`);
+      return send(res,200,{ok:true,train:merged,catalog:getCatalog(),coachPlan,maxBookings:cap});
     }
-    const pdf = p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
-    if (pdf && req.method === 'GET') {
-      const s = await auth(req);
-      const row = db.prepare('SELECT body FROM bookings WHERE pnr=? AND user_id=?').get(pdf[1], s.user.id);
-      if (!row) fail(404, 'Ticket not found.');
-      const ticket = JSON.parse(row.body);
-      const { default: PDFDocument } = await import('pdfkit');
-      const doc = new PDFDocument({ size: 'A4', margin: 0, info: { Title: `Swift Rail Ticket ${ticket.pnr}`, Author: 'Swift Rail' } });
-      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="SwiftRail-${ticket.pnr}.pdf"`, 'Cache-Control':'no-store' });
-      doc.pipe(res);
-      const navy = '#10254B', orange = '#F06C26';
-      doc.rect(0, 0, 595, 170).fill(navy);
-      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(27).text('SWIFT RAIL', 45, 42);
-      doc.font('Helvetica').fontSize(10).text('VIRTUAL RAILWAY E-TICKET', 45, 86);
-      doc.fillColor('#FFB777').fontSize(12).text('ROBLOX ROLEPLAY • NO REAL PAYMENT', 45, 120);
-      doc.roundedRect(35, 200, 525, 385, 12).fill('#F7F9FD');
-      doc.fillColor(navy).font('Helvetica-Bold').fontSize(18).text('BOOKING CONFIRMATION', 58, 228);
-      doc.fillColor(orange).fontSize(13).text(`PNR  ${clean(ticket.pnr)}`, 58, 267);
-      doc.moveTo(58, 300).lineTo(538, 300).strokeColor('#DCE3EF').stroke();
-      let y = 325;
-      const line = (label, value) => { doc.fillColor('#54637D').font('Helvetica').fontSize(11).text(label, 58, y); doc.fillColor(navy).font('Helvetica-Bold').fontSize(12).text(clean(value), 235, y, { width: 294 }); y += 38; };
-      line('Passenger', ticket.passenger);
-      line('Train', ticket.trainName);
-      line('From → To', `${ticket.from} → ${ticket.to}`);
-      line('Journey Date', ticket.date);
-      line('Coach / Seat', `${ticket.coach} / ${ticket.seat}`);
-      line('Ticket Status', ticket.status);
-      doc.fillColor('#54637D').font('Helvetica').fontSize(10).text('This ticket is valid only inside the Swift Rail Roblox experience.', 45, 625, { width: 500 });
-      doc.fillColor(navy).font('Helvetica-Bold').fontSize(12).text('Thank you for choosing Swift Rail!', 45, 700);
-      doc.end();
-      return true;
+    if(p==='/api/admin/pending'&&req.method==='GET'){await auth(req,true);return send(res,200,db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all().map(x=>JSON.parse(x.body)));}
+    if(p==='/api/admin/seat-map'&&req.method==='GET'){
+      await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
+      const used=occupied(t,b.date,b.coach),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...position(c.layout,i+1)}))}));
+      return send(res,200,{pnr,className:b.coach,coaches,remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,b.date,['Confirmed']))});
     }
+    if(p==='/api/admin/seat-config'&&req.method==='GET'){await auth(req,true);const t=train(url.searchParams.get('trainId'));if(!t)fail(404,'Train not found.');return send(res,200,{trainId:t.id,classes:plan(t).map(x=>({name:x.code,seats:x.seats,coaches:x.count}))});}
+    const action=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/(confirm|reject)$/);
+    if(action&&req.method==='POST'){
+      const s=await auth(req,true);csrf(req,s);const data=await body(req);
+      db.exec('BEGIN IMMEDIATE');let b;try{b=getTicket(action[1]);if(!b)fail(404,'Ticket not found.');if(b.status!=='Pending')fail(409,'Only pending requests can be reviewed.');
+        if(action[2]==='confirm'){const t=train(b.trainId);const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);assign(b,coachId,data.seat);}
+        else{b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);update(b);}
+        db.exec('COMMIT');
+      }catch(e){db.exec('ROLLBACK');throw e;}
+      audit(s,`${b.status}: ${b.pnr}`);void notify(b,b.status==='Confirmed'?'CONFIRMED':'REJECTED');return send(res,200,b);
+    }
+    if(p==='/api/admin/auto-confirm'&&req.method==='POST'){
+      const s=await auth(req,true);csrf(req,s);const data=await body(req);if(data.confirm!=='AUTO CONFIRM PENDING')fail(400,'Type AUTO CONFIRM PENDING.');
+      const rows=db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all();const confirmed=[],skipped=[];
+      db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);if(count(b.trainId,b.date,['Confirmed'])>=limit(b.trainId)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
+      audit(s,`Auto-confirmed ${confirmed.length}`);for(const b of confirmed)void notify(b,'CONFIRMED');return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
+    }
+    const remove=p.match(/^\/api\/admin\/remove-all-(trains|stations|destinations|faqs)$/);
+    if(remove&&req.method==='POST'){
+      const s=await auth(req,true);csrf(req,s);const data=await body(req),kind=remove[1],phrase=`REMOVE ALL ${kind.toUpperCase()}`;if(data.confirm!==phrase)fail(400,`Type ${phrase} to continue.`);
+      const current=getCatalog();if(kind==='trains'&&db.prepare("SELECT 1 FROM bookings WHERE status IN ('Pending','Confirmed') LIMIT 1").get())fail(409,'Active bookings exist: reject/cancel them first.');if(kind==='stations'&&(current.trains.length||current.destinations.length))fail(409,'Remove trains and destinations before stations.');
+      db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify({...current,[kind]:[]}));
+      if(kind==='trains'){db.prepare('DELETE FROM swift_train_limits').run();db.prepare('DELETE FROM swift_train_coach_plans').run();}audit(s,`Removed all ${kind}`);return send(res,200,{ok:true,kind});
+    }
+    const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
+    if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');await pdf(res,b);return true;}
+    const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
+    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);audit(s,`${b.status}: ${b.pnr}`);void notify(b,b.status==='Rejected'?'REJECTED':'CANCELLED');return send(res,200,b);}
     return false;
   }
-
-  return { isOpen, handle, interaction, notify };
+  return {isOpen,handle,interaction,notify};
 }
