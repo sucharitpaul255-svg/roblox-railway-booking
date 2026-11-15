@@ -62,7 +62,6 @@
     @media(prefers-reduced-motion:reduce){#sr-panel .sr-card,#sr-panel .sr-content{animation:none}#sr-panel button{transition:none}}
     #sr-panel .sr-dest-preview {display:block;width:100%;height:132px;object-fit:cover;border-radius:10px;background:linear-gradient(120deg,#3a77a8,#f6ae59);margin:7px 0}
     #sr-panel .sr-image-status {font-size:12px;font-weight:600;color:#47617c}
-    #sr-panel .sr-dm-status {white-space:pre-wrap;overflow-wrap:anywhere}
   `;
   document.head.append(css);
 
@@ -238,9 +237,14 @@
       btn('Add New', () => editItem(kind,-1), 'primary'),
       btn(`Remove ALL ${kind}`, async () => {
         const phrase=`REMOVE ALL ${kind.toUpperCase()}`;
-        if (prompt(`Type ${phrase} to remove every ${kind} entry:`) !== phrase) return;
-        await api(`/api/admin/remove-all-${kind}`,'POST',{confirm:phrase});
-        await refreshCatalog(); collection(kind);
+        if (!confirm(`REMOVE ALL ${kind.toUpperCase()}? This will permanently remove every ${kind} entry from the website. Existing tickets will be preserved.`)) return;
+        if (!confirm(`FINAL CONFIRMATION: Delete all ${kind} now?`)) return;
+        const response = await api(`/api/admin/remove-all-${kind}`,'POST',{confirm:phrase});
+        if (!response.ok) throw Error('Server did not confirm the removal.');
+        await refreshCatalog();
+        await repaintDestinations();
+        collection(kind);
+        showMessage($('sr-content'), `All ${kind} removed successfully.`, true);
       }, 'danger')
     ));
     out.append(el('p',`${items.length} entries`,'sr-note'));
@@ -256,7 +260,7 @@
           const next=await api('/api/admin/catalog');
           next[kind].splice(index,1);
           await api('/api/admin/catalog','PUT',next);
-          await refreshCatalog(); collection(kind);
+          await refreshCatalog(); await repaintDestinations(); collection(kind);
         },'danger')
       ));
       out.append(card);
@@ -446,48 +450,28 @@
         if(value && !imageIsSafe(value))throw Error('Use an HTTPS image URL or upload a PNG/JPEG/WebP file.');
         saveImage.disabled=true;
         try{
-          const latest=await api('/api/admin/catalog');
-          if(!latest.destinations?.[index])throw Error('Destination changed. Refresh this settings page.');
-          latest.destinations[index].image=value;
-          await api('/api/admin/catalog','PUT',latest);
+          await api('/api/admin/destination-image','PUT',{
+            index, expectedTitle:destination.title, image:value
+          });
           await refreshCatalog();
-          const info=el('p','Saved successfully. Refresh the public website to display the new cover image.','sr-good');
+          await repaintDestinations();
+          const info=el('p','Destination image saved and applied to the website.','sr-good');
           card.append(info);
         }finally{saveImage.disabled=false;}
       },'primary');
       card.append(row(saveImage,btn('Remove Image',async()=>{
         if(!confirm('Remove this destination cover image and restore the default background?'))return;
-        const latest=await api('/api/admin/catalog');
-        if(!latest.destinations?.[index])throw Error('Destination changed. Refresh Settings.');
-        latest.destinations[index].image='';
-        await api('/api/admin/catalog','PUT',latest);
+        await api('/api/admin/destination-image','PUT',{
+          index, expectedTitle:destination.title, image:''
+        });
         await refreshCatalog();
+        await repaintDestinations();
         settings();
       })));
       out.append(card);
     }
 
-    // DM diagnostics are deliberate, visible, and never expose the bot token.
-    out.append(el('h3','Discord Bot • Direct Message Diagnostics'));
-    out.append(el('p','The bot attempts a DM when a request is received, confirmed, rejected or cancelled. Discord can refuse messages if a recipient has disabled DMs or blocked the bot.','sr-note'));
-    const dmInfo=el('p','Use Test DM to check your own account.','sr-dm-status sr-note');
-    const dmHistory=el('div');
-    out.append(row(
-      btn('Send Test DM to My Discord',async()=>{
-        dmInfo.textContent='Sending a test DM…';
-        const response=await api('/api/admin/test-dm','POST',{});
-        dmInfo.textContent=(response.delivered?'✅ ':'⚠ ') + response.message + (response.hint?'\n'+response.hint:'');
-        dmInfo.className='sr-dm-status '+(response.delivered?'sr-good':'sr-error');
-      },'primary'),
-      btn('View Recent DM Results',async()=>{
-        const results=await api('/api/admin/dm-diagnostics');
-        dmHistory.replaceChildren();
-        for(const item of results.entries||[]){
-          dmHistory.append(el('p',`${item.delivered?'✅':'❌'} ${item.kind} ${item.pnr||''} • ${item.at} • ${item.detail}`,'sr-note'));
-        }
-        if(!results.entries?.length)dmHistory.append(el('p','No DM attempts logged yet.','sr-note'));
-      })
-    ),dmInfo,dmHistory);
+
   }
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
@@ -582,6 +566,333 @@
       const card=el('div',undefined,'sr-card');
       card.append(el('strong',r.action),el('p',`${r.at} • Actor ${r.actor}`,'sr-note')); out.append(card);
     }
+  }
+
+  // --- Customer-facing fixes, independent of which app.js version is cached. ---
+  const wizardCSS = el('style');
+  wizardCSS.textContent = `
+    .destination.sr-photo-card {
+      background-image:linear-gradient(180deg,rgba(12,27,48,.06),rgba(12,27,48,.74)),var(--sr-cover) !important;
+      background-size:cover !important;background-position:center !important;
+      color:#fff !important;
+    }
+    .destination.sr-photo-card::before,.destination.sr-photo-card::after {opacity:0!important;pointer-events:none}
+    #sr-booking-wizard {color:#18345b;font:14px system-ui,sans-serif}
+    #sr-booking-wizard *{box-sizing:border-box}
+    #sr-booking-wizard .srw-steps{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 18px}
+    #sr-booking-wizard .srw-step{font-size:12px;font-weight:700;color:#556d85;background:#ecf0f7;padding:9px 12px;border-radius:99px}
+    #sr-booking-wizard .srw-step.active{background:#153965;color:#fff}
+    #sr-booking-wizard .srw-step.done{background:#d7f6e4;color:#126842}
+    #sr-booking-wizard .srw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+    #sr-booking-wizard label.srw-field{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:700;margin:10px 0}
+    #sr-booking-wizard .srw-field input,#sr-booking-wizard .srw-field select{padding:12px;border:1px solid #d9b796;border-radius:9px;background:#fff8f1;color:#18345b;width:100%;font-size:15px}
+    #sr-booking-wizard .srw-actions{display:flex;gap:10px;flex-wrap:wrap;margin:15px 0}
+    #sr-booking-wizard button{padding:11px 17px;border-radius:9px;border:1px solid #d9b796;background:#fff3e4;color:#17365e;font-weight:750;cursor:pointer}
+    #sr-booking-wizard button.primary{background:#e36216;color:white;border-color:#e36216}
+    #sr-booking-wizard button:disabled{opacity:.55;cursor:not-allowed}
+    #sr-booking-wizard .srw-captcha{font:900 30px ui-monospace,monospace;letter-spacing:8px;text-align:center;color:#173b65;padding:23px 6px;margin:15px 0;border:2px dashed #c2ac98;border-radius:14px;background:repeating-linear-gradient(110deg,#fff5e7 0 9px,#fbe7ce 10px 12px);user-select:none}
+    #sr-booking-wizard .srw-notice{padding:12px;background:#fff0dc;border:1px solid #e9c7a6;border-radius:10px;margin:12px 0;color:#663d18}
+    #sr-booking-wizard .srw-error{padding:12px;background:#ffe3e3;color:#962b26;border-radius:9px;margin:10px 0}
+    #sr-booking-wizard .srw-payment{display:grid;gap:10px;margin:16px 0}
+    #sr-booking-wizard .srw-payment label{display:flex;gap:12px;align-items:center;border:1px solid #e6c7a8;border-radius:12px;padding:14px;background:#fff7ed;cursor:pointer}
+    #sr-booking-wizard .srw-payment input{accent-color:#d85b17}
+    #sr-booking-wizard .srw-track{height:8px;border-radius:99px;background:#f6dfcc;margin:12px 0;overflow:hidden}
+    #sr-booking-wizard .srw-track span{display:block;background:linear-gradient(90deg,#16345d,#fa7d2d);width:0;height:100%;animation:srw-fill 1.3s ease forwards}
+    @keyframes srw-fill{to{width:100%}}
+    @media(prefers-reduced-motion:reduce){#sr-booking-wizard .srw-track span{animation:none;width:100%}}
+  `;
+  document.head.append(wizardCSS);
+
+  const safeText = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const safePhoto = value => typeof value === 'string' && (
+    /^https:\/\/[^\s<>"']{1,2000}$/.test(value) ||
+    (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value) && value.length <= 1100000)
+  );
+
+  let latestCoverCatalog = [];
+  async function repaintDestinations(source) {
+    const publicData = source || await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'})
+      .then(async r => { if(!r.ok)throw Error('Public catalog could not refresh.');return r.json(); });
+    const holder = document.querySelector('.destination-grid');
+    if (!holder) return;
+    latestCoverCatalog = publicData.destinations || [];
+    // Always re-render the list, including when all destinations were removed.
+    holder.replaceChildren();
+    for (const destination of publicData.destinations || []) {
+      const index = holder.children.length;
+      const card = el('button');
+      card.type = 'button';
+      card.className = `destination ${/^(coast|desert|city|river)$/.test(destination.style) ? destination.style : 'coast'}`;
+      card.dataset.routeIndex = String(index);
+      const scene = el('span','↗','destination-scene');
+      const top = el('span',undefined,'destination-top');
+      top.append(document.createTextNode(destination.tag || ''),el('b','↗'));
+      const bottom = el('span',undefined,'destination-bottom');
+      const start = el('small',`FROM ${String(destination.from||'').toUpperCase()} TO`);
+      bottom.append(start,el('strong',destination.title||''),el('span',destination.subtitle||''));
+      card.append(scene,top,bottom);
+      if(safePhoto(destination.image)){
+        card.style.setProperty('--sr-cover',`url("${destination.image}")`);
+        card.classList.add('sr-photo-card','has-image');
+      }
+      card.addEventListener('click',()=>{
+        const from=$('from'),to=$('to');
+        if(from)from.value=destination.from;
+        if(to)to.value=destination.to;
+        if(typeof window.hints === 'function')window.hints();
+        $('searchForm')?.requestSubmit();
+      });
+      holder.append(card);
+    }
+  }
+
+  // app.js may finish its async initialization after this script and replace
+  // the cards. Keep saved covers applied without rebinding click handlers.
+  const destinationContainer = document.querySelector('.destination-grid');
+  if (destinationContainer) {
+    new MutationObserver(() => {
+      for (const card of destinationContainer.querySelectorAll('[data-route-index]')) {
+        const item = latestCoverCatalog[Number(card.dataset.routeIndex)];
+        if (item && safePhoto(item.image)) {
+          card.style.setProperty('--sr-cover', `url("${item.image}")`);
+          card.classList.add('sr-photo-card','has-image');
+        } else {
+          card.classList.remove('sr-photo-card');
+          card.style.removeProperty('--sr-cover');
+        }
+      }
+    }).observe(destinationContainer, {childList:true});
+  }
+  // Set public-facing destination photo styles on initial load, too.
+  void repaintDestinations().catch(e => console.warn('Swift destination covers:',e.message));
+
+  const wField = (label,id,value='',type='text',extra='') =>
+    `<label class="srw-field" for="${id}">${label}<input id="${id}" type="${type}" value="${safeText(value)}" ${extra}></label>`;
+  const wSelect = (label,id,items,current='') =>
+    `<label class="srw-field" for="${id}">${label}<select id="${id}" required>${items.map(o=>`<option value="${safeText(o)}" ${current===o?'selected':''}>${safeText(o)}</option>`).join('')}</select></label>`;
+
+  // This wizard supersedes the old app.js passenger form, even when the old
+  // frontend is still cached. A real server-side captcha + demo token is used.
+  async function bookingWizard(train) {
+    const user = await fetch('/api/me',{credentials:'same-origin',cache:'no-store'}).then(r=>r.json());
+    if(!user.user){ window.location.href='/auth/discord'; return; }
+    if(train.quota==='DP' && !user.staff){throw Error('Duty Pass is available to staff only.');}
+    const details = {
+      trainId:train.id,date:train.date,coach:train.coach,
+      quota:train.quota||'GN',discordUsername:user.user.username
+    };
+    const labels = {
+      SL:'Sleeper', '3A':'AC 3 Tier', '3E':'AC 3 Tier Economy',
+      '2A':'AC 2 Tier','1A':'AC First Class',CC:'AC Chair Car',
+      EC:'Executive Chair Car','2S':'Second Sitting',EA:'Anubhuti',
+      FC:'First Class',EV:'AC Vistadome',VS:'Vistadome',
+      GR3A:'Garib Rath AC 3 Tier',GRCC:'Garib Rath Chair Car'
+    };
+    const sleeping=['SL','3A','3E','GR3A'].includes(train.coach);
+    const preferences = sleeping
+      ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
+      : ['No preference','Window','Aisle'];
+    let captcha = null;
+    let captchaAnswer = '';
+    let busy = false;
+
+    const writePage = (step, html, heading) => {
+      const modal=$('modal');
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW';
+      modal.classList.remove('admin-dialog');
+      const root=el('div');root.id='sr-booking-wizard';
+      root.innerHTML=`<h2>${safeText(heading)}</h2>
+        <p>${safeText(train.name)} • ${safeText(train.from)} → ${safeText(train.to)} • ${safeText(train.date)} • ${safeText(labels[train.coach]||train.coach)}</p>
+        <div class="srw-steps">${['Passenger Details','Captcha','Demo Payment'].map((name,i)=>
+          `<span class="srw-step ${i+1===step?'active':i+1<step?'done':''}">${i+1}. ${name}</span>`).join('')}</div>${html}`;
+      $('modalContent').replaceChildren(root);
+      if(!modal.open) modal.showModal();
+      return root;
+    };
+    const message = (error) => {
+      const root=$('sr-booking-wizard');
+      if(root)root.prepend(el('p',error?.message||String(error),'srw-error'));
+    };
+    const safeAction = fn => event => {
+      Promise.resolve().then(()=>fn(event)).catch(message);
+    };
+    const request = async (route,method='GET',data) => {
+      const res=await fetch(route,{
+        method,credentials:'same-origin',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-CSRF-Token':user.csrf||''},
+        body:data===undefined?undefined:JSON.stringify(data)
+      });
+      let payload;
+      try{payload=await res.json();}catch{throw Error(`Server returned HTTP ${res.status}; update swift-upgrade.mjs.`);}
+      if(!res.ok)throw Error(payload.error||`HTTP ${res.status}`);
+      return payload;
+    };
+
+    function detailsStep() {
+      writePage(1,`<form id="srw-details-form">
+        ${wField('PASSENGER DISPLAY NAME','srw-name',details.passenger||'','text','minlength="2" maxlength="40" required')}
+        <div class="srw-grid">
+          ${wField('AGE','srw-age',details.age??'','number','min="1" max="120" required')}
+          ${wSelect('GENDER','srw-gender',['Select gender','Male','Female','Other','Prefer not to say'],details.gender)}
+        </div>
+        <div class="srw-grid">
+          ${wSelect('CITIZENSHIP','srw-citizen',['Select citizenship','Indian','Other','Prefer not to say'],details.citizenship)}
+          ${wField('ROBLOX USERNAME','srw-roblox',details.robloxUsername||'','text','pattern="[A-Za-z0-9_]{3,20}" maxlength="20" required')}
+        </div>
+        <div class="srw-grid">
+          ${wField('DISCORD USERNAME','srw-discord',user.user.username,'text','readonly')}
+          ${wSelect('SEAT / BERTH PREFERENCE','srw-preference',preferences,details.preference)}
+        </div>
+        <p class="srw-notice">Swift Rail is a Roblox roleplay railway. No Aadhaar, address, passport number, real payment details or identity document required.</p>
+        <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
+        </form>`,'Passenger Details');
+      $('srw-details-form').onsubmit=safeAction(async event=>{
+        event.preventDefault();
+        if(['Select gender','Select citizenship'].includes($('srw-gender').value)||['Select gender','Select citizenship'].includes($('srw-citizen').value)){
+          throw Error('Please choose your gender and citizenship.');
+        }
+        details.passenger=$('srw-name').value.trim();
+        details.age=Number($('srw-age').value);
+        details.gender=$('srw-gender').value;
+        details.citizenship=$('srw-citizen').value;
+        details.robloxUsername=$('srw-roblox').value.trim();
+        details.preference=$('srw-preference').value;
+        await captchaStep(true);
+      });
+    }
+
+    async function captchaStep(fresh=true) {
+      if(fresh || !captcha)captcha=await request('/api/booking-captcha');
+      writePage(2,`<div class="srw-notice">Type the six characters below to continue. This is Swift Rail verification, not the official IRCTC captcha.</div>
+        <div class="srw-captcha" aria-label="Verification characters">${safeText(captcha.captchaText)}</div>
+        <form id="srw-captcha-form">
+          ${wField('ENTER CAPTCHA','srw-answer','','text','required minlength="6" maxlength="6" autocomplete="off" style="text-transform:uppercase"')}
+          <div class="srw-actions">
+            <button type="button" id="srw-regenerate">↻ New Captcha</button>
+            <button type="button" id="srw-back-details">← Back</button>
+            <button class="primary" type="submit">Next → Demo Payment</button>
+          </div>
+        </form>`,'Captcha Verification');
+      $('srw-regenerate').onclick=safeAction(()=>captchaStep(true));
+      $('srw-back-details').onclick=detailsStep;
+      $('srw-captcha-form').onsubmit=safeAction(event=>{
+        event.preventDefault();
+        captchaAnswer=$('srw-answer').value.trim().toUpperCase();
+        paymentStep();
+      });
+    }
+
+    function paymentStep() {
+      writePage(3,`<div class="srw-notice"><strong>DEMO CHECKOUT • ₹0.00</strong>
+        <p>100% fictional checkout for Swift Rail Roblox roleplay. No money is charged. Don't enter UPI IDs, bank account details, CVVs or card numbers.</p></div>
+        <form id="srw-pay-form">
+          <div class="srw-payment">
+            <label><input name="srw-method" type="radio" value="DEMO_UPI" checked> ◈ Demo UPI (animation only)</label>
+            <label><input name="srw-method" type="radio" value="DEMO_WALLET"> ◉ Demo Wallet (animation only)</label>
+            <label><input name="srw-method" type="radio" value="DEMO_CARD"> ▣ Demo Card (no card details)</label>
+          </div>
+          <div id="srw-progress" aria-live="polite"></div>
+          <div class="srw-actions">
+            <button type="button" id="srw-back-captcha">← Back</button>
+            <button class="primary" type="submit" id="srw-submit">Complete Demo & Request Booking</button>
+          </div>
+        </form>`,'Demo Payment');
+      $('srw-back-captcha').onclick=safeAction(()=>captchaStep(false));
+      $('srw-pay-form').onsubmit=safeAction(async event=>{
+        event.preventDefault();
+        if(busy)return;
+        busy=true;
+        $('srw-submit').disabled=true;
+        try{
+          $('srw-progress').innerHTML='<p>Processing demo checkout…</p><div class="srw-track"><span></span></div>';
+          const demo=await request('/api/mock-payment','POST',{
+            captchaId:captcha.captchaId,captchaAnswer,
+            method:new FormData($('srw-pay-form')).get('srw-method')
+          });
+          await new Promise(resolve=>setTimeout(resolve,1300));
+          const ticket=await request('/api/bookings','POST',{
+            ...details,paymentToken:demo.paymentToken
+          });
+          // Keep ticket data and the original app.js ticket UX in sync.
+          if(typeof window.loadTickets==='function'){
+            try{await window.loadTickets();}catch(err){console.warn('Ticket refresh:',err.message);}
+          }
+          if(typeof window.refreshAvailability==='function'){
+            try{await window.refreshAvailability();}catch(err){console.warn('Availability refresh:',err.message);}
+          }
+          if(typeof window.showTicket==='function'){
+            window.showTicket(ticket,true);
+          }else{
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Your status is Pending until admin confirmation. PDF is available only after confirmation.</p>`,'Request Submitted');
+          }
+        }catch(err){
+          if(/captcha/i.test(err.message)){await captchaStep(true);message(err);}
+          else message(err);
+        }finally{
+          busy=false;
+          if($('srw-submit'))$('srw-submit').disabled=false;
+        }
+      });
+    }
+    detailsStep();
+  }
+
+  // Capture booking clicks before older app.js handlers. This eliminates the
+  // old "Request virtual ticket" dialog without requiring a third-file edit.
+  document.addEventListener('click',event=>{
+    const coachButton=event.target.closest?.('.coach-tile[data-coach]');
+    if(!coachButton || coachButton.disabled)return;
+    event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+    (async()=>{
+      const id=coachButton.closest('.train-card')?.querySelector('.train-number')?.textContent?.trim();
+      if(!id)throw Error('Train number not found. Search again.');
+      const publicData=await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'})
+        .then(async r=>{if(!r.ok)throw Error('Train list could not load.');return r.json();});
+      const train=publicData.trains.find(t=>t.id===id);
+      if(!train)throw Error('Train was updated. Please search again.');
+      await bookingWizard({
+        ...train,coach:coachButton.dataset.coach,
+        date:$('date')?.value,quota:$('quota')?.value||'GN'
+      });
+    })().catch(err=>{
+      console.error('Swift Rail Book Now:',err);
+      const toast=$('toast');if(toast){toast.textContent=err.message;toast.classList.add('show');}
+      else alert(err.message);
+    });
+  },true);
+
+  // Older app.js versions expose a download button even for Pending tickets.
+  // Enforce the same confirmation-only rule in the UI and on the backend.
+  if(typeof window.showTicket === 'function'){
+    const previous=window.showTicket;
+    window.showTicket=function(ticket,fresh){
+      const outcome=previous(ticket,fresh);
+      if(ticket?.status!=='Confirmed'){
+        $('download')?.remove();
+      }
+      return outcome;
+    };
+  }
+  if(typeof window.download === 'function'){
+    window.download=async function(ticket){
+      if(ticket?.status!=='Confirmed')throw Error('PDF is only available once staff confirms your ticket.');
+      const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/pdf`,{credentials:'same-origin',cache:'no-store'});
+      if(!response.ok)throw Error('Could not download confirmed PDF ticket.');
+      if(!(response.headers.get('Content-Type')||'').includes('application/pdf'))throw Error('Server did not return a PDF.');
+      const url=URL.createObjectURL(await response.blob());
+      const a=el('a');a.href=url;a.download=`Swift-Rail-${ticket.pnr}.pdf`;
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    };
+  }
+
+  // Keep old list button text from showing 'Choose coach' on stale app.js.
+  const trainList=$('trainList');
+  if(trainList){
+    const updateLabels=()=>trainList.querySelectorAll('.coach-action').forEach(n=>{
+      if(n.textContent?.includes('Choose coach')||n.textContent?.includes('Request virtual ticket'))n.textContent='Book Now ↗';
+    });
+    new MutationObserver(updateLabels).observe(trainList,{childList:true,subtree:true});
+    updateLabels();
   }
 
   // Intercept the original Admin Portal link, keeping its same modal.
