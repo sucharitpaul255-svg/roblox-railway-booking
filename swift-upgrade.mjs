@@ -1,5 +1,6 @@
 // Swift Rail — coach-aware ticket backend. Complete replacement.
 import crypto from 'node:crypto';
+import {deflateRawSync} from 'node:zlib';
 import { validateCatalog } from './domain.mjs';
 
 const API = 'https://discord.com/api/v10';
@@ -48,6 +49,81 @@ function position(kind, n) {
   return {code:label==='Window'?'W':label==='Aisle'?'A':'M',label:label+' seat (typical; verify coach chart)',bay:Math.floor(i/cols)+1};
 }
 const variant = (code, index=0) => TYPES[code].variants[index] || TYPES[code].variants[0];
+
+// Genuine XLSX (Office Open XML) writer, dependency-free.
+// Cells are inline strings, so untrusted passenger text is never parsed as formulas.
+const XML = x => String(x ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,'')
+  .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+  .replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+const REPORT_HEADERS = [
+  'PNR','Status','Passenger Name','Roblox Username','Discord Username','Discord User ID',
+  'Train Number','Train Name','From Station','To Station','Journey Date','Departure Time','Arrival Time',
+  'Class','Coach ID','Coach Number','Seat Number','Berth Type','Seat Preference','Quota',
+  'Fictional Card Style','Boarding Note','Request Created (UTC)','Confirmed (UTC)','Rejection / Cancellation Reason',
+  'Recorded Age (Legacy)','Recorded Gender (Legacy)','Recorded Citizenship (Legacy)','Recorded Country (Legacy)'
+];
+function reportRow(b){
+  const mins = (String(b.departure||'').split(':').map(Number));
+  const total = Number.isFinite(mins[0]) && Number.isFinite(mins[1])
+    ? mins[0]*60+mins[1]+Number(b.minutes||0) : NaN;
+  const arrive = Number.isFinite(total)
+    ? `${String(Math.floor(total/60)%24).padStart(2,'0')}:${String(total%60).padStart(2,'0')}${total>=1440?' (+1 day)':''}` : '';
+  return [b.pnr,b.status,b.passenger,b.robloxUsername,b.discordUsername,b.userId,
+    b.trainId,b.trainName,b.from,b.to,b.date,b.departure,arrive,b.coach,
+    b.coachId,b.coachNumber,b.seat || '',b.berthType,b.preference,
+    ({GN:'General',TQ:'Tatkal (legacy)',DP:'Duty Pass'})[b.quota]||b.quota||'General',
+    b.demoCardBrand,b.boardingNote,b.createdAt,b.confirmedAt,b.reason,
+    b.age??'',b.gender??'',b.citizenship??'',b.countryName??''].map(x=>String(x??''));
+}
+function zipArchive(entries){
+  const blocks=[],directory=[];let offset=0;
+  const table=new Uint32Array(256);
+  for(let n=0;n<256;n++){let c=n;for(let j=0;j<8;j++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);table[n]=c>>>0;}
+  for(const [filename,content] of entries){
+    const name=Buffer.from(filename,'utf8'),data=Buffer.from(content,'utf8');
+    const compressed=deflateRawSync(data,{level:6});
+    let crc=0xFFFFFFFF;for(const byte of data)crc=table[(crc^byte)&0xFF]^(crc>>>8);crc=(crc^0xFFFFFFFF)>>>0;
+    const local=Buffer.alloc(30);
+    local.writeUInt32LE(0x04034B50,0);local.writeUInt16LE(20,4);local.writeUInt16LE(0x800,6);
+    local.writeUInt16LE(8,8);local.writeUInt32LE(crc,14);
+    local.writeUInt32LE(compressed.length,18);local.writeUInt32LE(data.length,22);
+    local.writeUInt16LE(name.length,26);
+    blocks.push(local,name,compressed);
+    const central=Buffer.alloc(46);
+    central.writeUInt32LE(0x02014B50,0);central.writeUInt16LE(20,4);central.writeUInt16LE(20,6);
+    central.writeUInt16LE(0x800,8);central.writeUInt16LE(8,10);
+    central.writeUInt32LE(crc,16);central.writeUInt32LE(compressed.length,20);
+    central.writeUInt32LE(data.length,24);central.writeUInt16LE(name.length,28);
+    central.writeUInt32LE(offset,42);directory.push(central,name);
+    offset+=local.length+name.length+compressed.length;
+  }
+  const directoryBytes=Buffer.concat(directory);
+  const end=Buffer.alloc(22);end.writeUInt32LE(0x06054B50,0);
+  end.writeUInt16LE(entries.length,8);end.writeUInt16LE(entries.length,10);
+  end.writeUInt32LE(directoryBytes.length,12);end.writeUInt32LE(offset,16);
+  return Buffer.concat([...blocks,directoryBytes,end]);
+}
+function bookingWorkbook(tickets,scope){
+  const rows=[REPORT_HEADERS,...tickets.map(reportRow)];
+  const cellName=n=>{let result='';for(let v=n+1;v;v=Math.floor((v-1)/26))result=String.fromCharCode(65+(v-1)%26)+result;return result;};
+  const sheetRows=rows.map((values,r)=>`<row r="${r+1}" ht="${r===0?26:21}" customHeight="1">${values.map((val,c)=>
+    `<c r="${cellName(c)}${r+1}" t="inlineStr" s="${r===0?1:r%2===0?2:0}"><is><t xml:space="preserve">${XML(val)}</t></is></c>`
+  ).join('')}</row>`).join('');
+  const lastCol=cellName(REPORT_HEADERS.length-1);
+  const styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF17365B"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFECF4FD"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20][i]}" customWidth="1"/>`).join('');
+  const ws=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${rows.length}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${cols}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastCol}${rows.length}"/><pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`;
+  const summaryRows=[['SWIFT RAIL BOOKING ARCHIVE',''],['Export scope',scope==='confirmed'?'Confirmed tickets only':'All bookings'],['Total rows',String(tickets.length)],['Confirmed',String(tickets.filter(x=>x.status==='Confirmed').length)],['Pending',String(tickets.filter(x=>x.status==='Pending').length)],['Rejected',String(tickets.filter(x=>x.status==='Rejected').length)],['Cancelled',String(tickets.filter(x=>x.status==='Cancelled').length)],['Generated (UTC)',new Date().toISOString()],['Privacy','Admin-only export. Store passenger records securely.']];
+  const summarySheet=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B9"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><cols><col min="1" max="1" width="28" customWidth="1"/><col min="2" max="2" width="70" customWidth="1"/></cols><sheetData>${summaryRows.map((values,r)=>`<row r="${r+1}">${values.map((v,c)=>`<c r="${c?'B':'A'}${r+1}" t="inlineStr" s="${r===0?1:0}"><is><t xml:space="preserve">${XML(v)}</t></is></c>`).join('')}</row>`).join('')}</sheetData></worksheet>`;
+  const entries=[
+    ['[Content_Types].xml','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
+    ['_rels/.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Bookings" sheetId="1" r:id="rId1"/><sheet name="Summary" sheetId="2" r:id="rId2"/></sheets></workbook>'],
+    ['xl/_rels/workbook.xml.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
+    ['xl/styles.xml',styles],['xl/worksheets/sheet1.xml',ws],['xl/worksheets/sheet2.xml',summarySheet]
+  ];
+  return zipArchive(entries);
+}
 
 export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,audit}) {
   db.exec(`
@@ -574,12 +650,133 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);if(count(b.trainId,b.date,['Confirmed'])>=limit(b.trainId)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
       audit(s,`Auto-confirmed ${confirmed.length}`);return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
     }
+    // Admin-only booking archive. These routes intentionally run before the
+    // legacy admin router, so confirmed-only exports are not limited to 500 rows.
+    if(p==='/api/admin/booking-count' && req.method==='GET'){
+      await auth(req,true);
+      const total=db.prepare('SELECT COUNT(*) AS n FROM bookings').get().n;
+      const statuses=db.prepare('SELECT status,COUNT(*) AS n FROM bookings GROUP BY status').all();
+      return send(res,200,{total,byStatus:Object.fromEntries(statuses.map(x=>[x.status,x.n]))});
+    }
+    if(p==='/api/admin/clear-all-bookings' && req.method==='POST'){
+      const s=await auth(req,true);csrf(req,s);
+      const data=await body(req);
+      if(data.confirm!=='DELETE ALL BOOKINGS')fail(400,'Enter DELETE ALL BOOKINGS to confirm.');
+      const expected=Number(data.expectedCount);
+      if(!Number.isSafeInteger(expected)||expected<0)fail(400,'Invalid booking count.');
+      db.exec('BEGIN IMMEDIATE');let deleted;
+      try {
+        const actual=db.prepare('SELECT COUNT(*) AS n FROM bookings').get().n;
+        if(actual!==expected)fail(409,'Booking total changed. Refresh All Bookings and confirm again.');
+        deleted=db.prepare('DELETE FROM bookings').run().changes;
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      audit(s,`ADMIN CLEANUP: permanently cleared ${deleted} booking records`);
+      return send(res,200,{ok:true,deleted});
+    }
+    const bookingExport=p.match(/^\/api\/admin\/bookings\/export\.(pdf|xlsx)$/);
+    if(bookingExport && req.method==='GET'){
+      const s=await auth(req,true);
+      const scope=url.searchParams.get('scope')==='all'?'all':'confirmed';
+      const selection=scope==='confirmed' ? "WHERE status='Confirmed'" : '';
+      const tickets=db.prepare(`SELECT body FROM bookings ${selection} ORDER BY date ASC,rowid ASC`).all()
+        .map(x=>JSON.parse(x.body));
+      const stamp=new Date().toISOString().slice(0,10);
+      const filename=`SwiftRail-${scope==='confirmed'?'Confirmed':'All'}-Bookings-${stamp}.${bookingExport[1]}`;
+      if(bookingExport[1]==='xlsx'){
+        const result=bookingWorkbook(tickets,scope);
+        audit(s,`Exported ${tickets.length} ${scope} tickets to Excel`);
+        res.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition':`attachment; filename="${filename}"`,
+          'Content-Length':result.byteLength,'Cache-Control':'private, no-store',
+          'X-Content-Type-Options':'nosniff'});
+        res.end(result);return true;
+      }
+      const {default:PDFDocument}=await import('pdfkit');
+      const doc=new PDFDocument({size:'A4',margin:0,compress:true,
+        info:{Title:`Swift Rail - ${scope} Booking Archive`,Author:'Swift Rail'}});
+      const NAVY='#17365B',INK='#1B3553',MUTED='#5F7390',ORANGE='#EF752D',PALE='#F1F6FC',WHITE='#FFFFFF';
+      const fmt=v=>String(v??'').replace(/[\x00-\x1F\x7F]/g,' ').slice(0,200);
+      let page=0, y=0;
+      const newPage=()=>{
+        if(page)doc.addPage();page++;
+        doc.rect(0,0,595.28,83).fill(NAVY);doc.rect(0,0,595.28,5).fill(ORANGE);
+        doc.font('Helvetica-Bold').fontSize(21).fillColor(WHITE).text('SWIFT RAIL',34,22);
+        doc.font('Helvetica').fontSize(9).fillColor('#D5E6FA')
+          .text(`BOOKING ARCHIVE  /  ${scope==='confirmed'?'CONFIRMED ONLY':'ALL STATUS TYPES'}`,34,55);
+        doc.font('Helvetica').fontSize(8).fillColor(MUTED)
+          .text(`Generated: ${stamp}    •    ${tickets.length} records    •    Page ${page}`,34,811,{width:527});
+        y=101;
+      };
+      const drawPair=(label,value,x,yy,width)=>{
+        doc.font('Helvetica-Bold').fontSize(7).fillColor(MUTED).text(label.toUpperCase(),x,yy,{width,height:11});
+        doc.font('Helvetica').fontSize(9).fillColor(INK)
+          .text(fmt(value)||'—',x,yy+12,{width,height:19,ellipsis:true});
+      };
+      res.writeHead(200,{'Content-Type':'application/pdf',
+        'Content-Disposition':`attachment; filename="${filename}"`,
+        'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+      doc.on('error',error=>{console.warn('Swift Rail archive PDF error:',error.message);if(!res.destroyed)res.destroy(error);});
+      doc.pipe(res);newPage();
+      if(!tickets.length){
+        doc.font('Helvetica-Bold').fontSize(16).fillColor(NAVY).text('No matching bookings',34,135);
+        doc.font('Helvetica').fontSize(10).fillColor(MUTED).text('There are no bookings in this export scope.',34,172);
+      }
+      for(const b of tickets){
+        const values=reportRow(b);
+        const pairs=[
+          [REPORT_HEADERS[0],values[0],REPORT_HEADERS[1],values[1]],
+          [REPORT_HEADERS[2],values[2],REPORT_HEADERS[3],values[3]],
+          [REPORT_HEADERS[4],values[4],REPORT_HEADERS[5],values[5]],
+          [REPORT_HEADERS[6],values[6],REPORT_HEADERS[7],values[7]],
+          ['Route',`${b.from||''} -> ${b.to||''}`,REPORT_HEADERS[10],values[10]],
+          [REPORT_HEADERS[11],values[11],REPORT_HEADERS[12],values[12]],
+          [REPORT_HEADERS[13],values[13],REPORT_HEADERS[14],values[14]],
+          [REPORT_HEADERS[16],values[16],REPORT_HEADERS[17],values[17]],
+          [REPORT_HEADERS[18],values[18],REPORT_HEADERS[19],values[19]],
+          [REPORT_HEADERS[20],values[20],REPORT_HEADERS[21],values[21]],
+          [REPORT_HEADERS[22],values[22],REPORT_HEADERS[23],values[23]],
+          [REPORT_HEADERS[24],values[24], 'Recorded age / gender (legacy)',`${values[25]} ${values[26]}`.trim()],
+          ['Recorded citizenship / country (legacy)',`${values[27]} ${values[28]}`.trim(),REPORT_HEADERS[15],values[15]]
+        ];
+        const h=34+pairs.length*32+12;
+        if(y+h>792)newPage();
+        doc.roundedRect(33,y,529,h,11).fill(PALE);
+        doc.roundedRect(33,y,529,34,10).fill('#DDE9F8');
+        doc.font('Helvetica-Bold').fontSize(12).fillColor(NAVY)
+          .text(fmt(b.pnr),48,y+10,{width:230});
+        doc.font('Helvetica-Bold').fontSize(9)
+          .fillColor(b.status==='Confirmed'?'#127B57':b.status==='Pending'?ORANGE:'#B54242')
+          .text(fmt(b.status),386,y+11,{width:157,align:'right'});
+        for(let i=0;i<pairs.length;i++){
+          const yy=y+43+i*32;const z=pairs[i];
+          drawPair(z[0],z[1],48,yy,233);drawPair(z[2],z[3],304,yy,239);
+        }
+        y+=h+13;
+      }
+      doc.end();
+      audit(s,`Exported ${tickets.length} ${scope} tickets to PDF`);
+      return true;
+    }
     const remove=p.match(/^\/api\/admin\/remove-all-(trains|stations|destinations|faqs)$/);
     if(remove&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req),kind=remove[1],phrase=`REMOVE ALL ${kind.toUpperCase()}`;if(data.confirm!==phrase)fail(400,`Type ${phrase} to continue.`);
-      const current=getCatalog();if(kind==='trains'&&db.prepare("SELECT 1 FROM bookings WHERE status IN ('Pending','Confirmed') LIMIT 1").get())fail(409,'Active bookings exist: reject/cancel them first.');if(kind==='stations'&&(current.trains.length||current.destinations.length))fail(409,'Remove trains and destinations before stations.');
-      db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify({...current,[kind]:[]}));
-      if(kind==='trains'){db.prepare('DELETE FROM swift_train_limits').run();db.prepare('DELETE FROM swift_train_coach_plans').run();}audit(s,`Removed all ${kind}`);return send(res,200,{ok:true,kind});
+      // Catalog cleanup is independent of ticket history. A separate action
+      // explicitly deletes booking records if the admin requests it.
+      const current=getCatalog();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1')
+          .run(JSON.stringify({...current,[kind]:[]}));
+        if(kind==='trains'){
+          db.prepare('DELETE FROM swift_train_limits').run();
+          db.prepare('DELETE FROM swift_train_coach_plans').run();
+          db.prepare('DELETE FROM swift_coaches').run();
+        }
+        db.exec('COMMIT');
+      } catch(error) {db.exec('ROLLBACK');throw error;}
+      audit(s,`Removed all ${kind}; historical tickets retained`);
+      return send(res,200,{ok:true,kind,historyPreserved:true});
     }
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
     if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(b.status!=='Confirmed')fail(403,'PDF tickets are available only after staff confirmation.');await pdf(res,b);return true;}
