@@ -141,25 +141,37 @@ function fail(status, message) {
   );
 }
 
+// V13.2: Honor Discord API retry-after. Never use unverified permission
+// fallbacks: a failed check must never grant new admin access.
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function discord(endpoint, token, bot = false) {
-  const r = await fetch(
-    'https://discord.com/api/v10' + endpoint,
-    {
-      headers: {
-        Authorization: (bot ? 'Bot ' : 'Bearer ') + token
-      },
-      signal: AbortSignal.timeout(10000)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let r;
+    try {
+      r = await fetch('https://discord.com/api/v10' + endpoint, {
+        headers: { Authorization: (bot ? 'Bot ' : 'Bearer ') + token },
+        signal: AbortSignal.timeout(10000)
+      });
+    } catch (error) {
+      if (attempt < 2) { await sleep(350 * (attempt + 1)); continue; }
+      console.warn('Swift Rail Discord verification request failed:', error?.name || 'network error');
+      fail(503, 'Discord verification temporarily unavailable. Retry Admin Portal in a moment.');
     }
-  );
-
-  if (!r.ok) {
-    fail(
-      r.status === 404 ? 403 : 503,
-      'Discord verification unavailable. Sign in again or try later.'
-    );
+    if (r.ok) return r.json();
+    if (r.status === 429 && attempt < 2) {
+      const seconds = Number(r.headers.get('retry-after'));
+      const retryMs = Number.isFinite(seconds) && seconds >= 0
+        ? Math.min(3000, Math.max(100, Math.ceil(seconds * 1000)))
+        : 1000 * (attempt + 1);
+      await sleep(retryMs);
+      continue;
+    }
+    // Never treat a 401/403/404/429 result as authorization.
+    console.warn('Swift Rail Discord verification HTTP status:', r.status);
+    if (r.status === 404) fail(403, 'Discord server membership could not be verified.');
+    fail(503, 'Discord verification temporarily unavailable (HTTP ' + r.status + '). Retry in a moment.');
   }
-
-  return r.json();
+  fail(503, 'Discord verification temporarily unavailable.');
 }
 
 async function sessionFor(req) {
@@ -174,9 +186,37 @@ async function sessionFor(req) {
   return s;
 }
 
-// V13.1: verify membership using the running bot rather than the user's
-// OAuth member scope. Existing sessions keep their identity; roles are still
-// checked against Discord on the server on every privileged request.
+// V13.2: One Discord membership verification per user per short interval.
+// The portal previously triggered several parallel calls for /api/me and
+// admin widgets, which could exhaust a rate-limit bucket. Concurrent callers
+// now share the same request and reuse a *previously verified* decision for
+// at most 60 seconds. After that, verification is mandatory again.
+const permissionCache = new Map();
+const permissionInFlight = new Map();
+const guildRolesCache = new Map();
+const guildRolesInFlight = new Map();
+const PERMISSION_TTL_MS = 60_000;
+const GUILD_ROLES_TTL_MS = 60_000;
+
+async function guildForPermissions(guildId) {
+  const cached = guildRolesCache.get(guildId);
+  if (cached && cached.until > Date.now()) return cached.value;
+  if (guildRolesInFlight.has(guildId)) return guildRolesInFlight.get(guildId);
+
+  const task = (async () => {
+    const guild = await discord(`/guilds/${guildId}`, env.DISCORD_BOT_TOKEN, true);
+    const roles = Array.isArray(guild.roles)
+      ? guild.roles
+      : await discord(`/guilds/${guildId}/roles`, env.DISCORD_BOT_TOKEN, true);
+    const value = { roles, ownerId: String(guild.owner_id || '') };
+    guildRolesCache.set(guildId, {value, until: Date.now() + GUILD_ROLES_TTL_MS});
+    return value;
+  })();
+  guildRolesInFlight.set(guildId, task);
+  try { return await task; }
+  finally { guildRolesInFlight.delete(guildId); }
+}
+
 async function permissions(s) {
   const guildId = String(env.DISCORD_GUILD_ID || '');
   const userId = String(s.user.id || '');
@@ -184,46 +224,41 @@ async function permissions(s) {
     fail(503, 'Discord guild configuration is invalid.');
   }
 
-  const member = await discord(
-    `/guilds/${guildId}/members/${userId}`,
-    env.DISCORD_BOT_TOKEN,
-    true
-  );
+  const cached = permissionCache.get(userId);
+  if (cached && cached.until > Date.now()) return cached.value;
+  if (permissionInFlight.has(userId)) return permissionInFlight.get(userId);
 
-  if (member.user?.id && String(member.user.id) !== userId) {
-    fail(403, 'Discord member identity mismatch.');
-  }
+  const task = (async () => {
+    const member = await discord(
+      `/guilds/${guildId}/members/${userId}`,
+      env.DISCORD_BOT_TOKEN,
+      true
+    );
+    if (member.user?.id && String(member.user.id) !== userId) {
+      fail(403, 'Discord member identity mismatch.');
+    }
+    const memberRoles = Array.isArray(member.roles) ? member.roles : [];
+    const portalRoleId = String(env.ADMIN_PORTAL_ROLE_ID || '').trim();
+    const portalRoleGranted = /^\d{16,22}$/.test(portalRoleId) && memberRoles.includes(portalRoleId);
 
-  const memberRoles = Array.isArray(member.roles) ? member.roles : [];
-  const portalRoleId = String(env.ADMIN_PORTAL_ROLE_ID || '').trim();
-  const portalRoleGranted = /^\d{16,22}$/.test(portalRoleId) &&
-    memberRoles.includes(portalRoleId);
-
-  // A verified matching role needs no additional Guild/Role API requests.
-  if (portalRoleGranted) return { admin: true, staff: true };
-
-  const guild = await discord(
-    `/guilds/${guildId}`,
-    env.DISCORD_BOT_TOKEN,
-    true
-  );
-  const roles = Array.isArray(guild.roles)
-    ? guild.roles
-    : await discord(
-        `/guilds/${guildId}/roles`,
-        env.DISCORD_BOT_TOKEN,
-        true
-      );
-
-  const nativeAdmin = isAdmin(member, roles, guild.owner_id, userId);
-  const staffRoleId = String(env.DISCORD_STAFF_ROLE_ID || '').trim();
-  return {
-    admin: nativeAdmin,
-    staff: nativeAdmin || (
-      /^\d{16,22}$/.test(staffRoleId) &&
-      memberRoles.includes(staffRoleId)
-    )
-  };
+    let value;
+    if (portalRoleGranted) {
+      value = { admin: true, staff: true };
+    } else {
+      const { roles, ownerId } = await guildForPermissions(guildId);
+      const nativeAdmin = isAdmin(member, roles, ownerId, userId);
+      const staffRoleId = String(env.DISCORD_STAFF_ROLE_ID || '').trim();
+      value = {
+        admin: nativeAdmin,
+        staff: nativeAdmin || (/^\d{16,22}$/.test(staffRoleId) && memberRoles.includes(staffRoleId))
+      };
+    }
+    permissionCache.set(userId, { value, until: Date.now() + PERMISSION_TTL_MS });
+    return value;
+  })();
+  permissionInFlight.set(userId, task);
+  try { return await task; }
+  finally { permissionInFlight.delete(userId); }
 }
 
 async function auth(req, admin = false) {
