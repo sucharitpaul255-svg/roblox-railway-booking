@@ -4,7 +4,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '10.1-route-fix';
+  window.SWIFT_RAIL_UI_VERSION = '11.0-route-rac-wl';
   document.documentElement.dataset.swiftRailUiVersion = '9';
 
   const $ = id => document.getElementById(id);
@@ -181,6 +181,9 @@
   let limits = {};
   let coachTypes = {};
   let coachPlans = {};
+  let trainStopPlans = {};
+  let trainQueueLimits = {};
+  let routeResultData = new Map();
   let activeTab = 'overview';
   let version = 0;
 
@@ -240,14 +243,17 @@
     return result;
   }
   async function refreshCatalog() {
-    const [nextCatalog, nextLimits, types, plans] = await Promise.all([
-      api('/api/admin/catalog'), api('/api/admin/train-limits'),
-      api('/api/coach-types'), api('/api/admin/coach-plans')
+    const [nextCatalog, nextLimits, types, plans, stopPlans, queueLimits] = await Promise.all([
+      api('/api/admin/catalog'),api('/api/admin/train-limits'),
+      api('/api/coach-types'),api('/api/admin/coach-plans'),
+      api('/api/admin/train-stops'),api('/api/admin/queue-limits')
     ]);
     catalog = nextCatalog;
     limits = nextLimits.limits || {};
     coachTypes = types.types || {};
     coachPlans = plans.plans || {};
+    trainStopPlans = stopPlans.plans || {};
+    trainQueueLimits = queueLimits.limits || {};
   }
   const stations = () => (catalog.stations || []).map(s => ({ value:s.name, label:`${s.fullName||s.name} (${s.code})` }));
   const coachNames = {
@@ -280,7 +286,7 @@
   const tabs = [
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'],
-    ['bookings','All Bookings'], ['pending','Pending Approvals'],
+    ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
     ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
@@ -317,6 +323,7 @@
         case 'settings': return settings();
         case 'bookings': return await bookings(false, request);
         case 'pending': return await bookings(true, request);
+        case 'queue': return await reservationQueue(request);
         case 'booking-status': return await bookingStatus(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
@@ -547,6 +554,63 @@
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
     form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,max.wrapper,active.wrapper));
+
+    // Ordered intermediate station editor. Station choices always come from
+    // the existing station catalog, excluding the train's endpoints.
+    form.append(el('h3','Intermediate Stops • In Route Order'));
+    form.append(el('p','Select stations that the train stops at between departure and arrival. Set a scheduled arrival and departure time for each stop. The list order is the travel order.','sr-note'));
+    const stopRows=el('div',undefined,'sr-stop-rows');
+    form.append(stopRows);
+    const existingStops=trainStopPlans[initial.id]||[];
+    const stopValues=()=>Array.from(stopRows.querySelectorAll('[data-stop-row]')).map(row=>({
+      code:row.querySelector('[data-stop-station]')?.value||'',
+      arrival:row.querySelector('[data-stop-arrival]')?.value||'',
+      departure:row.querySelector('[data-stop-departure]')?.value||''
+    }));
+    const repaintStopRows=values=>{
+      stopRows.replaceChildren();
+      const allowed=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name));
+      values.forEach((value,i)=>{
+        const item=el('div',undefined,'sr-card');item.dataset.stopRow=String(i);
+        const title=el('strong',`Stop ${i+1}`);
+        const options=allowed.map(st=>({value:st.code,label:`${st.fullName||st.name} (${st.code})`}));
+        if(value.code && !options.some(x=>x.value===value.code))options.unshift({value:value.code,label:`${value.code} — remove or change`});
+        const choice=selectField('Station',options,value.code);
+        const at=field('Arrival Time',value.arrival||'10:00','time');
+        const dep=field('Departure Time',value.departure||value.arrival||'10:05','time');
+        choice.input.dataset.stopStation='1';at.input.dataset.stopArrival='1';dep.input.dataset.stopDeparture='1';
+        choice.input.required=true;at.input.required=true;dep.input.required=true;
+        item.append(title,grid(choice.wrapper,at.wrapper,dep.wrapper),row(
+          btn('Move Up',()=>{const arr=stopValues();if(i>0){[arr[i-1],arr[i]]=[arr[i],arr[i-1]];repaintStopRows(arr);}}),
+          btn('Move Down',()=>{const arr=stopValues();if(i<arr.length-1){[arr[i+1],arr[i]]=[arr[i],arr[i+1]];repaintStopRows(arr);}}),
+          btn('Remove Stop',()=>repaintStopRows(stopValues().filter((_,index)=>index!==i)),'danger')
+        ));
+        stopRows.append(item);
+      });
+    };
+    const stopRowButton=btn('+ Add Intermediate Stop',()=>{
+      const values=stopValues();
+      if(values.length>=60)throw Error('Maximum 60 intermediate stops.');
+      const used=new Set(values.map(x=>x.code));
+      const options=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name)&&!used.has(st.code));
+      if(!options.length)throw Error('Add another eligible station in Stations first.');
+      values.push({code:options[0].code,arrival:departure.input.value,departure:departure.input.value});
+      repaintStopRows(values);
+    });
+    form.append(stopRowButton);
+    from.input.addEventListener('change',()=>repaintStopRows(stopValues()));
+    to.input.addEventListener('change',()=>repaintStopRows(stopValues()));
+    repaintStopRows(existingStops);
+
+    form.append(el('h3','RAC & Waiting List Limits'));
+    form.append(el('p','After the configured train-wide booking limit is reached, eligible sleeper/berth classes use RAC (shared sitting) before Waiting List. Other classes enter Waiting List directly. These are Swift Rail simulation limits, not Indian Railways PRS quotas.','sr-note'));
+    const configuredQueue=trainQueueLimits[initial.id]||{};
+    const racSlots=field('Maximum RAC requests per class / overlapping route',configuredQueue.racSlots??6,'number');
+    racSlots.input.min='0';racSlots.input.max='200';racSlots.input.required=true;
+    const waitingSlots=field('Maximum waiting-list requests per class / overlapping route',configuredQueue.waitlistSlots??50,'number');
+    waitingSlots.input.min='0';waitingSlots.input.max='1000';waitingSlots.input.required=true;
+    form.append(grid(racSlots.wrapper,waitingSlots.wrapper));
+
     form.append(el('h3','Coach Composition • Auto-numbered'));
     form.append(el('p','Enter the number of coaches for each class. Example: 3AC = 5 → B1–B5, Sleeper = 10 → S1–S10. Choose the actual rake variant; berth capacities differ between ICF and LHB.','sr-note'));
     const composition=el('div',undefined,'sr-grid');
@@ -593,7 +657,7 @@
         if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
         if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
         const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true'};
-        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan});
+        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan,stops:stopValues(),racSlots:Number(racSlots.input.value),waitlistSlots:Number(waitingSlots.input.value)});
         await refreshCatalog();
         collection('trains');
       }catch(e){error(e);}finally{save.disabled=false;}
@@ -836,6 +900,28 @@
       out.append(card);
     }
   }
+  async function reservationQueue(request) {
+    page('RAC / Waiting List').append(el('p','Loading reservation queue…','sr-note'));
+    const records=await api('/api/admin/reservation-queue');
+    if(request!==version)return;
+    const out=page('RAC / Waiting List');
+    out.append(el('p','Swift Rail simulated RAC provides a shared sitting place, not a confirmed berth. Waitlisted passengers receive no seat until promoted. Final seat confirmation remains a staff action.','sr-note'));
+    out.append(row(
+      btn('Refresh Queue',()=>changeTab('queue')),
+      btn('Process Queue / Promote',async()=>{
+        const result=await api('/api/admin/process-queue','POST',{});
+        await changeTab('queue');showMessage($('sr-content'),`${result.upgraded} requests promoted. Check Pending Approvals for seat allocation.`,true);
+      },'primary'),
+      btn('Pending Approvals',()=>changeTab('pending'))
+    ));
+    if(!records.length){out.append(el('p','No RAC or waitlisted requests.','sr-note'));return;}
+    for(const b of records){
+      const card=el('div',undefined,'sr-card');
+      card.append(el('strong',`${b.displayStatus} • ${b.pnr} • ${b.passenger}`),
+        el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
+      out.append(card);
+    }
+  }
   async function allocate(pnr) {
     const request=++version;
     page(`Seat Allocation • ${pnr}`).append(el('p','Loading live coach/berth map…','sr-note'));
@@ -1052,7 +1138,7 @@
       throw Error('Tatkal is no longer available. Please select General quota.');
     }
     const details = {
-      trainId:train.id,date:train.date,coach:train.coach,
+      trainId:train.id,date:train.date,coach:train.coach,from:train.from,to:train.to,
       quota:train.quota||'GN',discordUsername:user.user.username
     };
     const labels = {
@@ -1245,7 +1331,7 @@
           if(typeof window.showTicket==='function'){
             window.showTicket(ticket,true);
           }else{
-            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Your status is Pending until admin confirmation. PDF is available only after confirmation.</p>`,'Request Submitted');
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`${ticket.waitlistType||'WL'}/${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
           }
         }catch(err){
           if(/captcha/i.test(err.message)){await captchaStep(true);message(err);}
@@ -1414,6 +1500,35 @@
   //
   // Read the CURRENT catalog for each search and handle the request before the
   // older submit handler. Keep the existing results renderer and booking flow.
+  function decorateRouteCards(){
+    const list=$('trainList');if(!list)return;
+    for(const card of list.querySelectorAll('.train-card')){
+      const trainId=card.querySelector('.train-number')?.textContent?.trim();
+      const data=routeResultData.get(trainId);if(!data)continue;
+      const duration=card.querySelector('.duration');
+      if(duration){
+        const minutes=data.minutes||0;
+        const time=`${Math.floor(minutes/60)}h ${minutes%60}m`;
+        duration.textContent=`${time} · ${data.stops===0?'Direct':data.stops===1?'1 stop':data.stops+' stops'}`;
+      }
+      for(const tile of card.querySelectorAll('.coach-tile')){
+        const entry=data.classes?.[tile.dataset.coach];
+        if(!entry)continue;
+        const seats=tile.querySelector('.coach-seats');
+        const label=tile.querySelector('.coach-action');
+        if(entry.queue==='RAC'){
+          if(seats)seats.textContent=`RAC • ${entry.racRemaining} places`;
+          if(label)label.textContent='Join RAC →';
+        }else if(entry.queue==='WAITLIST'){
+          if(seats)seats.textContent=`WL • ${entry.waitRemaining} places`;
+          if(label)label.textContent='Join Waiting List →';
+        }else if(entry.queue==='FULL'){
+          tile.disabled=true;if(seats)seats.textContent='FULL';
+          if(label)label.textContent='No more requests';
+        }
+      }
+    }
+  }
   const routeForm=$('searchForm');
   if(routeForm){
     let routeRequestSequence=0;
@@ -1477,14 +1592,39 @@
           if(helper)helper.textContent=[station.code,station.fullName||station.name].filter(Boolean).join(' · ');
         }
         closePopularStations();
-        // These variables and the renderer are supplied by the original
-        // app.js script; we do not replace that file or mutate any backend data.
+        // The back end now understands ordered intermediate station stops,
+        // segment-wise seat reuse, and RAC / waiting list queues.
         if(typeof renderResults!=='function'||typeof results==='undefined')
           throw Error('Train search renderer is unavailable. Please refresh the page.');
         if(typeof searchSequence!=='undefined')searchSequence++;
-        results=live.trains.filter(train=>train.active!==false &&
-          isTrainStation(train.from,from)&&isTrainStation(train.to,to))
-          .map(train=>({...train,from:fromName,to:toName,date:travelDate,quota}));
+        const searchURL='/api/route-search?'+new URLSearchParams({
+          from:fromName,to:toName,date:travelDate
+        }).toString();
+        const serviceResponse=await fetch(searchURL,{cache:'no-store',credentials:'same-origin'});
+        if(!serviceResponse.ok){
+          let detail='Unable to search station routes.';
+          try{detail=(await serviceResponse.json()).error||detail;}catch{}
+          throw Error(detail);
+        }
+        const routeData=await serviceResponse.json();
+        if(currentRequest!==routeRequestSequence)return;
+        const serviceList=Array.isArray(routeData.trains)?routeData.trains:[];
+        const nextRouteDetails=new Map(serviceList.map(service=>[service.id,service]));
+        results=serviceList.map(service=>{
+          const base=live.trains.find(train=>train.id===service.id);
+          if(!base)return null;
+          const availability={};
+          for(const [code,details] of Object.entries(service.classes||{})){
+            const open=Number(details.seats)||0;
+            availability[code]=open>0?open:(details.queue==='RAC'||details.queue==='WAITLIST'?1:0);
+          }
+          return {...base,from:service.from,to:service.to,
+            departure:service.departure,minutes:service.minutes,
+            date:travelDate,quota,availabilityError:false,
+            available:availability,routeStops:service.stops,
+            routeClassDetails:service.classes||{}};
+        }).filter(Boolean);
+        routeResultData=nextRouteDetails;
         const output=$('results');
         if(output)output.hidden=false;
         const heading=$('resultsTitle');
@@ -1494,25 +1634,10 @@
           const friendlyDate=typeof dateText==='function'?dateText(travelDate):travelDate;
           meta.textContent=`${friendlyDate} · ${quota==='DP'?'Duty Pass / Staff':'General'} · ${results.length} services · Choose your coach below`;
         }
-        const list=$('trainList');
-        if(list)list.innerHTML='<div class="availability-loading">Checking coach availability…</div>';
-        try{
-          const response=await fetch('/api/availability?date='+encodeURIComponent(travelDate),
-            {cache:'no-store',credentials:'same-origin'});
-          if(!response.ok)throw Error(`Availability server returned ${response.status}`);
-          const data=await response.json();
-          if(currentRequest!==routeRequestSequence)return;
-          const inventory=Array.isArray(data.trains)?data.trains:[];
-          results=results.map(train=>({...train,availabilityError:false,
-            available:inventory.find(item=>item.trainId===train.id)?.coaches||{}}));
-          if(typeof online!=='undefined')online=true;
-        }catch(error){
-          if(currentRequest!==routeRequestSequence)return;
-          results=results.map(train=>({...train,availabilityError:true}));
-          console.warn('Swift Rail availability:',error.message);
-        }
+        if(typeof online!=='undefined')online=true;
         if(currentRequest!==routeRequestSequence)return;
         renderResults();
+        decorateRouteCards();
         output?.scrollIntoView({behavior:'smooth',block:'start'});
       })().catch(error=>{
         if(currentRequest===routeRequestSequence){
@@ -1521,6 +1646,21 @@
         }
       });
     },true);
+  }
+
+  // Legacy sort and availability refreshes should retain route stop labels
+  // and RAC / Waiting List availability instead of reverting to 'Direct'.
+  const legacySort=$('sort');
+  if(legacySort)legacySort.addEventListener('change',()=>queueMicrotask(decorateRouteCards));
+  if(typeof window.refreshAvailability==='function'){
+    const previousAvailabilityRefresh=window.refreshAvailability;
+    window.refreshAvailability=async function(...args){
+      if(routeResultData.size&&$('results')?.hidden===false){
+        $('searchForm')?.requestSubmit();
+        return;
+      }
+      return previousAvailabilityRefresh.apply(this,args);
+    };
   }
 
   // Capture booking clicks before older app.js handlers. This eliminates the
@@ -1536,8 +1676,12 @@
         .then(async r=>{if(!r.ok)throw Error('Train list could not load.');return r.json();});
       const train=publicData.trains.find(t=>t.id===id);
       if(!train)throw Error('Train was updated. Please search again.');
+      const selectedRoute=routeResultData.get(id);
+      if(!selectedRoute)throw Error('Choose a route from Find a Train before booking.');
       await bookingWizard({
-        ...train,coach:coachButton.dataset.coach,
+        ...train,from:selectedRoute.from,to:selectedRoute.to,
+        departure:selectedRoute.departure,minutes:selectedRoute.minutes,
+        coach:coachButton.dataset.coach,
         date:$('date')?.value,quota:$('quota')?.value||'GN'
       });
     })().catch(err=>{
@@ -1555,6 +1699,30 @@
       const outcome=previous(ticket,fresh);
       if(ticket?.status!=='Confirmed'){
         $('download')?.remove();
+      }
+      if(ticket && ['RAC','Waitlisted'].includes(ticket.status)){
+        const label=ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:
+          `${ticket.waitlistType||'WL'}/${ticket.queueNumber||1}`;
+        const info=el('p',ticket.status==='RAC'
+          ? `${label} — shared sitting reservation only. A full berth requires promotion and staff assignment.`
+          : `${label} — no berth allocated. Wait for promotion; do not treat this as a confirmed boarding pass.`, 'sr-note');
+        $('modalContent')?.prepend(info);
+        const toolbar=document.querySelector('#modalContent .ticket-actions');
+        if(toolbar && !$('cancel')){
+          const cancel=btn('Cancel This Request',async()=>{
+            if(!confirm(`Cancel ${label} reservation ${ticket.pnr}?`))return;
+            const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/cancel`,{
+              method:'POST',credentials:'same-origin',
+              headers:{'Content-Type':'application/json','X-CSRF-Token':(await fetch('/api/me',{credentials:'same-origin'}).then(r=>r.json())).csrf},
+              body:'{}'
+            });
+            const result=await response.json();
+            if(!response.ok)throw Error(result.error||'Could not cancel this request.');
+            if(typeof window.loadTickets==='function')await window.loadTickets();
+            window.showTicket(result);
+          },'danger');
+          toolbar.append(cancel);
+        }
       }
       return outcome;
     };
