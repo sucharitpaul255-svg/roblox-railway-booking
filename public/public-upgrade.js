@@ -4,7 +4,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '10.0';
+  window.SWIFT_RAIL_UI_VERSION = '10.1-route-fix';
   document.documentElement.dataset.swiftRailUiVersion = '9';
 
   const $ = id => document.getElementById(id);
@@ -1372,8 +1372,10 @@
       item.append(el('strong',station.fullName||station.name),el('small',station.code||''));
       item.addEventListener('pointerdown',event=>event.preventDefault());
       item.addEventListener('click',()=>{
-        input.value=station.name;
+        input.value=station.name || station.fullName || station.code || '';
         input.dispatchEvent(new Event('input',{bubbles:true}));
+        const helper=$(input.id+'Code');
+        if(helper)helper.textContent=[station.code,station.fullName||station.name].filter(Boolean).join(' · ');
         closePopularStations();
         if(input.id==='from')$('to')?.focus();else input.blur();
       });
@@ -1404,6 +1406,122 @@
   },true);
   window.addEventListener('scroll',closePopularStations,true);
   window.addEventListener('resize',closePopularStations);
+
+  // Route search repair: the legacy app.js keeps its own station catalog from
+  // the time the page loaded. V10 station creation updates the live server, but
+  // does not refresh that old snapshot. The old validation consequently reports
+  // "Choose two different stations" for two new valid stations.
+  //
+  // Read the CURRENT catalog for each search and handle the request before the
+  // older submit handler. Keep the existing results renderer and booking flow.
+  const routeForm=$('searchForm');
+  if(routeForm){
+    let routeRequestSequence=0;
+    const normaliseStation=value=>String(value??'').trim().replace(/\s+/g,' ').toLocaleLowerCase('en');
+    const stationAliases=station=>[station.name,station.fullName,station.code]
+      .filter(Boolean).map(normaliseStation);
+    const matchStation=(stations,entry)=>{
+      const input=normaliseStation(entry);
+      if(!input)return null;
+      const direct=stations.filter(st=>stationAliases(st).includes(input));
+      if(direct.length===1)return direct[0];
+      if(direct.length>1)return null;
+      // Friendly support for a UNIQUE typed station-name prefix (3+ chars).
+      if(input.length<3)return null;
+      const prefix=stations.filter(st=>
+        [st.name,st.fullName].filter(Boolean).some(name=>normaliseStation(name).startsWith(input)));
+      return prefix.length===1 ? prefix[0] : null;
+    };
+    const sameStation=(a,b)=>{
+      const codeA=normaliseStation(a.code),codeB=normaliseStation(b.code);
+      if(codeA&&codeB)return codeA===codeB;
+      return normaliseStation(a.name||a.fullName)===normaliseStation(b.name||b.fullName);
+    };
+    const isTrainStation=(trainValue,station)=>stationAliases(station).includes(normaliseStation(trainValue));
+    const showRouteError=message=>{
+      const toastTarget=$('toast');
+      if(toastTarget){
+        toastTarget.textContent=message;
+        toastTarget.classList.add('show');
+      }else alert(message);
+    };
+    routeForm.addEventListener('submit',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      const currentRequest=++routeRequestSequence;
+      const rawFrom=$('from')?.value||'';
+      const rawTo=$('to')?.value||'';
+      const travelDate=$('date')?.value||'';
+      const quota=$('quota')?.value||'GN';
+      void (async()=>{
+        if(!$('date')?.checkValidity()){
+          $('date')?.reportValidity();return;
+        }
+        const response=await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'});
+        if(!response.ok)throw Error(`Could not load saved stations (HTTP ${response.status}).`);
+        const live=await response.json();
+        if(!Array.isArray(live.stations)||!Array.isArray(live.trains))
+          throw Error('Station catalog response is incomplete. Please reload the page.');
+        const from=matchStation(live.stations,rawFrom);
+        const to=matchStation(live.stations,rawTo);
+        if(!from||!to)throw Error('Choose valid departure and arrival stations from Popular Stations.');
+        if(sameStation(from,to))throw Error('Departure and arrival stations must be different.');
+        if(currentRequest!==routeRequestSequence)return;
+        const fromName=from.name||from.fullName||from.code;
+        const toName=to.name||to.fullName||to.code;
+        $('from').value=fromName;
+        $('to').value=toName;
+        for(const [field,station] of [['from',from],['to',to]]){
+          const helper=$(field+'Code');
+          if(helper)helper.textContent=[station.code,station.fullName||station.name].filter(Boolean).join(' · ');
+        }
+        closePopularStations();
+        // These variables and the renderer are supplied by the original
+        // app.js script; we do not replace that file or mutate any backend data.
+        if(typeof renderResults!=='function'||typeof results==='undefined')
+          throw Error('Train search renderer is unavailable. Please refresh the page.');
+        if(typeof searchSequence!=='undefined')searchSequence++;
+        results=live.trains.filter(train=>train.active!==false &&
+          isTrainStation(train.from,from)&&isTrainStation(train.to,to))
+          .map(train=>({...train,from:fromName,to:toName,date:travelDate,quota}));
+        const output=$('results');
+        if(output)output.hidden=false;
+        const heading=$('resultsTitle');
+        if(heading)heading.textContent=fromName+' → '+toName;
+        const meta=$('resultsMeta');
+        if(meta){
+          const friendlyDate=typeof dateText==='function'?dateText(travelDate):travelDate;
+          meta.textContent=`${friendlyDate} · ${quota==='DP'?'Duty Pass / Staff':'General'} · ${results.length} services · Choose your coach below`;
+        }
+        const list=$('trainList');
+        if(list)list.innerHTML='<div class="availability-loading">Checking coach availability…</div>';
+        try{
+          const response=await fetch('/api/availability?date='+encodeURIComponent(travelDate),
+            {cache:'no-store',credentials:'same-origin'});
+          if(!response.ok)throw Error(`Availability server returned ${response.status}`);
+          const data=await response.json();
+          if(currentRequest!==routeRequestSequence)return;
+          const inventory=Array.isArray(data.trains)?data.trains:[];
+          results=results.map(train=>({...train,availabilityError:false,
+            available:inventory.find(item=>item.trainId===train.id)?.coaches||{}}));
+          if(typeof online!=='undefined')online=true;
+        }catch(error){
+          if(currentRequest!==routeRequestSequence)return;
+          results=results.map(train=>({...train,availabilityError:true}));
+          console.warn('Swift Rail availability:',error.message);
+        }
+        if(currentRequest!==routeRequestSequence)return;
+        renderResults();
+        output?.scrollIntoView({behavior:'smooth',block:'start'});
+      })().catch(error=>{
+        if(currentRequest===routeRequestSequence){
+          console.warn('Swift Rail route search:',error);
+          showRouteError(error.message);
+        }
+      });
+    },true);
+  }
 
   // Capture booking clicks before older app.js handlers. This eliminates the
   // old "Request virtual ticket" dialog without requiring a third-file edit.
