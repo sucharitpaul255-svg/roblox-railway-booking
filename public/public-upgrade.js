@@ -4,8 +4,8 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '11.0-route-rac-wl';
-  document.documentElement.dataset.swiftRailUiVersion = '9';
+  window.SWIFT_RAIL_UI_VERSION = '11.1-stops-rac-wl';
+  document.documentElement.dataset.swiftRailUiVersion = '11.1';
 
   const $ = id => document.getElementById(id);
   const el = (tag, text, cls = '') => {
@@ -173,6 +173,16 @@
     :root[data-theme='dark'] .sr-popular-panel {background:#182941;color:#ebf4ff;border-color:#355274;}
     :root[data-theme='dark'] .sr-popular-choice {color:#edf6ff;}
     :root[data-theme='dark'] .sr-popular-choice:hover {background:#254563;}
+  `;
+  css.textContent += `
+    #sr-panel .sr-route-section { margin:19px 0 24px; padding:19px; border:2px solid #e7a76e; border-radius:15px; background:linear-gradient(120deg,#fff8ef,#fff1e0); box-shadow:0 5px 18px #a4571e13; }
+    #sr-panel .sr-route-section h3 { margin:0 0 8px; font-size:20px; color:#153965; }
+    #sr-panel .sr-route-summary { display:block; padding:10px 12px; border-radius:9px; color:#143c68; background:#e6f0ff; font-weight:700; font-size:13px; margin:12px 0; overflow-wrap:anywhere; }
+    #sr-panel .sr-route-section .sr-stop-rows { display:grid; gap:10px; }
+    #sr-panel .sr-route-section .sr-card { background:#fffaf4; }
+    #sr-panel .sr-route-section .sr-add-stop { border-color:#153965; background:#153965; color:#fff; padding:12px 17px; font-size:14px; }
+    #sr-panel .sr-route-version { color:#687991; font:600 11px system-ui; margin:3px 0 12px; }
+    @media(prefers-color-scheme:dark){#sr-panel .sr-route-section{background:#27334a;border-color:#f48d43;}#sr-panel .sr-route-section h3{color:#ffb874;}#sr-panel .sr-route-summary{background:#233d5d;color:#fff;}#sr-panel .sr-route-section .sr-card{background:#34435c;color:#fff}}
   `;
   document.head.append(css);
 
@@ -538,6 +548,7 @@
       capacity:72,classes:['SL'],active:true
     };
     const out=page(index<0?'Add Train':'Edit Train');
+    out.append(el('p','Train Editor V11.1 • Stop Stations / RAC / WL', 'sr-route-version'));
     const form=el('form');
     const id=field('Train Number',initial.id);
     const name=field('Train Name',initial.name);
@@ -557,10 +568,16 @@
 
     // Ordered intermediate station editor. Station choices always come from
     // the existing station catalog, excluding the train's endpoints.
-    form.append(el('h3','Intermediate Stops • In Route Order'));
-    form.append(el('p','Select stations that the train stops at between departure and arrival. Set a scheduled arrival and departure time for each stop. The list order is the travel order.','sr-note'));
+    const routeSection=el('section',undefined,'sr-route-section');
+    routeSection.id='sr-route-section';
+    routeSection.append(el('h3','Stop Stations • Train Route'));
+    routeSection.append(el('p','Select intermediate stations from your saved station list. The departure and arrival stations are excluded automatically. Arrange stops in travel order, and set arrival/departure times.','sr-note'));
+    const routeSummary=el('div',undefined,'sr-route-summary');
+    routeSummary.setAttribute('aria-live','polite');
+    routeSection.append(routeSummary);
     const stopRows=el('div',undefined,'sr-stop-rows');
-    form.append(stopRows);
+    routeSection.append(stopRows);
+    form.append(routeSection);
     const existingStops=trainStopPlans[initial.id]||[];
     const stopValues=()=>Array.from(stopRows.querySelectorAll('[data-stop-row]')).map(row=>({
       code:row.querySelector('[data-stop-station]')?.value||'',
@@ -569,7 +586,11 @@
     }));
     const repaintStopRows=values=>{
       stopRows.replaceChildren();
-      const allowed=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name));
+      const savedStations=catalog.stations||[];
+      const readable=code=>savedStations.find(st=>st.code===code)?.name||code;
+      const countLabel=values.length===0?'Direct (0 stops)':values.length===1?'1 stop':`${values.length} stops`;
+      routeSummary.textContent=`Route: ${from.input.value||'Departure'} → ${values.map(v=>readable(v.code)).join(' → ')}${values.length?' → ':''}${to.input.value||'Arrival'} • ${countLabel}`;
+      const allowed=savedStations.filter(st=>![from.input.value,to.input.value].includes(st.name));
       values.forEach((value,i)=>{
         const item=el('div',undefined,'sr-card');item.dataset.stopRow=String(i);
         const title=el('strong',`Stop ${i+1}`);
@@ -594,15 +615,25 @@
       const used=new Set(values.map(x=>x.code));
       const options=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name)&&!used.has(st.code));
       if(!options.length)throw Error('Add another eligible station in Stations first.');
-      values.push({code:options[0].code,arrival:departure.input.value,departure:departure.input.value});
+      const minutesOf=value=>{const parts=String(value||'').split(':').map(Number);return Number.isFinite(parts[0])&&Number.isFinite(parts[1])?parts[0]*60+parts[1]:NaN;};
+      const start=minutesOf(departure.input.value),end=minutesOf(arrival.input.value);
+      const duration=(end-start+1440)%1440;
+      if(!Number.isFinite(duration)||duration<3)throw Error('Set valid departure/arrival times at least 3 minutes apart before adding a stop.');
+      const prior=values.length?(minutesOf(values.at(-1).departure)-start+1440)%1440:0;
+      const remaining=duration-prior;
+      if(remaining<3)throw Error('Not enough travel time for another stop. Adjust stop or train arrival times.');
+      const arrive=prior+Math.floor(remaining/2),leave=arrive+1;
+      const timeOf=offset=>{const total=(start+offset)%1440;return `${String(Math.floor(total/60)).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;};
+      values.push({code:options[0].code,arrival:timeOf(arrive),departure:timeOf(leave)});
       repaintStopRows(values);
-    });
-    form.append(stopRowButton);
+    },'sr-add-stop');
+    stopRowButton.id='sr-add-stop';
+    routeSection.append(stopRowButton);
     from.input.addEventListener('change',()=>repaintStopRows(stopValues()));
     to.input.addEventListener('change',()=>repaintStopRows(stopValues()));
     repaintStopRows(existingStops);
 
-    form.append(el('h3','RAC & Waiting List Limits'));
+    form.append(el('h3','RAC & WL Limits'));
     form.append(el('p','After the configured train-wide booking limit is reached, eligible sleeper/berth classes use RAC (shared sitting) before Waiting List. Other classes enter Waiting List directly. These are Swift Rail simulation limits, not Indian Railways PRS quotas.','sr-note'));
     const configuredQueue=trainQueueLimits[initial.id]||{};
     const racSlots=field('Maximum RAC requests per class / overlapping route',configuredQueue.racSlots??6,'number');
@@ -643,7 +674,7 @@
     form.append(composition);
     previewCount();
     form.append(el('p','Coach IDs and berth types are generated automatically. For coach-specific deviations or unusual tourist rakes, check the actual rake chart before using the preset.','sr-note'));
-    const save=el('button','Save Train & Coach Composition','primary');save.type='submit';
+    const save=el('button','Save Train, Stops & Coaches','primary');save.type='submit';
     form.append(row(save,btn('Back',()=>changeTab('trains'))));
     form.addEventListener('submit',async event=>{
       event.preventDefault();if(save.disabled)return;save.disabled=true;
@@ -894,7 +925,8 @@
     if(!list.length) {out.append(el('p','No bookings found.','sr-note'));return;}
     for(const b of list) {
       const card=el('div',undefined,'sr-card');
-      card.append(el('strong',`${b.pnr} • ${b.passenger} • ${b.status}`),el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
+      const displayStatus=b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status;
+      card.append(el('strong',`${b.pnr} • ${b.passenger} • ${displayStatus}`),el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
       if(b.status==='Pending') card.append(row(btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),btn('Reject',()=>rejectBooking(b.pnr),'danger')));
       if(b.status==='Confirmed') card.append(el('p',`Coach ${b.coachNumber||1}, Seat ${b.seat}`,'sr-note'));
       out.append(card);
@@ -1331,7 +1363,7 @@
           if(typeof window.showTicket==='function'){
             window.showTicket(ticket,true);
           }else{
-            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`${ticket.waitlistType||'WL'}/${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
           }
         }catch(err){
           if(/captcha/i.test(err.message)){await captchaStep(true);message(err);}
@@ -1702,7 +1734,7 @@
       }
       if(ticket && ['RAC','Waitlisted'].includes(ticket.status)){
         const label=ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:
-          `${ticket.waitlistType||'WL'}/${ticket.queueNumber||1}`;
+          `WL ${ticket.queueNumber||1}`;
         const info=el('p',ticket.status==='RAC'
           ? `${label} — shared sitting reservation only. A full berth requires promotion and staff assignment.`
           : `${label} — no berth allocated. Wait for promotion; do not treat this as a confirmed boarding pass.`, 'sr-note');
