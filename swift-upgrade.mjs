@@ -162,12 +162,119 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
     return null;
   }
-  async function pdf(res,b){const {default:PDFDocument}=await import('pdfkit');const doc=new PDFDocument({size:'A4',margin:0,info:{Title:`Swift Rail ${b.pnr}`}});doc.on('error',e=>{console.warn('PDF:',e.message);if(!res.destroyed)res.destroy(e);});res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="SwiftRail-${b.pnr}.pdf"`,'Cache-Control':'no-store'});doc.pipe(res);
-    const dark='#14335e',accent='#ed6f2e';doc.rect(0,0,595,206).fill(dark);doc.rect(0,0,595,9).fill(accent);doc.fillColor('white').font('Helvetica-Bold').fontSize(34).text('SWIFT RAIL',40,43);doc.font('Helvetica').fontSize(11).fillColor('#bfdafa').text('VIRTUAL RAILWAY RESERVATION',43,95);doc.roundedRect(35,126,525,59,12).fill('#224b82');doc.fillColor('white').font('Helvetica-Bold').fontSize(19).text(b.pnr,53,143);doc.fontSize(11).fillColor('#ffd28a').text(b.status.toUpperCase(),412,150,{width:115,align:'right'});
-    doc.roundedRect(34,229,527,451,12).fill('#f4f8ff');doc.fillColor(dark).fontSize(18).text('JOURNEY DETAILS',55,253);doc.moveTo(55,287).lineTo(535,287).strokeColor('#cad7e5').stroke();doc.fontSize(19).text(clean(b.from),56,305,{width:205});doc.fillColor(accent).text('>',272,305,{width:30});doc.fillColor(dark).text(clean(b.to),331,305,{width:206,align:'right'});
-    const data=[['Passenger',b.passenger],['Train',`${b.trainId} • ${b.trainName}`],['Journey date',b.date],['Departure',b.departure],['Class',b.coach],['Coach ID',b.status==='Confirmed'?(b.coachId||`Coach ${b.coachNumber||1}`):'Awaiting approval'],['Seat / Berth',b.status==='Confirmed'?`${b.seat} • ${b.berthType||'Assigned'}`:'Not yet assigned']];let y=372;for(const [k,v]of data){doc.font('Helvetica-Bold').fontSize(10).fillColor('#72829a').text(k.toUpperCase(),57,y,{width:160});doc.font('Helvetica').fontSize(12).fillColor(dark).text(clean(v),226,y-1,{width:299,ellipsis:true,height:27});y+=39;}
-    doc.roundedRect(43,701,510,56,10).fill('#fff0e1');doc.font('Helvetica-Bold').fontSize(12).fillColor(dark).text(b.status==='Confirmed'?'CONFIRMED VIRTUAL TICKET':'STAFF ALLOCATION REQUIRED',60,721);doc.font('Helvetica').fontSize(9).fillColor('#657a92').text('Roblox roleplay only • Not valid on real Indian Railways • No payment',44,788,{width:508,align:'center'});doc.end();
+  async function pdf(res, b) {
+    const {default:PDFDocument} = await import('pdfkit');
+    const doc = new PDFDocument({
+      size: 'A4', margin: 0,
+      info: {Title:`Swift Rail • ${b.pnr}`, Author:'Swift Rail', Subject:'Confirmed virtual roleplay ticket'}
+    });
+    doc.on('error', e => {
+      console.warn('Swift Rail PDF generation:',e.message);
+      if (!res.destroyed) res.destroy(e);
+    });
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="SwiftRail-${b.pnr}.pdf"`,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    doc.pipe(res);
+    const N='#132D50', N2='#24496F', O='#EF762E', INK='#172F4B', LIGHT='#F3F7FC',
+      BORDER='#DDE6F0', MUTED='#60738C', GREEN='#137A57', WHITE='#FFFFFF';
+    const text = v => String(v ?? 'Not supplied').replace(/[\x00-\x1F\x7F]/g,' ').slice(0,110);
+    const top = (label,x,y,w=225) => doc.font('Helvetica-Bold').fontSize(8.3).fillColor(MUTED).text(label.toUpperCase(),x,y,{width:w,ellipsis:true});
+    const value = (v,x,y,w=225,size=12) => doc.font('Helvetica-Bold').fontSize(size).fillColor(INK).text(text(v),x,y,{width:w,height:25,ellipsis:true});
+    const pair = (label,val,x,y,w=225) => {top(label,x,y,w);value(val,x,y+14,w);};
+    const two = (label,val,x,y,w=220) => {top(label,x,y,w);value(val,x,y+14,w,11);};
+    const rounded = (x,y,w,h,color,r=13) => doc.roundedRect(x,y,w,h,r).fill(color);
+    const separator = (y,x=52,w=490) => doc.moveTo(x,y).lineTo(x+w,y).lineWidth(.8).strokeColor(BORDER).stroke();
+    const minuteCount = Number(b.minutes)||0;
+    const [h,m] = String(b.departure||'00:00').split(':').map(Number);
+    const arrivalTotal = (h*60+m+minuteCount);
+    const arrivalTime = Number.isFinite(arrivalTotal)
+      ? String(Math.floor(arrivalTotal/60)%24).padStart(2,'0')+':'+String(arrivalTotal%60).padStart(2,'0')
+      : '—';
+    const arrivedNextDay = arrivalTotal>=1440;
+    const ageDescription = Number.isInteger(Number(b.age)) && Number(b.age)>0 ? `${b.age} years` : 'Not recorded';
+    const citizenship = b.citizenship==='Other'
+      ? (b.countryName ? `Other • ${b.countryName}` : 'Other')
+      : (b.citizenship||'Not provided');
+    const berth = b.status==='Confirmed'
+      ? `${b.seat}  •  ${b.berthType || 'Assigned seat'}` : 'Not allocated';
+    const quota = ({GN:'General',TQ:'Tatkal',DP:'Staff / Duty Pass'})[b.quota]||b.quota||'General';
+    const coachId = b.coachId || (b.coachNumber ? `Coach ${b.coachNumber}` : 'Unassigned');
+    const payMethod = b.demoCardBrand ? `${text(b.demoCardBrand)} demo card` : 'Virtual card simulation';
+    const trainLabel = `${text(b.trainId)}  •  ${text(b.trainName)}`;
+
+    // FULL BLEED BRAND HEADER.
+    doc.rect(0,0,595.28,175).fill(N);
+    doc.rect(0,0,595.28,8).fill(O);
+    doc.circle(570,10,115).fill('#1B3C65');
+    doc.circle(555,28,64).fill('#254A71');
+    doc.font('Helvetica-Bold').fontSize(31).fillColor(WHITE).text('SWIFT RAIL',36,37);
+    doc.font('Helvetica').fontSize(9).fillColor('#B9D1EC')
+      .text('VIRTUAL RAILWAY  /  CONFIRMED BOARDING PASS',39,82,{characterSpacing:1});
+    doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#A8C8E6')
+      .text('RESERVATION NUMBER',40,121);
+    rounded(35,136,525,29,N2,8);
+    doc.font('Helvetica-Bold').fontSize(16).fillColor(WHITE).text(text(b.pnr),49,141);
+    doc.font('Helvetica-Bold').fontSize(9).fillColor('#A5F5CF')
+      .text('CONFIRMED',429,145,{width:113,align:'right'});
+
+    // ROUTE CARD — both timings, no wasted vertical area.
+    rounded(34,188,527,120,LIGHT);
+    top('YOUR JOURNEY',53,201,200);
+    doc.font('Helvetica-Bold').fontSize(20).fillColor(N).text(text(b.from),52,224,{width:192,ellipsis:true,height:27});
+    doc.font('Helvetica-Bold').fontSize(20).fillColor(O).text('>',270,226,{width:45,align:'center'});
+    doc.font('Helvetica-Bold').fontSize(20).fillColor(N).text(text(b.to),343,224,{width:191,align:'right',ellipsis:true,height:27});
+    doc.font('Helvetica-Bold').fontSize(14).fillColor(N2).text(text(b.departure),53,266);
+    doc.font('Helvetica-Bold').fontSize(14).fillColor(N2).text(arrivalTime+(arrivedNextDay?' +1 day':''),341,266,{width:193,align:'right'});
+    doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text('DEPARTURE',54,287);
+    doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text('ARRIVAL',341,287,{width:193,align:'right'});
+
+    // TRAIN STRIP.
+    rounded(34,318,527,66,'#E8F0FA');
+    top('TRAIN NUMBER / SERVICE',53,332,306);
+    value(trainLabel,53,346,305,13);
+    top('JOURNEY DATE',394,332,145);
+    value(text(b.date),394,346,145,12);
+
+    // PASSENGER DETAILS — all information entered in booking flow.
+    rounded(34,395,527,187,LIGHT);
+    doc.font('Helvetica-Bold').fontSize(13).fillColor(N).text('PASSENGER DETAILS',52,407);
+    separator(432);
+    pair('Passenger display name',b.passenger,53,442,235);
+    pair('Age / Gender',`${ageDescription}  •  ${b.gender||'Not recorded'}`,310,442,229);
+    pair('Roblox username',b.robloxUsername,53,485,235);
+    pair('Citizenship / country',citizenship,310,485,229);
+    pair('Discord username',b.discordUsername?`@${b.discordUsername}`:'Not provided',53,528,235);
+    pair('Requested berth / seat',b.preference||'No preference',310,528,229);
+
+    // COACH / SEAT ALLOCATION.
+    rounded(34,592,527,99,'#EBF8F4');
+    doc.font('Helvetica-Bold').fontSize(13).fillColor(GREEN).text('CONFIRMED SEAT ALLOCATION',52,603);
+    separator(624);
+    two('Coach / Class',`${coachId}  •  ${b.coach}`,53,636,205);
+    two('Seat / Berth',berth,265,636,260);
+    doc.font('Helvetica').fontSize(8).fillColor('#4C7E70')
+      .text(`Quota: ${quota}     |     Booking limit: ${limit(b.trainId)} passengers per journey date`,53,670,{width:479});
+
+    // FICTITIOUS PAYMENT / PROCESSING RECEIPT.
+    rounded(34,703,527,77,'#FFF1E3');
+    doc.font('Helvetica-Bold').fontSize(12).fillColor('#A84D12')
+      .text('VIRTUAL CHECKOUT RECEIPT',53,714);
+    doc.font('Helvetica').fontSize(9).fillColor(INK).text('Method',53,736);
+    doc.font('Helvetica-Bold').fontSize(10).fillColor(N).text(payMethod,53,750,{width:277,ellipsis:true});
+    doc.font('Helvetica').fontSize(9).fillColor(INK).text('SIMULATED TOTAL',372,736,{width:166,align:'right'});
+    doc.font('Helvetica-Bold').fontSize(14).fillColor('#A84D12').text('INR 0.00',362,750,{width:176,align:'right'});
+
+    doc.font('Helvetica').fontSize(8.3).fillColor(MUTED)
+      .text('SWIFT RAIL  •  ROBLOX ROLEPLAY ONLY  •  NOT VALID FOR REAL TRAIN TRAVEL',36,792,{width:524,align:'center'});
+    doc.font('Helvetica-Bold').fontSize(7.4).fillColor('#8796A6')
+      .text('No actual payment or financial details were collected.',36,809,{width:524,align:'center'});
+    doc.end();
   }
+
   function duration(dep,arr){if(!clock(dep)||!clock(arr))fail(400,'Use 24-hour HH:MM times.');const [h1,m1]=dep.split(':').map(Number),[h2,m2]=arr.split(':').map(Number);let n=h2*60+m2-h1*60-m1;if(n<=0)n+=1440;return n;}
   function validatePlan(input){
     if(!Array.isArray(input)||input.length>14)fail(400,'Invalid coach plan.');const out=[];let total=0;const ids=new Set();
@@ -255,7 +362,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
       if (!integer(data.age,1,120)) fail(400,'Enter a valid passenger age (1–120).');
       if (!['Male','Female','Other','Prefer not to say'].includes(data.gender)) fail(400,'Choose a valid gender option.');
-      if (!['Indian','Other','Prefer not to say'].includes(data.citizenship)) fail(400,'Choose a citizenship option.');
+      if (!['Indian','Other'].includes(data.citizenship)) fail(400,'Select Indian or Other citizenship.');
+      const countryName = String(data.countryName || '').trim();
+      if (data.citizenship === 'Other' && !/^[\p{L}\p{M} .'-]{2,60}$/u.test(countryName))
+        fail(400, 'Enter your country name (2–60 letters).');
+      const demoCardBrand = String(data.demoCardBrand || 'Swift Demo Card').trim();
+      if (!['Swift Demo Card','Velo','RupeRail','MasterTrack'].includes(demoCardBrand))
+        fail(400, 'Invalid fictional card design.');
       if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
 
       if(data.quota==='DP'){
@@ -270,7 +383,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if (!demoPayment) fail(409,'Demo payment verification expired or already used. Restart the booking flow.');
         if(count(t.id,data.date)>=limit(t.id))fail(409,'This train has reached its total booking limit for the date.');
         if(available(t,data.date,data.coach)<1)fail(409,'No available seats in this class.');
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),age:Number(data.age),gender:data.gender,citizenship:data.citizenship,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,minutes:t.minutes,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),age:Number(data.age),gender:data.gender,citizenship:data.citizenship,countryName:data.citizenship==='Other'?countryName:'India',demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:'Pending',createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,'Pending',JSON.stringify(b));
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         db.exec('COMMIT');
