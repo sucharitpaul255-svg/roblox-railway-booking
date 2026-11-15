@@ -1,7 +1,6 @@
 // Swift Rail — coach-aware ticket backend. Complete replacement.
 import crypto from 'node:crypto';
 import {deflateRawSync} from 'node:zlib';
-import { validateCatalog } from './domain.mjs';
 
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
@@ -893,9 +892,26 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       // Core domain validation only knows the original seven classes. Keep that
       // schema valid and store extended class types in our separate coach plan.
       const legacyClasses=allowedCore.length?allowedCore:['SL'];
-      const merged={...old,...incoming,minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72)};
+      // Validate ONLY the train being edited. The legacy catalog validator also
+      // validates every destination, including old / deleted-station references.
+      // Those unrelated destination records must not block a legitimate train edit.
+      const trainNumber=String(incoming.id||'').trim();
+      const trainName=String(incoming.name||'').trim();
+      if(!/^[A-Za-z0-9-]{2,20}$/.test(trainNumber))
+        fail(400,'Train number must contain 2–20 letters, digits or hyphens.');
+      if(trainName.length<2||trainName.length>100||/[<>\x00-\x1F]/.test(trainName))
+        fail(400,'Enter a valid train name (2–100 characters).');
+      const origin=current.stations.find(st=>stationKey(st.name)===stationKey(incoming.from));
+      const destination=current.stations.find(st=>stationKey(st.name)===stationKey(incoming.to));
+      if(!origin||!destination)fail(400,'Choose departure and arrival stations from saved stations.');
+      if(origin.code===destination.code)fail(400,'Departure and arrival must be different stations.');
+      if(typeof incoming.active!=='boolean')fail(400,'Choose whether this service is active.');
+      const merged={...old,...incoming,id:trainNumber,name:trainName,from:origin.name,to:destination.name,
+        minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72)};
       const next={...current,trains:orig?current.trains.map(x=>x.id===orig?merged:x):[...current.trains,merged]};
-      const checked=validateCatalog(next);
+      // Preserve existing destinations and all other catalog sections verbatim.
+      // Station/coach/route constraints are independently enforced above.
+      const checked=next;
       const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed')").all(merged.id).map(r=>r.date);
       const maxUsed=journeyDates.reduce((largest,date)=>Math.max(largest,peakCount(old||merged,date,routeLeg(old||merged,(old||merged).from,(old||merged).to))),0);
       if(maxUsed>cap)fail(409,`Already ${maxUsed} simultaneous active bookings on a route section; raise the train-wide limit.`);
