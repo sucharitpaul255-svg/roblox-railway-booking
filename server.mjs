@@ -174,50 +174,55 @@ async function sessionFor(req) {
   return s;
 }
 
+// V13.1: verify membership using the running bot rather than the user's
+// OAuth member scope. Existing sessions keep their identity; roles are still
+// checked against Discord on the server on every privileged request.
 async function permissions(s) {
-  const [member, roles, guild] = await Promise.all([
-    discord(
-      `/users/@me/guilds/${env.DISCORD_GUILD_ID}/member`,
-      s.token
-    ),
-    discord(
-      `/guilds/${env.DISCORD_GUILD_ID}/roles`,
-      env.DISCORD_BOT_TOKEN,
-      true
-    ),
-    discord(
-      `/guilds/${env.DISCORD_GUILD_ID}`,
-      env.DISCORD_BOT_TOKEN,
-      true
-    )
-  ]);
+  const guildId = String(env.DISCORD_GUILD_ID || '');
+  const userId = String(s.user.id || '');
+  if (!/^\d{16,22}$/.test(guildId) || !/^\d{16,22}$/.test(userId)) {
+    fail(503, 'Discord guild configuration is invalid.');
+  }
 
-  member.guild_id = env.DISCORD_GUILD_ID;
-
-  const admin = isAdmin(
-    member,
-    roles,
-    guild.owner_id,
-    s.user.id
+  const member = await discord(
+    `/guilds/${guildId}/members/${userId}`,
+    env.DISCORD_BOT_TOKEN,
+    true
   );
 
-  // The optional role grants access to every Admin Portal endpoint, not
-  // merely permission to see the portal button. Server-side checks are mandatory.
-  // Empty or invalid IDs never grant access; server owner/admins stay authorized.
+  if (member.user?.id && String(member.user.id) !== userId) {
+    fail(403, 'Discord member identity mismatch.');
+  }
+
+  const memberRoles = Array.isArray(member.roles) ? member.roles : [];
   const portalRoleId = String(env.ADMIN_PORTAL_ROLE_ID || '').trim();
   const portalRoleGranted = /^\d{16,22}$/.test(portalRoleId) &&
-    Array.isArray(member.roles) && member.roles.includes(portalRoleId);
-  const portalAdmin = admin || portalRoleGranted;
+    memberRoles.includes(portalRoleId);
 
+  // A verified matching role needs no additional Guild/Role API requests.
+  if (portalRoleGranted) return { admin: true, staff: true };
+
+  const guild = await discord(
+    `/guilds/${guildId}`,
+    env.DISCORD_BOT_TOKEN,
+    true
+  );
+  const roles = Array.isArray(guild.roles)
+    ? guild.roles
+    : await discord(
+        `/guilds/${guildId}/roles`,
+        env.DISCORD_BOT_TOKEN,
+        true
+      );
+
+  const nativeAdmin = isAdmin(member, roles, guild.owner_id, userId);
+  const staffRoleId = String(env.DISCORD_STAFF_ROLE_ID || '').trim();
   return {
-    admin: portalAdmin,
-    staff:
-      portalAdmin ||
-      (
-        !!env.DISCORD_STAFF_ROLE_ID &&
-        Array.isArray(member.roles) &&
-        member.roles.includes(env.DISCORD_STAFF_ROLE_ID)
-      )
+    admin: nativeAdmin,
+    staff: nativeAdmin || (
+      /^\d{16,22}$/.test(staffRoleId) &&
+      memberRoles.includes(staffRoleId)
+    )
   };
 }
 
