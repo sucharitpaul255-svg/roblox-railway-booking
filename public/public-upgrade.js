@@ -5,6 +5,7 @@
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
   window.SWIFT_RAIL_UI_VERSION = '13.0-auto-rac-wl-duplicate-protection';
+  window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.6';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
   const $ = id => document.getElementById(id);
@@ -194,6 +195,7 @@
   let trainStopPlans = {};
   let trainQueueLimits = {};
   let trainDates = {};
+  let trainSignatures = {};
   let routeResultData = new Map();
   let activeTab = 'overview';
   let version = 0;
@@ -254,18 +256,17 @@
     return result;
   }
   async function refreshCatalog() {
-    const [nextCatalog, nextLimits, types, plans, stopPlans, dateSettings] = await Promise.all([
-      api('/api/admin/catalog'),api('/api/admin/train-limits'),
-      api('/api/coach-types'),api('/api/admin/coach-plans'),
-      api('/api/admin/train-stops'),api('/api/admin/train-dates')
+    const [state, types] = await Promise.all([
+      api('/api/admin/train-editor-state'),api('/api/coach-types')
     ]);
-    catalog = nextCatalog;
-    limits = nextLimits.limits || {};
+    catalog = state.catalog;
+    limits = state.limits || {};
+    trainSignatures = state.signatures || {};
     coachTypes = types.types || {};
-    coachPlans = plans.plans || {};
-    trainStopPlans = stopPlans.plans || {};
+    coachPlans = state.plans || {};
+    trainStopPlans = state.stops || {};
     trainQueueLimits = {};
-    trainDates = dateSettings.dates || {};
+    trainDates = state.dates || {};
   }
   const stations = () => (catalog.stations || []).map(s => ({ value:s.name, label:`${s.fullName||s.name} (${s.code})` }));
   const coachNames = {
@@ -378,6 +379,7 @@
     ));
     out.append(el('p',`${items.length} entries`,'sr-note'));
     items.forEach((item,index) => {
+      const itemSignature=kind==='trains'?trainSignatures[item.id]:undefined;
       const card = el('div',undefined,'sr-card');
       card.append(el('strong',item.name||item.title||item.question||item.id||'Item'));
       if (kind === 'trains') card.append(el('p',`${item.id} • ${item.from} → ${item.to} • ${item.departure}–${clock(item.departure,item.minutes)} • Max ${limits[item.id] ?? 10} bookings per date`,'sr-note'));
@@ -390,6 +392,10 @@
             await api('/api/admin/station','DELETE',{revision:catalog.revision,code:item.code});
           }else if(kind==='destinations'){
             await api('/api/admin/destination','DELETE',{revision:catalog.revision,index});
+          }else if(kind==='trains'){
+            const signature=itemSignature;
+            if(!signature)throw Error('The train list is out of date. Reload Admin Portal before removing this train.');
+            await api('/api/admin/train','DELETE',{id:item.id,revision:catalog.revision,expectedSignature:signature});
           }else{
             const next=await api('/api/admin/catalog');
             next[kind].splice(index,1);
@@ -544,6 +550,9 @@
   }
   function trainEditor(index) {
     const existing = index < 0 ? null : catalog.trains[index];
+    // Lock token belongs to THIS editor session: background refreshes cannot
+    // accidentally allow the editor to overwrite another admin's train edits.
+    const editorSignature=existing?trainSignatures[existing.id]:'';
     const initial = existing || {
       id:'', name:'', from:catalog.stations?.[0]?.name||'',
       to:catalog.stations?.[1]?.name||'',departure:'09:00',minutes:120,
@@ -555,7 +564,8 @@
     const id=field('Train Number',initial.id);
     const name=field('Train Name',initial.name);
     id.input.required=true;name.input.required=true;
-    if(existing)id.input.readOnly=true;
+    // Editing the number is supported: backend migrates PNR links and schedule atomically.
+    id.input.maxLength=20;
     const from=selectField('Departure Station',stations(),initial.from);
     const to=selectField('Arrival Station',stations(),initial.to);
     const departure=field('Departure Time',initial.departure,'time');
@@ -687,7 +697,7 @@
         if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
         if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
         const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true'};
-        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,coachPlan:plan,stops:stopValues()});
+        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,expectedSignature:editorSignature,coachPlan:plan,stops:stopValues()});
         await refreshCatalog();
         collection('trains');
       }catch(e){error(e);}finally{save.disabled=false;}
