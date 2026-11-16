@@ -315,6 +315,104 @@ function audit(s, action) {
   );
 }
 
+// Swift Rail | Read-only Roblox ticket bridge.
+// Additive module. Does not modify bookings, catalog, authentication, or tickets.
+
+const LIVE_STATUSES = new Set(['Confirmed', 'RAC', 'Waitlisted']);
+const USERNAME = /^[A-Za-z0-9_]{3,20}$/;
+const USER_ID = /^[0-9]{1,20}$/;
+
+function safeEqual(left, right) {
+  const a = Buffer.from(String(left ?? ''), 'utf8');
+  const b = Buffer.from(String(right ?? ''), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function display(value, limit = 90) {
+  return String(value ?? '').replace(/[\x00-\x1F\x7F]/g, ' ').trim().slice(0, limit);
+}
+
+function createRobloxBridge({ db, env, json }) {
+  const bookingsForUsername = db.prepare(`
+    SELECT status, body
+    FROM bookings
+    WHERE status IN ('Confirmed', 'RAC', 'Waitlisted')
+      AND lower(json_extract(body, '$.robloxUsername')) = lower(?)
+    ORDER BY rowid DESC
+    LIMIT 40
+  `);
+
+  return {
+    async handle(req, res, pathname, url) {
+      if (pathname !== '/api/roblox/tickets') return false;
+      if (req.method !== 'GET') {
+        json(res, 405, { error: 'GET required.' });
+        return true;
+      }
+
+      const expectedKey = String(env.ROBLOX_BRIDGE_KEY || '').trim();
+      if (expectedKey.length < 32) {
+        json(res, 503, { error: 'Roblox bridge is not configured.' });
+        return true;
+      }
+
+      const suppliedKey = req.headers['x-api-key'];
+      if (typeof suppliedKey !== 'string' || !safeEqual(suppliedKey, expectedKey)) {
+        json(res, 401, { error: 'Unauthorized.' });
+        return true;
+      }
+
+      const username = (url.searchParams.get('username') || '').trim();
+      const userId = (url.searchParams.get('userid') || '').trim();
+      if (!USERNAME.test(username) || !USER_ID.test(userId)) {
+        json(res, 400, { error: 'Valid Roblox username and user ID required.' });
+        return true;
+      }
+
+      const rows = bookingsForUsername.all(username);
+      const tickets = [];
+      for (const row of rows) {
+        let b;
+        try { b = JSON.parse(row.body); } catch { continue; }
+        const status = String(row.status || '');
+        if (!LIVE_STATUSES.has(status) ||
+            String(b.robloxUsername || '').toLowerCase() !== username.toLowerCase()) continue;
+
+        const queueNumber = Number(b.queueNumber) || 1;
+        tickets.push({
+          pnr: display(b.pnr, 20),
+          status,
+          statusLabel: status === 'Waitlisted' ? `WL ${queueNumber}`
+            : status === 'RAC' ? `RAC ${queueNumber}` : 'CONFIRMED',
+          passenger: display(b.passenger),
+          robloxUsername: display(b.robloxUsername, 20),
+          trainName: display(b.trainName),
+          trainNumber: display(b.trainId, 20),
+          from: display(b.from),
+          to: display(b.to),
+          date: display(b.date, 20),
+          departure: display(b.departure, 12),
+          coachClass: display(b.coach, 20),
+          coach: status === 'Confirmed' ? display(b.coachId || '', 20) : '',
+          seat: status === 'Confirmed' && Number(b.seat) > 0 ? String(Number(b.seat)) : '',
+          berthType: status === 'Confirmed' ? display(b.berthType || '', 60) : '',
+        });
+      }
+
+      json(res, 200, {
+        ok: true,
+        robloxUsername: username,
+        robloxUserId: userId,
+        tickets,
+      });
+      return true;
+    }
+  };
+}
+
+// Read-only Roblox sync module (separate from all existing booking flows).
+const robloxBridge = createRobloxBridge({ db, env, json });
+
 // Preserve all Swift Rail upgrade features.
 const upgrade = createSwiftUpgrade({
   db,
@@ -436,6 +534,11 @@ const server = http.createServer(async (req, res) => {
       req.headers.origin !== base
     ) {
       fail(403, 'Invalid request origin.');
+    }
+
+    // Authenticated game-server ticket sync. Never changes booking data.
+    if (await robloxBridge.handle(req, res, p, url)) {
+      return;
     }
 
     // Enhanced features:
