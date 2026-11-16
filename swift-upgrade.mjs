@@ -1133,19 +1133,89 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }catch(e){db.exec('ROLLBACK');throw e;}
       return send(res,201,getTicket(b.pnr));
     }
+  // Per-train revision tokens allow independent admins to edit DIFFERENT trains
+  // without triggering false conflicts when an unrelated catalog entry changes.
+  // They include the train's schedule, stops, capacity and coach plan.
+  function trainSignature(t){
+    return crypto.createHash('sha256').update(JSON.stringify({
+      train:t,
+      limit:limit(t.id),
+      journeyDate:journeyDate(t),
+      coachPlan:plan(t),
+      stops:stopPlan(t)
+    })).digest('hex');
+  }
+  const trainConflict = () =>
+    fail(409,'This train was changed by another administrator. Your changes were not overwritten. Reopen Train Editor to review the latest version.');
     if(p==='/api/admin/train-dates'&&req.method==='GET'){await auth(req,true);return send(res,200,{dates:Object.fromEntries(db.prepare('SELECT train_id,journey_date FROM swift_train_schedules').all().map(r=>[r.train_id,r.journey_date]))});}
-    if(p==='/api/admin/train-limits'&&req.method==='GET'){await auth(req,true);return send(res,200,{limits:Object.fromEntries(getCatalog().trains.map(t=>[t.id,limit(t.id)]))});}
+    if(p==='/api/admin/train-editor-state'&&req.method==='GET'){
+      await auth(req,true);
+      // Synchronous snapshot: prevents mismatched catalog revisions, train
+      // signatures and coach/stop metadata under concurrent administrator edits.
+      const current=getCatalog();
+      return send(res,200,{
+        catalog:current,
+        limits:Object.fromEntries(current.trains.map(t=>[t.id,limit(t.id)])),
+        signatures:Object.fromEntries(current.trains.map(t=>[t.id,trainSignature(t)])),
+        plans:Object.fromEntries(current.trains.map(t=>[t.id,plan(t)])),
+        stops:Object.fromEntries(current.trains.map(t=>[t.id,stopPlan(t)])),
+        dates:Object.fromEntries(current.trains.map(t=>[t.id,journeyDate(t)]))
+      });
+    }
+    if(p==='/api/admin/train-limits'&&req.method==='GET'){
+      await auth(req,true);
+      const current=getCatalog();
+      return send(res,200,{
+        revision:current.revision,
+        limits:Object.fromEntries(current.trains.map(t=>[t.id,limit(t.id)])),
+        signatures:Object.fromEntries(current.trains.map(t=>[t.id,trainSignature(t)]))
+      });
+    }
     if(p==='/api/admin/coach-plans'&&req.method==='GET'){await auth(req,true);return send(res,200,{plans:Object.fromEntries(getCatalog().trains.map(t=>[t.id,plan(t)]))});}
+    // Remove ONE train independently of destinations/FAQ validation.
+    // Historical ticket records and their PNRs remain intact.
+    if(p==='/api/admin/train' && req.method==='DELETE'){
+      const s=await auth(req,true);csrf(req,s);
+      const data=await body(req), id=String(data.id||'').trim();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current=getCatalog();
+        const selected=current.trains.find(t=>t.id===id);
+        if(!selected)fail(404,'Train not found. Refresh the train list.');
+        if(data.expectedSignature!==undefined){
+          if(data.expectedSignature!==trainSignature(selected))trainConflict();
+        }else if(Number(data.revision)!==current.revision){
+          fail(409,'Catalog changed. Refresh the train list before deleting.');
+        }
+        const next={...current,trains:current.trains.filter(t=>t.id!==id)};
+        const saved=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?')
+          .run(JSON.stringify(next),current.revision);
+        if(saved.changes!==1)fail(409,'Catalog changed. Refresh the train list before deleting.');
+        for(const table of [
+          'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
+          'swift_train_stops','swift_train_queues','swift_coaches'
+        ]) db.prepare(`DELETE FROM ${table} WHERE train_id=?`).run(id);
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      audit(s,`Removed train ${id}; historical tickets retained`);
+      return send(res,200,{ok:true,id,historyPreserved:true});
+    }
     if(p==='/api/admin/train-with-limit'&&req.method==='PUT'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);const cap=Number(data.maxBookings);
       if(!integer(cap,1,10000))fail(400,'Total Bookings must be 1–10,000.');
-      const current=getCatalog();if(Number(data.revision)!==current.revision)fail(409,'Catalog changed; refresh Admin Portal.');
+      const current=getCatalog();
       const incoming=data.train;if(!incoming||typeof incoming!=='object')fail(400,'Train details required.');
       const selectedDate=String(data.journeyDate||'').trim();
       if(!validDay(selectedDate))fail(400,'Select one valid journey date for this train.');
       const orig=String(data.originalId||''),old=orig?current.trains.find(t=>t.id===orig):null;
-      if(orig&&!old)fail(404,'Train not found.');if(orig&&orig!==incoming.id)fail(400,'Train number cannot change after creation.');
-      if(!orig&&current.trains.some(t=>t.id===incoming.id))fail(409,'Train number already exists.');
+      if(orig&&!old)fail(404,'Train not found. Reopen the train list.');
+      if(data.expectedSignature!==undefined){
+        if(orig && data.expectedSignature!==trainSignature(old))trainConflict();
+      }else if(Number(data.revision)!==current.revision){
+        fail(409,'Catalog changed. Reopen Train Editor before saving.');
+      }
+      if(current.trains.some(t=>t.id===incoming.id && t.id!==orig))
+        fail(409,'That train number already belongs to another train.');
       const coachPlan=validatePlan(data.coachPlan);
       const incomingStops=Array.isArray(data.stops)?data.stops:[];
       if(incomingStops.length>60)fail(400,'Maximum 60 intermediate stops per train.');
@@ -1192,10 +1262,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       // Preserve existing destinations and all other catalog sections verbatim.
       // Station/coach/route constraints are independently enforced above.
       const checked=next;
-      const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed')").all(merged.id).map(r=>r.date);
+      const priorId=old?orig:merged.id;
+      const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed')").all(priorId).map(r=>r.date);
       const maxUsed=journeyDates.reduce((largest,date)=>Math.max(largest,peakCount(old||merged,date,routeLeg(old||merged,(old||merged).from,(old||merged).to))),0);
       if(maxUsed>cap)fail(409,`Already ${maxUsed} simultaneous active bookings on a route section; raise the train-wide limit.`);
-      const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(merged.id).map(x=>JSON.parse(x.body));
+      const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(priorId).map(x=>JSON.parse(x.body));
       if(bookings.some(ticket=>ticket.date!==selectedDate))
         fail(409,'Active tickets exist on a different date. Resolve those bookings before changing this train’s scheduled date.');
       if(old && bookings.length){
@@ -1212,7 +1283,29 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }
       }
       db.exec('BEGIN IMMEDIATE');try{
-        db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(checked));
+        // Train renumbering moves only its own linked records. PNR, seats and
+        // booking statuses are preserved; the complete change is atomic.
+        if(old && orig!==merged.id){
+          const linked=[
+            'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
+            'swift_train_stops','swift_train_queues','swift_coaches'
+          ];
+          for(const table of linked){
+            if(db.prepare(`SELECT train_id FROM ${table} WHERE train_id=? LIMIT 1`).get(merged.id))
+              fail(409,'The new train number has old saved configuration. Choose a different number.');
+          }
+          for(const row of db.prepare('SELECT pnr,body FROM bookings WHERE train_id=?').all(orig)){
+            const ticket=JSON.parse(row.body);
+            ticket.trainId=merged.id;
+            db.prepare('UPDATE bookings SET train_id=?,body=? WHERE pnr=?')
+              .run(merged.id,JSON.stringify(ticket),row.pnr);
+          }
+          for(const table of linked)
+            db.prepare(`UPDATE ${table} SET train_id=? WHERE train_id=?`).run(merged.id,orig);
+        }
+        const saved=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?')
+          .run(JSON.stringify(checked),current.revision);
+        if(saved.changes!==1)fail(409,'Catalog changed while saving. Reopen Train Editor and try again.');
         db.prepare('INSERT INTO swift_train_limits(train_id,max_bookings) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET max_bookings=excluded.max_bookings').run(merged.id,cap);
         db.prepare('INSERT INTO swift_train_schedules(train_id,journey_date) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET journey_date=excluded.journey_date').run(merged.id,selectedDate);
         db.prepare('INSERT INTO swift_train_coach_plans(train_id,plan_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET plan_json=excluded.plan_json').run(merged.id,JSON.stringify(coachPlan));
