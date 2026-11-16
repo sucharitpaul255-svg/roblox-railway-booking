@@ -1928,4 +1928,110 @@
   const hiddenBar=el('div'); hiddenBar.id='srv2-bar';
   hiddenBar.append(btn('Admin Centre V2',launch));
   document.body.append(hiddenBar);
+
+  // Swift Rail mobile-only navigation and layout patch. No booking or admin API changes.
+  (() => {
+    const mobileCSS = el('style');
+    mobileCSS.id = 'swift-mobile-responsive-v1';
+    mobileCSS.textContent = `
+      @media (max-width: 760px) {
+        html,body { max-width:100%; overflow-x:hidden; }
+        body { padding-bottom:calc(86px + env(safe-area-inset-bottom, 0px)) !important; }
+        .site-header,.header-inner,.header-actions,header,header .container { min-width:0; max-width:100%; }
+        .hero,.hero-copy,.hero-art,.booking-panel,.booking-widget,
+        .search-panel,.search-card,.journey-search,.destination-grid,
+        .section-heading,.section-header,.train-list,.train-card,.train-times,
+        .train-topline,.train-identity,.coach-strip { min-width:0; max-width:100%; }
+        .hero { grid-template-columns:minmax(0,1fr)!important; gap:16px!important; }
+        .hero-copy h1,.hero h1 { font-size:clamp(34px,11vw,55px)!important; line-height:1.08!important; overflow-wrap:anywhere; }
+        .hero-art img { width:100%!important; max-width:100%!important; height:auto!important; }
+        #searchForm { max-width:100%; }
+        #searchForm .search-fields,#searchForm .search-grid,#searchForm .field-row {
+          grid-template-columns:minmax(0,1fr)!important;
+        }
+        #searchForm input,#searchForm select { max-width:100%; min-width:0; }
+        #trainList .train-card,.train-card { overflow-wrap:anywhere; }
+        .train-times { gap:9px!important; }
+        .train-times > * { min-width:0; }
+        .coach-strip { display:grid!important; grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr))!important; }
+        .destination-grid { grid-template-columns:minmax(0,1fr)!important; }
+        #modal { width:calc(100vw - 16px)!important; max-width:calc(100vw - 16px)!important;
+          max-height:calc(100dvh - 22px)!important; overflow-y:auto!important; margin:auto!important;
+          box-sizing:border-box!important; }
+        #modal #modalContent,#modal .modal-content { min-width:0!important; max-width:100%!important; overflow-wrap:anywhere; }
+        #modal.admin-dialog { width:calc(100vw - 12px)!important; max-width:calc(100vw - 12px)!important; }
+        #sr-panel { width:100%!important; max-width:100%!important; overflow-x:hidden; }
+        #sr-panel .sr-layout { display:flex!important; flex-direction:column!important; gap:12px!important; }
+        #sr-panel .sr-nav { display:grid!important; grid-template-columns:repeat(2,minmax(0,1fr))!important;
+          gap:7px!important; width:100%!important; overflow:visible!important; }
+        #sr-panel .sr-nav button { white-space:normal!important; min-height:44px!important; line-height:1.25!important; }
+        #sr-panel .sr-content,#sr-panel .sr-card,#sr-panel .sr-route-section { min-width:0!important; max-width:100%!important; }
+        #sr-panel .sr-grid { grid-template-columns:minmax(0,1fr)!important; }
+        #sr-panel .sr-actions { flex-wrap:wrap!important; }
+        #sr-panel .sr-actions button { min-height:44px!important; }
+        #sr-panel .sr-field input,#sr-panel .sr-field select,#sr-panel .sr-field textarea { font-size:16px!important; }
+        #sr-panel .sr-seats { grid-template-columns:repeat(4,minmax(0,1fr))!important; }
+        #sr-panel .sr-coach-card { width:100%!important; max-width:100%!important; }
+        #sr-panel .sr-route-section { padding:12px!important; }
+        #swift-mobile-dock { display:grid!important; }
+      }
+      @media (max-width:390px) {
+        #sr-panel .sr-nav { grid-template-columns:repeat(2,minmax(0,1fr))!important; }
+        #sr-panel .sr-seats { grid-template-columns:repeat(3,minmax(0,1fr))!important; }
+      }
+      #swift-mobile-dock { display:none; position:fixed; left:8px; right:8px;
+        bottom:max(7px, env(safe-area-inset-bottom,0px)); z-index:9990;
+        grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; padding:7px;
+        background:var(--surface, #192742); color:#fff; border:1px solid #58718f;
+        border-radius:17px; box-shadow:0 10px 34px #081c3590;
+        font-family:system-ui,sans-serif;
+      }
+      #swift-mobile-dock button { display:flex; flex-direction:column; align-items:center; justify-content:center;
+        gap:3px; padding:8px 2px; min-width:0; min-height:54px; background:transparent;
+        color:#fff; border:0; border-radius:10px; font:600 11px/1.15 system-ui; cursor:pointer; }
+      #swift-mobile-dock button:active,#swift-mobile-dock button:focus-visible {
+        background:#294d78; outline:2px solid #ffad68; outline-offset:0; }
+      #swift-mobile-dock .swift-dock-icon { font-size:19px; line-height:1; }
+      #swift-mobile-dock button span:last-child { white-space:nowrap; }
+      :root[data-theme='light'] #swift-mobile-dock { background:#17365d; }
+      :root[data-theme='dark'] #swift-mobile-dock { background:#142340; }
+      @media (min-width:761px) { #swift-mobile-dock { display:none!important; } }
+    `;
+    document.head.append(mobileCSS);
+    if (document.getElementById('swift-mobile-dock')) return;
+    const dock = el('nav'); dock.id = 'swift-mobile-dock';
+    dock.setAttribute('aria-label', 'Mobile quick navigation');
+    const add = (icon, label, action) => {
+      const b = el('button'); b.type='button';
+      b.setAttribute('aria-label',label);
+      b.append(el('span',icon,'swift-dock-icon'),el('span',label));
+      b.addEventListener('click',()=>{
+        try { action(); } catch(err) { console.error('Swift Rail mobile navigation:',err); }
+      });
+      dock.append(b);
+    };
+    add('🚆','Find Train',()=>{
+      const candidate=document.querySelector('[data-view="search"], [data-view="find"], [data-view="trains"]');
+      if(candidate) candidate.click();
+      const search=document.getElementById('searchForm') || document.querySelector('.booking-panel');
+      search?.scrollIntoView({behavior:'smooth',block:'start'});
+    });
+    add('🔎','Track PNR',()=>{
+      const link=document.querySelector('[data-view="pnr"]');
+      if(link) link.click();
+      else console.warn('PNR button is unavailable on this page');
+    });
+    add('🎟️','My Tickets',()=>{
+      const link=document.querySelector('[data-view="bookings"]');
+      if(link) link.click();
+      else if(typeof window.myTickets==='function') void window.myTickets();
+      else console.warn('My Tickets button is unavailable on this page');
+    });
+    add('⚙️','Admin',()=>{
+      const link=document.getElementById('adminButton');
+      if(link) link.click();
+      else console.warn('Admin Portal button is unavailable on this page');
+    });
+    document.body.append(dock);
+  })();
 })();
