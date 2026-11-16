@@ -5,7 +5,7 @@
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
   window.SWIFT_RAIL_UI_VERSION = '13.0-auto-rac-wl-duplicate-protection';
-  window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.6';
+  window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
   const $ = id => document.getElementById(id);
@@ -387,7 +387,9 @@
       card.append(row(
         btn('Edit',()=>editItem(kind,index)),
         btn('Remove',async()=>{
-          if (!confirm(`Remove ${item.name||item.title||item.question||'this item'}?`)) return;
+          // Trains are removed with a single click. Other content types retain
+          // their existing confirmation prompts. Admin authorization stays on the server.
+          if(kind!=='trains' && !confirm(`Remove ${item.name||item.title||item.question||'this item'}?`)) return;
           if(kind==='stations'){
             await api('/api/admin/station','DELETE',{revision:catalog.revision,code:item.code});
           }else if(kind==='destinations'){
@@ -395,7 +397,16 @@
           }else if(kind==='trains'){
             const signature=itemSignature;
             if(!signature)throw Error('The train list is out of date. Reload Admin Portal before removing this train.');
-            await api('/api/admin/train','DELETE',{id:item.id,revision:catalog.revision,expectedSignature:signature});
+            try {
+              await api('/api/admin/train','DELETE',{id:item.id,revision:catalog.revision,expectedSignature:signature});
+            } catch (failure) {
+              // Never fall back to legacy /api/admin/catalog PUT: it validates
+              // unrelated destination records and causes Invalid destination.
+              if (/invalid destination|not found|404/i.test(String(failure.message || ''))) {
+                throw Error('The server is running an older Train Remove API. Deploy the matching swift-upgrade.mjs backend file. No train was removed by this request.');
+              }
+              throw failure;
+            }
           }else{
             const next=await api('/api/admin/catalog');
             next[kind].splice(index,1);
