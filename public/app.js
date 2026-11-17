@@ -107,7 +107,7 @@ function bookingForm(t) {
           <div class="modal-input"><label for="srwCitizenship">CITIZENSHIP</label>
             <select id="srwCitizenship" required>${['Indian','Other','Prefer not to say'].map(g=>`<option value="${esc(g)}" ${details.citizenship===g?'selected':''}>${esc(g)}</option>`).join('')}</select></div>
           <div class="modal-input"><label for="srwRoblox">ROBLOX USERNAME</label>
-            <input id="srwRoblox" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" required value="${esc(details.robloxUsername||'')}"></div>
+            <input id="srwRoblox" maxlength="20" required autocapitalize="none" spellcheck="false" value="${esc(details.robloxUsername||'')}"></div>
         </div>
         <div class="modal-grid">
           <div class="modal-input"><label for="srwDiscord">DISCORD USERNAME</label><input id="srwDiscord" value="${esc(me.user.username)}" readonly></div>
@@ -123,7 +123,15 @@ function bookingForm(t) {
       details.age = Number($('srwAge').value);
       details.gender = $('srwGender').value;
       details.citizenship = $('srwCitizenship').value;
-      details.robloxUsername = $('srwRoblox').value.trim();
+      const robloxInput = $('srwRoblox');
+      const cleanRobloxUsername = robloxInput.value.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+      if (!/^[A-Za-z0-9_]{3,20}$/.test(cleanRobloxUsername)) {
+        robloxInput.focus();
+        toast('Enter a Roblox username with 3–20 letters, numbers or underscores; no spaces.');
+        return;
+      }
+      robloxInput.value = cleanRobloxUsername;
+      details.robloxUsername = cleanRobloxUsername;
       details.preference = $('srwPreference').value;
       await verificationStep();
     });
