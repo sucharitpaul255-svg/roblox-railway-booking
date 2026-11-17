@@ -1393,7 +1393,7 @@
       writePage(1,`<form id="srw-details-form">
         ${wField('PASSENGER DISPLAY NAME','srw-name',details.passenger||'','text','minlength="2" maxlength="40" required')}
         <div class="srw-grid">
-          ${wField('ROBLOX USERNAME','srw-roblox',details.robloxUsername||'','text','pattern="[A-Za-z0-9_]{3,20}" maxlength="20" required')}
+          ${wField('ROBLOX USERNAME','srw-roblox',details.robloxUsername||'','text','maxlength="20" required autocapitalize="none" spellcheck="false"')}
           ${wField('DISCORD USERNAME','srw-discord',user.user.username,'text','readonly')}
         </div>
         <div class="srw-grid">
@@ -1406,7 +1406,15 @@
       $('srw-details-form').onsubmit=safeAction(async event=>{
         event.preventDefault();
         details.passenger=$('srw-name').value.trim();
-        details.robloxUsername=$('srw-roblox').value.trim();
+        const robloxInput=$('srw-roblox');
+        const cleanRobloxUsername=robloxInput.value.replace(/[\u200B-\u200D\uFEFF]/g,'').trim();
+        if(!/^[A-Za-z0-9_]{3,20}$/.test(cleanRobloxUsername)){
+          robloxInput.focus();
+          message(new Error('Enter a Roblox username with 3–20 letters, numbers or underscores; no spaces.'));
+          return;
+        }
+        robloxInput.value=cleanRobloxUsername;
+        details.robloxUsername=cleanRobloxUsername;
         details.preference=$('srw-preference').value;
         details.boardingNote=$('srw-note').value.trim();
         await captchaStep(true);
