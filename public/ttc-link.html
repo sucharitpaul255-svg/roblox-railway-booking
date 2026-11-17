@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swift Rail | TTC Staff Linking</title>
+  <style>
+    :root {color-scheme:dark}
+    * {box-sizing:border-box}
+    body {margin:0; min-height:100vh; display:grid;place-items:center; padding:20px; background:radial-gradient(ellipse at 20% 10%,#1b3757,transparent 57%),#091522; color:#eff7ff; font-family:system-ui,Segoe UI,Arial,sans-serif}
+    main {width:min(100%,550px);background:#11243b;border:1px solid #34516d;border-radius:22px;padding:28px;box-shadow:0 25px 70px #03070c80}
+    .brand {font-size:13px;letter-spacing:.17em;color:#ffad68;font-weight:800}
+    h1 {font-size:27px;margin:12px 0}
+    p {line-height:1.55;color:#b9cbdb}
+    label {display:block;font-size:14px;font-weight:700;margin-top:24px}
+    input {width:100%;padding:16px;background:#071727;color:#fff;border:1px solid #49617c;border-radius:12px;font:800 21px ui-monospace,monospace;letter-spacing:.15em;text-transform:uppercase;margin-top:10px}
+    button,a.action {display:inline-block;cursor:pointer;border:0;background:#f47e32;color:#102236;font-weight:800;border-radius:11px;padding:13px 18px;text-decoration:none;margin:15px 8px 0 0;font:700 14px system-ui}
+    button.secondary,a.secondary {background:#284766;color:#e6f1fc}
+    #message {white-space:pre-wrap;background:#0a1b2b;padding:13px;border-radius:10px;margin-top:18px;border:1px solid #30516a;min-height:48px}
+    .note {font-size:12px;color:#a3bbce}
+    a {color:#ffa96a}
+  </style>
+  <script src="/ttc-link.js" defer></script>
+</head>
+<body>
+  <main>
+    <div class="brand">SWIFT RAIL · STAFF ACCESS</div>
+    <h1>Connect your TTC tablet</h1>
+    <p>First sign in to the Swift Rail booking website using the Discord account that has your assigned <strong>TTC Role</strong>. Then enter the one-time link code displayed in Roblox.</p>
+    <div id="auth"></div>
+    <label for="code">10-character Roblox pairing code</label>
+    <input id="code" autocomplete="off" spellcheck="false" maxlength="12" placeholder="A1B2C3D4E5">
+    <div><button id="link" type="button">Link Roblox Account</button><button id="status" class="secondary" type="button">Check My Access</button></div>
+    <div id="message" role="status" aria-live="polite">Checking your Discord sign-in...</div>
+    <p class="note">Never paste your Roblox bridge secret here. Only enter the short pairing code provided inside the game. Roblox accounts and Discord identities are verified server-side.</p>
+    <a href="/">Back to booking website</a>
+  </main>
+</body>
+</html>
