@@ -1,4 +1,5 @@
 import { createSwiftUpgrade } from './swift-upgrade.mjs';
+import { createSwiftTtc } from './swift-ttc.mjs';
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -426,6 +427,10 @@ const upgrade = createSwiftUpgrade({
   audit
 });
 
+// TTC uses the existing website database, Discord role setting, and bridge key.
+// No new environment variables or standalone Express server are needed.
+const ttc = createSwiftTtc({ db, env, auth, csrf, body, json, fail, audit });
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -531,13 +536,19 @@ const server = http.createServer(async (req, res) => {
 
     if (
       ['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method) &&
-      req.headers.origin !== base
+      req.headers.origin !== base &&
+      !(p.startsWith('/api/roblox/ttc/') && ttc.gameRequestAuthenticated(req))
     ) {
       fail(403, 'Invalid request origin.');
     }
 
     // Authenticated game-server ticket sync. Never changes booking data.
     if (await robloxBridge.handle(req, res, p, url)) {
+      return;
+    }
+
+    // Website-connected TTC E-Chart: role-linked, server-authorized, shared records.
+    if (await ttc.handle(req, res, p, url)) {
       return;
     }
 
@@ -1055,7 +1066,10 @@ const server = http.createServer(async (req, res) => {
       '/privacy': 'privacy.html',
       '/privacy.html': 'privacy.html',
       '/policies.css': 'policies.css',
-      '/public-upgrade.js': 'public-upgrade.js'
+      '/public-upgrade.js': 'public-upgrade.js',
+      '/ttc-link': 'ttc-link.html',
+      '/ttc-link.html': 'ttc-link.html',
+      '/ttc-link.js': 'ttc-link.js'
     };
 
     if (!files[p]) {
