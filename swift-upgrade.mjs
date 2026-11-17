@@ -986,25 +986,40 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const guildId=encodeURIComponent(env.DISCORD_GUILD_ID||'');
         const roles=await discordRequest(`/guilds/${guildId}/roles`);
         if(!Array.isArray(roles))throw Error('Discord roles are unavailable.');
-        return send(res,200,{roleId,configured:snowflake(roleId),
+        return send(res,200,{roleId,configured:snowflake(roleId),apiVersion:'ttc-roles-v3',
           roles:roles.filter(r=>r.id!==env.DISCORD_GUILD_ID).map(r=>({id:r.id,name:r.name})).sort((a,b)=>a.name.localeCompare(b.name))});
       } catch(error) {
-        return send(res,200,{roleId,configured:snowflake(roleId),roles:[],error:error.message});
+        // Return existing setting even when the Discord bot cannot list guild
+        // roles. Admin can supply a role ID; actual membership still fails
+        // closed while Discord is unreachable.
+        return send(res,200,{roleId,configured:snowflake(roleId),roles:[],apiVersion:'ttc-roles-v3',error:error.message});
       }
     }
     if(p==='/api/admin/ttc-role' && req.method==='PUT') {
       const session=await auth(req,true);csrf(req,session);
       const data=await body(req),roleId=String(data.roleId??'').trim();
       if(roleId&&!snowflake(roleId))fail(400,'Choose a valid TTC Discord role, or clear the selection.');
+      let verified=!roleId;
       if(roleId) {
-        const roles=await discordRequest(`/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID||'')}/roles`);
-        if(!Array.isArray(roles)||!roles.some(r=>r.id===roleId && r.id!==env.DISCORD_GUILD_ID))
-          fail(400,'Selected TTC role does not belong to this Discord server.');
+        try {
+          const roles=await discordRequest(`/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID||'')}/roles`);
+          if(!Array.isArray(roles))throw Error('Discord roles are unavailable.');
+          if(!roles.some(r=>r.id===roleId && r.id!==env.DISCORD_GUILD_ID))
+            fail(400,'Selected TTC role does not belong to this Discord server.');
+          verified=true;
+        }catch(error){
+          // Do not silently accept a role known to be invalid when the guild
+          // was reachable. A hard validation error is handled by the caller.
+          if(error.status===400 || /does not belong to this Discord server/.test(error.message))throw error;
+          // The role ID can be stored while the bot is offline, but no player
+          // is eligible until the server can *actually* verify guild membership.
+          console.warn('TTC Role ID saved while Discord role list is unavailable:',error.message);
+        }
       }
       db.prepare("INSERT INTO swift_settings(key,value) VALUES('ttc_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .run(roleId);
       audit(session,roleId?'TTC role configured':'TTC role disabled');
-      return send(res,200,{ok:true,roleId,configured:!!roleId});
+      return send(res,200,{ok:true,roleId,configured:!!roleId,verified});
     }
     if (p === '/api/booking-captcha'  && req.method === 'GET') {
       const s = await auth(req);
