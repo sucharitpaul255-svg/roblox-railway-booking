@@ -201,9 +201,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('duty_pass_role_id',?)")
     .run(String(env.DISCORD_STAFF_ROLE_ID || '').trim());
+  // TTC access is configured in Admin Portal, not by a hardcoded inspector ID list.
+  // Default off: no one receives TTC permission until an administrator selects a role.
+  db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('ttc_role_id','')").run();
   const dutyRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='duty_pass_role_id'").get()?.value || '').trim();
-  async function roleEligible(userId) {
-    const role=dutyRole();
+  const ttcRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='ttc_role_id'").get()?.value || '').trim();
+  async function memberHasRole(userId, role) {
+    // Fail closed when Discord cannot verify guild membership or role.
     if(!/^\d{16,22}$/.test(role) || !env.DISCORD_BOT_TOKEN || !env.DISCORD_GUILD_ID) return false;
     try {
       const r=await fetch(`${API}/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID)}/members/${encodeURIComponent(userId)}`,{
@@ -213,10 +217,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const member=await r.json();
       return Array.isArray(member.roles) && member.roles.includes(role);
     } catch(e) {
-      console.warn('Swift Rail Duty Pass permission check failed:',e.message);
+      console.warn('Swift Rail role permission check failed:',e.message);
       return false;
     }
   }
+  const roleEligible = userId => memberHasRole(userId, dutyRole());
+  const ttcEligible = userId => memberHasRole(userId, ttcRole());
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const isOpen=()=>db.prepare("SELECT value FROM swift_settings WHERE key='booking_open'").get()?.value==='1';
   const train=id=>getCatalog().trains.find(t=>t.id===id);
@@ -801,6 +807,39 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       res.end(req.method==='HEAD' ? undefined : photo.content);
       return true;
     }
+    // FAQ-only updates must not revalidate unrelated legacy destination cards.
+    // Admin authentication, CSRF and catalog revision checks stay mandatory.
+    if(p==='/api/admin/faq' && (req.method==='PUT'||req.method==='DELETE')) {
+      const admin=await auth(req,true);csrf(req,admin);
+      const data=await body(req),current=getCatalog();
+      if(Number(data.revision)!==Number(current.revision))
+        fail(409,'Catalog changed. Reload Admin Portal before saving FAQ.');
+      const entries=Array.isArray(current.faqs)?current.faqs:[];
+      const index=Number(data.index);
+      if(!Number.isInteger(index)||index < (req.method==='PUT'?-1:0)||index>=entries.length)
+        fail(404,'FAQ not found. Reload Admin Portal.');
+      let nextFaqs,action;
+      if(req.method==='DELETE') {
+        nextFaqs=entries.filter((_,i)=>i!==index);
+        action='FAQ removed';
+      } else {
+        const question=String(data.question??'').trim();
+        const answer=String(data.answer??'').trim();
+        if(!question||question.length>200)fail(400,'FAQ question must be 1–200 characters.');
+        if(!answer||answer.length>2000)fail(400,'FAQ answer must be 1–2000 characters.');
+        if(index===-1&&entries.length>=25)fail(400,'Maximum 25 FAQs.');
+        const updated={question,answer};
+        nextFaqs=index===-1?[...entries,updated]:entries.map((f,i)=>i===index?updated:f);
+        action=index===-1?'FAQ added':'FAQ updated';
+      }
+      // Only FAQ data changes. Other catalog fields are kept verbatim.
+      const next={...current,faqs:nextFaqs};
+      const result=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?')
+        .run(JSON.stringify(next),current.revision);
+      if(result.changes!==1)fail(409,'Another admin saved changes. Reload before editing.');
+      audit(admin,action);
+      return send(res,200,{ok:true,catalog:getCatalog()});
+    }
     // V10: Manage individual stations without the legacy catalog-wide minimum
     // of two stations. Editing keeps train and destination references coherent.
     if(p==='/api/admin/station' && (req.method==='PUT'||req.method==='DELETE')) {
@@ -930,6 +969,41 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       db.prepare("INSERT INTO swift_settings(key,value) VALUES('duty_pass_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .run(roleId);
       audit(session,roleId?'Duty Pass role configured':'Duty Pass disabled');
+      return send(res,200,{ok:true,roleId,configured:!!roleId});
+    }
+    // TTC role configured from website Settings. This authenticates Discord
+    // users on the website. Roblox tablet authorization ALSO requires a secure
+    // Discord-to-Roblox account link; username matching is NOT authentication.
+    if(p==='/api/ttc/role-eligibility' && req.method==='GET') {
+      const session=await auth(req);
+      const role=ttcRole();
+      return send(res,200,{eligible:await ttcEligible(session.user.id),configured:snowflake(role)});
+    }
+    if(p==='/api/admin/ttc-role' && req.method==='GET') {
+      await auth(req,true);
+      const roleId=ttcRole();
+      try {
+        const guildId=encodeURIComponent(env.DISCORD_GUILD_ID||'');
+        const roles=await discordRequest(`/guilds/${guildId}/roles`);
+        if(!Array.isArray(roles))throw Error('Discord roles are unavailable.');
+        return send(res,200,{roleId,configured:snowflake(roleId),
+          roles:roles.filter(r=>r.id!==env.DISCORD_GUILD_ID).map(r=>({id:r.id,name:r.name})).sort((a,b)=>a.name.localeCompare(b.name))});
+      } catch(error) {
+        return send(res,200,{roleId,configured:snowflake(roleId),roles:[],error:error.message});
+      }
+    }
+    if(p==='/api/admin/ttc-role' && req.method==='PUT') {
+      const session=await auth(req,true);csrf(req,session);
+      const data=await body(req),roleId=String(data.roleId??'').trim();
+      if(roleId&&!snowflake(roleId))fail(400,'Choose a valid TTC Discord role, or clear the selection.');
+      if(roleId) {
+        const roles=await discordRequest(`/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID||'')}/roles`);
+        if(!Array.isArray(roles)||!roles.some(r=>r.id===roleId && r.id!==env.DISCORD_GUILD_ID))
+          fail(400,'Selected TTC role does not belong to this Discord server.');
+      }
+      db.prepare("INSERT INTO swift_settings(key,value) VALUES('ttc_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(roleId);
+      audit(session,roleId?'TTC role configured':'TTC role disabled');
       return send(res,200,{ok:true,roleId,configured:!!roleId});
     }
     if (p === '/api/booking-captcha'  && req.method === 'GET') {
