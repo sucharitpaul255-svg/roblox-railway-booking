@@ -407,6 +407,8 @@
               }
               throw failure;
             }
+          }else if(kind==='faqs'){
+            await api('/api/admin/faq','DELETE',{revision:catalog.revision,index});
           }else{
             const next=await api('/api/admin/catalog');
             next[kind].splice(index,1);
@@ -540,9 +542,15 @@
       try {
         const updated=structuredClone(original);
         for (const [key,input] of Object.entries(fields)) updated[key]=typeof original[key]==='number'?Number(input.value):input.value.trim();
-        const next=await api('/api/admin/catalog');
-        if (index<0) next[kind].push(updated); else next[kind][index]=updated;
-        await api('/api/admin/catalog','PUT',next);
+        if(kind==='faqs'){
+          await api('/api/admin/faq','PUT',{
+            revision:catalog.revision,index,question:updated.question,answer:updated.answer
+          });
+        }else{
+          const next=await api('/api/admin/catalog');
+          if (index<0) next[kind].push(updated); else next[kind][index]=updated;
+          await api('/api/admin/catalog','PUT',next);
+        }
         await refreshCatalog(); collection(kind);
       } catch(e) { error(e); }
       finally { save.disabled=false; }
@@ -740,6 +748,42 @@
       }catch(e){error(e);}finally{save.disabled=false;}
     });
     out.append(form);
+
+    // TTC role is server-side Discord guild configuration, separate from
+    // booking announcements and Duty Pass roles.
+    const ttcCard=el('section',undefined,'sr-card');
+    ttcCard.append(el('h3','TTC Tablet Access — Discord Role'));
+    ttcCard.append(el('p','Choose which Discord server role can inspect Swift Rail tickets. A role is required; Discord administrators do not automatically qualify. Roblox tablet login additionally needs verified Discord-to-Roblox account linking.','sr-note'));
+    const ttcPicker=selectField('Authorized TTC Role',[{value:'',label:'Loading Discord roles…'}],'');
+    ttcCard.append(ttcPicker.wrapper);
+    const ttcInfo=el('p','Loading role security…','sr-note');
+    ttcInfo.setAttribute('aria-live','polite');
+    ttcCard.append(ttcInfo);
+    const saveTtc=btn('Save TTC Role',async()=>{
+      saveTtc.disabled=true;
+      try{
+        const saved=await api('/api/admin/ttc-role','PUT',{roleId:ttcPicker.input.value});
+        ttcInfo.textContent=saved.configured?'TTC role saved. Discord role checks enabled on the website.':'TTC access disabled until a role is chosen.';
+        ttcInfo.className='sr-good';
+      }finally{saveTtc.disabled=false;}
+    },'primary');
+    ttcCard.append(row(saveTtc));
+    out.append(ttcCard);
+    api('/api/admin/ttc-role').then(data=>{
+      if(!ttcPicker.input.isConnected)return;
+      const options=[{value:'',label:'Disable TTC role access'},...(data.roles||[]).map(r=>({value:r.id,label:`@${r.name}`}))];
+      ttcPicker.input.replaceChildren(...options.map(entry=>{
+        const option=el('option',entry.label);option.value=entry.value;
+        if(entry.value===data.roleId)option.selected=true;
+        return option;
+      }));
+      if(data.roleId && !options.some(x=>x.value===data.roleId)){
+        const option=el('option','Saved TTC role (not available in current list)');
+        option.value=data.roleId;option.selected=true;ttcPicker.input.prepend(option);
+      }
+      if(data.error){ttcInfo.textContent='Discord roles unavailable: '+data.error+' — existing selection preserved.';saveTtc.disabled=true;}
+      else ttcInfo.textContent=data.configured?'TTC role configured; role members can be verified on the website.':'No TTC role selected. TTC access is disabled.';
+    }).catch(err=>{if(ttcInfo.isConnected){ttcInfo.textContent='Cannot load TTC roles: '+err.message;saveTtc.disabled=true;}});
 
     // Discord announcements are server announcements, NOT private DMs.
     const announceSection=el('section',undefined,'sr-card');
