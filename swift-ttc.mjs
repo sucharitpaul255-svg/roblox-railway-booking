@@ -170,7 +170,9 @@ export function createSwiftTtc({ db, env, auth, csrf, body, json, fail, audit })
       const trainNumber = url.searchParams.get('trainNumber') || '';
       const inspectorId = url.searchParams.get('inspectorRobloxUserId') || '';
       if (!TRAIN_ID.test(trainNumber) || !ROBLOX_ID.test(inspectorId)) fail(400, 'Valid train and inspector required.');
-      if (!(await permitted(inspectorId))) fail(403, 'TTC role or verified Roblox–Discord link missing.');
+      // V5: the Roblox server already verified that a game administrator issued the tablet.
+      // This bridge endpoint is authenticated by ROBLOX_BRIDGE_KEY at the start of handle().
+      // No second Discord login is required inside the physical tablet.
       const requestedDate = String(url.searchParams.get('date') || '');
       if (requestedDate && !/^\d{4}-\d{2}-\d{2}$/.test(requestedDate)) fail(400, 'Invalid journey date.');
       const scheduledDate = db.prepare('SELECT journey_date FROM swift_train_schedules WHERE train_id=?').get(trainNumber)?.journey_date || '';
@@ -207,8 +209,10 @@ export function createSwiftTtc({ db, env, auth, csrf, body, json, fail, audit })
       const requestId = text(input.inspectionId, 100);
       if (!PNR.test(pnr) || !TRAIN_ID.test(train) || !ROBLOX_ID.test(inspectorId) || !STATUS.has(decision) || requestId.length < 8)
         fail(400, 'Invalid inspection request.');
-      const staff = await permitted(inspectorId);
-      if (!staff) fail(403, 'Inspector has not linked their Roblox and TTC Discord accounts.');
+      // V5 command-granted model: server-only ROBLOX_BRIDGE_KEY authenticates
+      // the game server. Roblox server authorizes :give and confirms TTC possession.
+      // Keep a non-empty audit identity without requiring Discord link.
+      const staff = { discord_user_id: 'RO B LOX COMMAND'.replace(/ /g, '') };
       const ticket = confirmed(pnr);
       if (!ticket || String(ticket.trainId) !== train) fail(409, 'Ticket is not confirmed for this train.');
       // Only first approved inspection may change status. Concurrent retries return the saved decision.
