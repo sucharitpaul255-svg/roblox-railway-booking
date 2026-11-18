@@ -789,11 +789,19 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const actors = [...new Set(rows.map(r => String(r.actor ?? '')))];
       const resolved = await Promise.all(actors.map(async id => [id, await auditActorUsername(id)]));
       const names = new Map(resolved);
-      return send(res, 200, rows.map(row => ({
-        ...row,
-        actorId: row.actor,
-        actor: names.get(String(row.actor ?? '')) || String(row.actor ?? 'Unknown')
-      })));
+      return send(res, 200, rows.map(row => {
+        const action=String(row.action||'');
+        const olderRejection=/^Rejected:\s*(SR[A-F0-9]{8})$/.exec(action);
+        const recorded=olderRejection?getTicket(olderRejection[1]):null;
+        const displayAction=olderRejection && recorded?.reason
+          ? action+' | Reason: '+String(recorded.reason).replace(/\s+/g,' ').trim().slice(0,160)
+          : action;
+        return {
+          ...row,action:displayAction,
+          actorId:row.actor,
+          actor:names.get(String(row.actor??'')) || String(row.actor??'Unknown')
+        };
+      }));
     }
     const coverMatch=p.match(/^\/api\/destination-cover\/([a-f0-9]{64})$/);
     if(coverMatch && (req.method==='GET'||req.method==='HEAD')) {
@@ -1453,7 +1461,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         else{b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);}
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
-      audit(s,`${b.status}: ${b.pnr}`);return send(res,200,b);
+      audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);
     }
     if(p==='/api/admin/auto-confirm'&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);if(data.confirm!=='AUTO CONFIRM PENDING')fail(400,'Type AUTO CONFIRM PENDING.');
@@ -1463,6 +1471,40 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     // Admin-only booking archive. These routes intentionally run before the
     // legacy admin router, so confirmed-only exports are not limited to 500 rows.
+    // Read-only Admin booking browser. Existing booking/approval routes are untouched.
+    if(p==='/api/admin/bookings/search' && req.method==='GET'){
+      await auth(req,true);
+      const trainId=String(url.searchParams.get('trainId')||'').trim();
+      const query=String(url.searchParams.get('q')||'').trim().toLowerCase();
+      const rawPage=Number(url.searchParams.get('page')||'1');
+      if(trainId.length>50 || query.length>120 || !Number.isSafeInteger(rawPage) || rawPage<1)
+        fail(400,'Invalid booking search filters.');
+      const tickets=[];
+      for(const record of db.prepare('SELECT body FROM bookings ORDER BY rowid DESC').all()){
+        try{const b=JSON.parse(record.body);if(b&&typeof b==='object')tickets.push(b);}catch{}
+      }
+      const trainChoices=new Map();
+      for(const b of tickets){
+        const id=String(b.trainId||'').trim();
+        if(id&&!trainChoices.has(id))trainChoices.set(id,{id,name:String(b.trainName||id)});
+      }
+      const terms=query.split(/\s+/).filter(Boolean);
+      const matches=tickets.filter(b=>{
+        if(trainId&&String(b.trainId||'')!==trainId)return false;
+        if(!terms.length)return true;
+        const searchable=[b.pnr,b.passenger,b.robloxUsername,b.discordUsername,b.trainName,
+          b.trainId,b.from,b.to,b.date,b.status,b.coach,b.coachId,b.coachNumber,
+          b.seat,b.preference,b.boardingNote,b.quota,b.berthType,b.reason]
+          .map(value=>String(value??'')).join(' ').toLowerCase();
+        return terms.every(term=>searchable.includes(term));
+      });
+      const pageSize=75,total=matches.length;
+      const totalPages=Math.max(1,Math.ceil(total/pageSize));
+      const page=Math.min(rawPage,totalPages);
+      return send(res,200,{ok:true,total,page,totalPages,pageSize,
+        rows:matches.slice((page-1)*pageSize,page*pageSize),
+        trains:[...trainChoices.values()].sort((a,b)=>a.id.localeCompare(b.id,undefined,{numeric:true}))});
+    }
     if(p==='/api/admin/booking-count' && req.method==='GET'){
       await auth(req,true);
       const total=db.prepare('SELECT COUNT(*) AS n FROM bookings').get().n;
@@ -1475,6 +1517,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const admin=await auth(req,true);csrf(req,admin);
       const pnr=singleBookingDelete[1],input=await body(req);
       if(input.confirm!==('DELETE '+pnr))fail(400,'Type the exact PNR to confirm this permanent deletion.');
+      const reason=String(input.reason||'').replace(/[\x00-\x1F\x7F]/g,' ').trim();
+      if(reason.length<3||reason.length>160)fail(400,'Provide a deletion reason (3-160 characters).');
       const expectedStatus=String(input.expectedStatus||'');
       if(!expectedStatus || expectedStatus.length>40)fail(400,'Booking status is missing. Refresh All Bookings.');
       let previousStatus;
@@ -1490,7 +1534,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const currentTrain=train(booking.trainId);
         if(booking.status==='Confirmed')promoteQueues(currentTrain,booking.date);
         else if(['RAC','Waitlisted'].includes(booking.status))renumberQueues(currentTrain,booking.date);
-        audit(admin,'ADMIN DELETE SINGLE BOOKING: '+pnr+' ('+previousStatus+')');
+        audit(admin,'ADMIN DELETE SINGLE BOOKING: '+pnr+' ('+previousStatus+') | Reason: '+reason);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true,deleted:1,pnr,previousStatus});
@@ -1618,7 +1662,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
     if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(!['Confirmed','Rejected'].includes(b.status))fail(403,'PDF is available for confirmed or rejected bookings only.');if(b.status==='Rejected')await rejectedPdf(res,b);else await pdf(res,b);return true;}
     const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
-    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}`);return send(res,200,b);}
+    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);}
     return false;
   }
   return {isOpen,handle,interaction,notify};
