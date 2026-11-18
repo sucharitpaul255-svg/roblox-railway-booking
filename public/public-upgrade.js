@@ -200,6 +200,7 @@
   let routeResultData = new Map();
   let activeTab = 'overview';
   let version = 0;
+  const bookingSearchState={trainId:'',q:'',page:1};
 
   function error(e) {
     console.error('Swift Rail Admin:', e);
@@ -1053,68 +1054,144 @@
     await changeTab('bookings');
     showMessage($('sr-content'),`${response.deleted} bookings permanently cleared.`,true);
   }
+
   async function deleteSingleBooking(booking) {
     const pnr=String(booking.pnr||'');
-    if(!/^SR[A-F0-9]{8}$/.test(pnr))throw Error('Invalid booking PNR. Refresh All Bookings.');
-    // One clear Yes/Cancel confirmation; admins never have to retype the PNR.
-    // The server still independently verifies admin authentication, CSRF,
-    // exact PNR, current booking status, and deletes one record only.
-    if(!confirm('Delete ONLY booking '+pnr+' ('+booking.passenger+')?\n\nThis permanently removes this ticket. Continue?'))return;
+    if(!/^SR[A-F0-9]{8}$/.test(pnr))throw Error('Invalid PNR. Refresh All Bookings.');
+    const answer=prompt('Enter reason for deleting '+pnr+' (3–160 characters):','');
+    if(answer===null)return;
+    const reason=answer.replace(/[\x00-\x1F\x7F]/g,' ').trim();
+    if(reason.length<3||reason.length>160)throw Error('Reason must be 3–160 characters. Nothing was deleted.');
+    if(!confirm('Delete ONLY booking '+pnr+' ('+booking.passenger+')?\n\nReason: '+reason+'\n\nOther bookings remain safe.'))return;
     const result=await api('/api/admin/tickets/'+encodeURIComponent(pnr)+'/delete','POST',{
-      confirm:'DELETE '+pnr,expectedStatus:booking.status
+      confirm:'DELETE '+pnr,expectedStatus:booking.status,reason
     });
-    if(result.deleted!==1 || result.pnr!==pnr)throw Error('Deletion was not confirmed by the server. Refresh the list.');
+    if(result.deleted!==1||result.pnr!==pnr)throw Error('Server did not confirm the deletion.');
     await changeTab('bookings');
-    showMessage($('sr-content'),'Deleted booking '+pnr+' only. All other booking records were retained.',true);
+    showMessage($('sr-content'),'Deleted '+pnr+' only. Reason recorded in Audit Log.',true);
   }
+
+  const formatIST=date=>{
+    if(!date)return 'Not recorded';
+    const d=new Date(date);
+    if(!Number.isFinite(d.getTime()))return String(date);
+    return new Intl.DateTimeFormat('en-IN',{
+      timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',
+      hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true
+    }).format(d)+' IST';
+  };
+
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
-    const [list,countData]=await Promise.all([
-      api(pending?'/api/admin/pending':'/api/admin/bookings'),
+    const parameters=new URLSearchParams({
+      trainId:bookingSearchState.trainId,q:bookingSearchState.q,page:String(bookingSearchState.page)
+    });
+    const [response,stats]=await Promise.all([
+      api(pending?'/api/admin/pending':'/api/admin/bookings/search?'+parameters.toString()),
       api('/api/admin/booking-count')
     ]);
-    if(request!==version) return;
+    if(request!==version)return;
+    const list=pending?response:response.rows;
+    if(!pending)bookingSearchState.page=response.page;
     const out=page(pending?'Pending Approvals':'All Bookings');
-    out.append(el('p',`${countData.total} total bookings • ${countData.byStatus.Confirmed||0} confirmed • ${countData.byStatus.Pending||0} pending`, 'sr-note'));
+    out.append(el('p',stats.total+' total bookings • '+(stats.byStatus.Confirmed||0)+
+      ' confirmed • '+(stats.byStatus.Pending||0)+' pending','sr-note'));
     const toolbar=row(btn('Refresh',()=>changeTab(pending?'pending':'bookings')));
     if(!pending){
-      const archiveMenu=el('div',undefined,'sr-archive-menu');
-      archiveMenu.hidden=true;
-      archiveMenu.append(
-        el('p','Choose a download format for all booking records, including confirmed, pending, cancelled and rejected tickets.','sr-note'),
-        row(
-          btn('Export as Excel (.xlsx)',()=>downloadBookingArchive('xlsx','all'),'primary'),
-          btn('Export as PDF (.pdf)',()=>downloadBookingArchive('pdf','all'),'primary')
-        )
-      );
+      const archive=el('div',undefined,'sr-archive-menu');archive.hidden=true;
+      archive.append(el('p','Choose a download format for all booking records.','sr-note'),
+        row(btn('Export as Excel (.xlsx)',()=>downloadBookingArchive('xlsx','all'),'primary'),
+          btn('Export as PDF (.pdf)',()=>downloadBookingArchive('pdf','all'),'primary')));
       const exportButton=btn('Export All Booking Data',()=>{
-        archiveMenu.hidden=!archiveMenu.hidden;
-        exportButton.setAttribute('aria-expanded',String(!archiveMenu.hidden));
+        archive.hidden=!archive.hidden;
+        exportButton.setAttribute('aria-expanded',String(!archive.hidden));
       },'primary');
       exportButton.setAttribute('aria-expanded','false');
-      toolbar.append(
-        btn('Clear All Bookings',()=>clearAllBookings(countData.total),'danger'),
-        exportButton
-      );
-      out.append(toolbar,archiveMenu);
-      out.append(el('p','Export a PDF or Excel backup before clearing records. Deletion is permanent.','sr-note'));
-    }else{
-      out.append(toolbar);
-    }
-    if(!list.length) {out.append(el('p','No bookings found.','sr-note'));return;}
-    for(const b of list) {
+      toolbar.append(btn('Clear All Bookings',()=>clearAllBookings(stats.total),'danger'),exportButton);
+      out.append(toolbar,archive,el('p','Export a backup before clearing bookings. Deletion is permanent.','sr-note'));
+      const panel=el('div',undefined,'sr-card');
+      const filters=el('div');filters.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;align-items:end;';
+      const trainField=selectField('Filter by Train',
+        [{value:'',label:'All trains'},...(response.trains||[]).map(t=>({value:t.id,label:t.id+' — '+t.name}))],
+        bookingSearchState.trainId);
+      const searchField=field('Search bookings',bookingSearchState.q);
+      searchField.input.placeholder='PNR, name, Roblox, Discord, train, station…';
+      const applyFilters=()=>{
+        bookingSearchState.trainId=trainField.input.value;
+        bookingSearchState.q=searchField.input.value.trim();
+        bookingSearchState.page=1;
+        void changeTab('bookings');
+      };
+      searchField.input.addEventListener('keydown',event=>{
+        if(event.key==='Enter'){event.preventDefault();applyFilters();}
+      });
+      trainField.input.addEventListener('change',applyFilters);
+      filters.append(trainField.wrapper,searchField.wrapper,
+        btn('Search',applyFilters,'primary'),
+        btn('Clear Filters',()=>{
+          bookingSearchState.trainId='';bookingSearchState.q='';bookingSearchState.page=1;
+          void changeTab('bookings');
+        }));
+      panel.append(filters);
+      out.append(panel,el('p',response.total+' matching bookings • Page '+response.page+
+        ' of '+response.totalPages,'sr-note'));
+    }else out.append(toolbar);
+
+    if(!list.length){out.append(el('p','No matching bookings found.','sr-note'));return;}
+    for(const b of list){
       const card=el('div',undefined,'sr-card');
-      const displayStatus=b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status;
-      card.append(el('strong',`${b.pnr} • ${b.passenger} • ${displayStatus}`),el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
-      if(b.status==='Pending') card.append(row(btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),btn('Reject',()=>rejectBooking(b.pnr),'danger')));
-      if(b.status==='Confirmed') card.append(el('p','Coach '+(b.coachNumber||1)+', Seat '+b.seat,'sr-note'));
+      const displayStatus=b.status==='RAC'?'RAC '+(b.queueNumber||1):
+        b.status==='Waitlisted'?'WL '+(b.queueNumber||1):b.status;
+      card.append(el('strong',b.pnr+' • '+b.passenger+' • '+displayStatus),
+        el('p',(b.trainName||'Train')+' ['+(b.trainId||'—')+'] • '+b.from+' → '+b.to+
+          ' • '+b.date+' • '+b.coach,'sr-note'),
+        el('p','Requested Seat / Berth Preference: '+(b.preference||'No preference'),'sr-note'),
+        el('p','Roblox: '+(b.robloxUsername||'—')+' • Discord: '+(b.discordUsername||'—')+
+          ' • Quota: '+(({GN:'General',DP:'Duty Pass',TQ:'Tatkal (legacy)'})[b.quota]||b.quota||'General'),'sr-note'));
+      if(b.status==='Pending')card.append(row(
+        btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),
+        btn('Reject',()=>rejectBooking(b.pnr),'danger')));
+      if(b.status==='Confirmed')card.append(el('p','Coach '+(b.coachId||b.coachNumber||1)+
+        ', Seat '+b.seat+(b.berthType?' • '+b.berthType:''),'sr-note'));
       if(String(b.boardingNote||'').trim()){
         const note=el('p','Passenger Boarding Note: '+String(b.boardingNote).trim(),'sr-note');
         note.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #da7833;background:#fffaf3;padding:9px 11px;border-radius:7px;color:#17365b';
         card.append(note);
       }
+      const details=el('details');details.style.marginTop='11px';
+      details.append(el('summary','View all passenger / booking details'));
+      const info=el('div');info.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:7px 16px;margin-top:10px;';
+      for(const [label,value] of [
+        ['Passenger name',b.passenger],['Roblox username',b.robloxUsername],
+        ['Discord username',b.discordUsername],['Discord user ID',b.userId],
+        ['Train number',b.trainId],['Train name',b.trainName],
+        ['Boarding from',b.from],['Destination',b.to],['Journey date',b.date],
+        ['Departure',b.departure],['Class',b.coach],['Quota',b.quota],
+        ['Seat preference',b.preference],['Coach ID',b.coachId],
+        ['Coach number',b.coachNumber],['Seat number',b.seat],['Berth type',b.berthType],
+        ['Age (legacy)',b.age],['Gender (legacy)',b.gender],
+        ['Citizenship (legacy)',b.citizenship],['Country (legacy)',b.countryName],
+        ['Demo card style',b.demoCardBrand],
+        ['Booking created',b.createdAt?formatIST(b.createdAt):''],
+        ['Confirmed at',b.confirmedAt?formatIST(b.confirmedAt):''],
+        ['Rejection / cancellation reason',b.reason]
+      ]){
+        if(value!==null&&value!==undefined&&value!=='')info.append(el('p',label+': '+value,'sr-note'));
+      }
+      details.append(info);card.append(details);
       if(!pending)card.append(row(btn('Delete This Booking',()=>deleteSingleBooking(b),'danger')));
       out.append(card);
+    }
+    if(!pending&&response.totalPages>1){
+      const previous=btn('← Previous',()=>{
+        bookingSearchState.page=Math.max(1,bookingSearchState.page-1);void changeTab('bookings');
+      });
+      previous.disabled=response.page<=1;
+      const next=btn('Next →',()=>{
+        bookingSearchState.page=Math.min(response.totalPages,bookingSearchState.page+1);void changeTab('bookings');
+      });
+      next.disabled=response.page>=response.totalPages;
+      out.append(row(previous,el('span','Page '+response.page+' / '+response.totalPages),next));
     }
   }
   async function reservationQueue(request) {
@@ -1220,7 +1297,7 @@
     const out=page('Audit Log');
     for(const r of rows) {
       const card=el('div',undefined,'sr-card');
-      card.append(el('strong',r.action),el('p',`${r.at} • Actor ${r.actor}`,'sr-note')); out.append(card);
+      card.append(el('strong',r.action),el('p',formatIST(r.at)+' • Actor '+String(r.actor||'Unknown'),'sr-note')); out.append(card);
     }
   }
 
