@@ -1,3 +1,4 @@
+// Swift Rail booking note + single PNR delete · verified full-file update · 2026-11-18
 // Swift Rail — Integrated Admin Portal
 // Complete replacement for public/public-upgrade.js
 (() => {
