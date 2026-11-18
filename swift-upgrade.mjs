@@ -1468,6 +1468,32 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const statuses=db.prepare('SELECT status,COUNT(*) AS n FROM bookings GROUP BY status').all();
       return send(res,200,{total,byStatus:Object.fromEntries(statuses.map(x=>[x.status,x.n]))});
     }
+    // Permanently delete ONLY the explicitly confirmed PNR. Admin-only + CSRF.
+    const singleBookingDelete=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/delete$/);
+    if(singleBookingDelete && req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const pnr=singleBookingDelete[1],input=await body(req);
+      if(input.confirm!==('DELETE '+pnr))fail(400,'Type the exact PNR to confirm this permanent deletion.');
+      const expectedStatus=String(input.expectedStatus||'');
+      if(!expectedStatus || expectedStatus.length>40)fail(400,'Booking status is missing. Refresh All Bookings.');
+      let previousStatus;
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const booking=getTicket(pnr);
+        if(!booking)fail(404,'This booking was already deleted. Refresh All Bookings.');
+        if(booking.status!==expectedStatus)fail(409,'This booking changed since the page loaded. Refresh All Bookings before deleting.');
+        const removed=db.prepare('DELETE FROM bookings WHERE pnr=? AND status=?').run(pnr,expectedStatus).changes;
+        if(removed!==1)fail(409,'Booking changed. No booking was deleted.');
+        previousStatus=booking.status;
+        // Keep the normal seat release and RAC/WL numbering rules.
+        const currentTrain=train(booking.trainId);
+        if(booking.status==='Confirmed')promoteQueues(currentTrain,booking.date);
+        else if(['RAC','Waitlisted'].includes(booking.status))renumberQueues(currentTrain,booking.date);
+        audit(admin,'ADMIN DELETE SINGLE BOOKING: '+pnr+' ('+previousStatus+')');
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,deleted:1,pnr,previousStatus});
+    }
     if(p==='/api/admin/clear-all-bookings' && req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);
       const data=await body(req);

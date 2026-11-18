@@ -1052,6 +1052,20 @@
     await changeTab('bookings');
     showMessage($('sr-content'),`${response.deleted} bookings permanently cleared.`,true);
   }
+  async function deleteSingleBooking(booking) {
+    const pnr=String(booking.pnr||'');
+    if(!/^SR[A-F0-9]{8}$/.test(pnr))throw Error('Invalid booking PNR. Refresh All Bookings.');
+    if(!confirm('Permanently delete ONLY booking '+pnr+' ('+booking.passenger+')?\n\nThis PNR will no longer work in My Tickets, ticket PDF or Roblox sync. This cannot be undone without a database backup. Other bookings will remain.'))return;
+    const typed=prompt('To confirm, type this booking PNR exactly: '+pnr);
+    if(typed===null)return;
+    if(typed.trim()!==pnr)throw Error('PNR did not match. Nothing was deleted.');
+    const result=await api('/api/admin/tickets/'+encodeURIComponent(pnr)+'/delete','POST',{
+      confirm:'DELETE '+pnr,expectedStatus:booking.status
+    });
+    if(result.deleted!==1 || result.pnr!==pnr)throw Error('Deletion was not confirmed by the server. Refresh the list.');
+    await changeTab('bookings');
+    showMessage($('sr-content'),'Deleted booking '+pnr+' only. All other booking records were retained.',true);
+  }
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
     const [list,countData]=await Promise.all([
@@ -1092,7 +1106,13 @@
       const displayStatus=b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status;
       card.append(el('strong',`${b.pnr} • ${b.passenger} • ${displayStatus}`),el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
       if(b.status==='Pending') card.append(row(btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),btn('Reject',()=>rejectBooking(b.pnr),'danger')));
-      if(b.status==='Confirmed') card.append(el('p',`Coach ${b.coachNumber||1}, Seat ${b.seat}`,'sr-note'));
+      if(b.status==='Confirmed') card.append(el('p','Coach '+(b.coachNumber||1)+', Seat '+b.seat,'sr-note'));
+      if(String(b.boardingNote||'').trim()){
+        const note=el('p','Passenger Boarding Note: '+String(b.boardingNote).trim(),'sr-note');
+        note.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #da7833;background:#fffaf3;padding:9px 11px;border-radius:7px;color:#17365b';
+        card.append(note);
+      }
+      if(!pending)card.append(row(btn('Delete This Booking',()=>deleteSingleBooking(b),'danger')));
       out.append(card);
     }
   }
