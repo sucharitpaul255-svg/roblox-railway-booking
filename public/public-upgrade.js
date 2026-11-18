@@ -1056,10 +1056,10 @@
   async function deleteSingleBooking(booking) {
     const pnr=String(booking.pnr||'');
     if(!/^SR[A-F0-9]{8}$/.test(pnr))throw Error('Invalid booking PNR. Refresh All Bookings.');
-    if(!confirm('Permanently delete ONLY booking '+pnr+' ('+booking.passenger+')?\n\nThis PNR will no longer work in My Tickets, ticket PDF or Roblox sync. This cannot be undone without a database backup. Other bookings will remain.'))return;
-    const typed=prompt('To confirm, type this booking PNR exactly: '+pnr);
-    if(typed===null)return;
-    if(typed.trim()!==pnr)throw Error('PNR did not match. Nothing was deleted.');
+    // One clear Yes/Cancel confirmation; admins never have to retype the PNR.
+    // The server still independently verifies admin authentication, CSRF,
+    // exact PNR, current booking status, and deletes one record only.
+    if(!confirm('Delete ONLY booking '+pnr+' ('+booking.passenger+')?\n\nThis permanently removes this ticket. Continue?'))return;
     const result=await api('/api/admin/tickets/'+encodeURIComponent(pnr)+'/delete','POST',{
       confirm:'DELETE '+pnr,expectedStatus:booking.status
     });
