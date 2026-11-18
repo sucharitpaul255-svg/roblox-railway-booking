@@ -1,3 +1,4 @@
+// Swift Rail booking note + single PNR delete · verified full-file update · 2026-11-18
 // Swift Rail — coach-aware ticket backend. Complete replacement.
 import crypto from 'node:crypto';
 import {deflateRawSync} from 'node:zlib';
