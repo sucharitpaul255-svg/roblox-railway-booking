@@ -744,6 +744,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // Short caching and shared in-flight requests avoid repeated Discord calls.
   const auditActorCache = new Map();
   const auditActorInFlight = new Map();
+  // Audit display is optional. Never burst Discord /users lookups when
+  // administrators open/reload the Audit Log during a busy public event.
+  const AUDIT_LOOKUP_SPACING_MS = 600;
+  const AUDIT_LOOKUP_PER_PAGE = 8;
+  let auditLookupNextTime = 0;
+  let auditLookupBlockedUntil = 0;
   async function auditActorUsername(actorId) {
     const id = String(actorId ?? '').trim();
     if (!/^\d{16,22}$/.test(id)) return id || 'Unknown';
@@ -752,22 +758,36 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if (auditActorInFlight.has(id)) return auditActorInFlight.get(id);
     const promise = (async () => {
       let name = id;
-      let ttl = 60_000;
-      if (env.DISCORD_BOT_TOKEN) {
-        try {
-          const response = await fetch(`${API}/users/${encodeURIComponent(id)}`, {
-            headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` },
-            signal: AbortSignal.timeout(3500)
-          });
-          if (response.ok) {
-            const user = await response.json();
-            if (user && user.id === id && typeof user.username === 'string' && user.username.trim()) {
-              name = `@${user.username.trim()}`;
-              ttl = 6 * 60 * 60 * 1000;
+      // Cache unsuccessful lookups too, avoiding repeated invalid requests.
+      let ttl = 10 * 60 * 1000;
+      if (env.DISCORD_BOT_TOKEN && Date.now() >= auditLookupBlockedUntil) {
+        // Reserve each lookup slot synchronously to prevent a Promise.all burst.
+        const now = Date.now();
+        const delay = Math.max(0, auditLookupNextTime - now);
+        auditLookupNextTime = Math.max(now, auditLookupNextTime) + AUDIT_LOOKUP_SPACING_MS;
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (Date.now() >= auditLookupBlockedUntil) {
+          try {
+            const response = await fetch(`${API}/users/${encodeURIComponent(id)}`, {
+              headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` },
+              signal: AbortSignal.timeout(3500)
+            });
+            if (response.status === 429) {
+              const seconds = Number(response.headers.get('retry-after'));
+              const wait = Number.isFinite(seconds) && seconds > 0
+                ? Math.min(300_000, Math.max(30_000, seconds * 1000))
+                : 60_000;
+              auditLookupBlockedUntil = Date.now() + wait;
+            } else if (response.ok) {
+              const user = await response.json();
+              if (user && user.id === id && typeof user.username === 'string' && user.username.trim()) {
+                name = `@${user.username.trim()}`;
+                ttl = 24 * 60 * 60 * 1000;
+              }
             }
+          } catch (_error) {
+            // Discord being temporarily unreachable must never block Audit Log.
           }
-        } catch (_error) {
-          // Discord being temporarily unreachable must not break Audit Log.
         }
       }
       if (auditActorCache.size >= 250) auditActorCache.clear();
@@ -787,7 +807,17 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       await auth(req, true);
       const rows = db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 100').all();
       const actors = [...new Set(rows.map(r => String(r.actor ?? '')))];
-      const resolved = await Promise.all(actors.map(async id => [id, await auditActorUsername(id)]));
+      let auditRequestBudget = AUDIT_LOOKUP_PER_PAGE;
+      const resolved = await Promise.all(actors.map(async id => {
+        const cached = auditActorCache.get(id);
+        if (cached && cached.until > Date.now()) return [id, cached.name];
+        if (auditActorInFlight.has(id)) return [id, await auditActorUsername(id)];
+        // Return IDs for remaining actors instead of issuing a large API burst.
+        // A later refresh may resolve more while existing names stay cached.
+        if (auditRequestBudget <= 0 || Date.now() < auditLookupBlockedUntil) return [id, id];
+        auditRequestBudget--;
+        return [id, await auditActorUsername(id)];
+      }));
       const names = new Map(resolved);
       return send(res, 200, rows.map(row => {
         const action=String(row.action||'');
