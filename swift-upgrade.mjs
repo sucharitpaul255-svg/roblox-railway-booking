@@ -564,6 +564,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       .map(candidate=>{
         const leg=routeLeg(candidate,b.from,b.to);
         if(!leg)return null;
+        if(!boardableStops(candidate,b.from,b.to).some(stop=>stop.name===(b.boardingAt||b.from)))return null;
         const seats=available(candidate,b.date,b.coach,leg.from,leg.to);
         if(seats<=0)return null;
         const selected=choose({...b,trainId:candidate.id});
