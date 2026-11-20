@@ -597,126 +597,199 @@
   // Destination cover cropper: client-side only. Existing photo endpoints,
   // catalog fields and public card CSS remain unchanged. The crop is applied
   // to the pending photo, never to the saved destination until Save is clicked.
+  // Compact in-dialog destination photo crop studio, used independently by
+  // Destinations > Edit and Settings > Destination Cover Images. Neither
+  // workflow changes the published image until its existing Save is clicked.
   function destinationCropTool(getSource,onApplied) {
+    if(!document.getElementById('sr-crop-v2-styles')) {
+      const sheet=el('style');sheet.id='sr-crop-v2-styles';
+      sheet.textContent=`
+        .sr-crop-v2-layer {position:fixed;inset:0;z-index:2147483000;display:none;align-items:center;justify-content:center;padding:12px;background:transparent;border:0;width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;overflow:auto;overscroll-behavior:contain;margin:auto} .sr-crop-v2-layer::backdrop{background:rgba(5,18,38,.83)}
+        .sr-crop-v2-window {font:14px system-ui,sans-serif;width:min(760px,100%);max-height:min(720px,calc(100dvh - 24px));overflow:auto;background:#fff7ed;color:#193b62;border:1px solid #d8a97a;border-radius:18px;box-shadow:0 22px 90px #0009;padding:18px}
+        .sr-crop-v2-head {display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+        .sr-crop-v2-head strong {font-size:18px;color:#17365c}
+        .sr-crop-v2-body {display:grid;grid-template-columns:minmax(0,1fr) 215px;gap:14px;align-items:start}
+        .sr-crop-v2-stage {min-height:282px;display:flex;align-items:center;justify-content:center;padding:10px;background:radial-gradient(circle at 50% 35%,#263e5d,#101b2b);border:1px solid #304d6a;border-radius:13px;overflow:hidden}
+        canvas.sr-crop-v2-canvas {display:block;width:auto;height:auto;max-width:100%;max-height:255px;border:2px solid #f28a3e;border-radius:8px;cursor:grab;touch-action:none;user-select:none;box-shadow:0 3px 24px #0005}
+        .sr-crop-v2-window button{cursor:pointer;border:1px solid #d5ac88;padding:9px 12px;border-radius:9px;background:#fff1e3;color:#17365b;font:600 13px system-ui,sans-serif}.sr-crop-v2-window button.primary{background:#173965;border-color:#173965;color:#fff}.sr-crop-v2-window button:disabled{opacity:.55;cursor:not-allowed}.sr-crop-v2-options {display:grid;gap:11px}
+        .sr-crop-v2-options label {display:grid;gap:5px;font-weight:700;font-size:12px}
+        .sr-crop-v2-options input[type=range],.sr-crop-v2-options select {width:100%;box-sizing:border-box}
+        .sr-crop-v2-options select {padding:9px;border:1px solid #c7a485;border-radius:9px;background:#fff;color:#15365b}
+        .sr-crop-v2-foot {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:14px}
+        .sr-crop-v2-help {color:#59708a;font-size:12px;margin:7px 0 11px;line-height:1.5}
+        .sr-crop-v2-message {font-size:12px;color:#265578;min-height:18px;margin:8px 0}
+        @media(max-width:600px){.sr-crop-v2-window{padding:13px}.sr-crop-v2-body{grid-template-columns:1fr}.sr-crop-v2-stage{min-height:180px}canvas.sr-crop-v2-canvas{max-height:205px}}
+      `;
+      document.head.append(sheet);
+    }
     const wrapper=el('div');
-    wrapper.style.cssText='display:grid;gap:9px;margin:12px 0 16px;';
-    const open=btn('Crop / Reposition Image',async()=>{
-      const src=String(getSource()||'').trim();
-      if(!src){status.textContent='Upload an image or paste an HTTPS image URL first.';return;}
-      panel.hidden=false;panel.style.display='grid';
-      status.textContent='Loading image for cropping…';
-      apply.disabled=true;
-      let image;
-      try{
-        image=await new Promise((resolve,reject)=>{
-          const picture=new Image();
-          // For a third-party URL, its server must permit cross-origin canvas
-          // usage. Same-origin destination-cover URLs and uploads are supported.
-          picture.crossOrigin='anonymous';
-          picture.onload=()=>resolve(picture);
-          picture.onerror=()=>reject(Error('This image cannot be cropped directly. Download it and use Upload Image instead.'));
-          picture.src=src;
-        });
-      }catch(err){status.textContent=err.message;return;}
-      if(!panel.isConnected)return;
-      activeImage=image;
-      zoom.value='1';
-      focusX=.5;focusY=.5;
-      renderCrop();
-      apply.disabled=false;
-      status.textContent='Drag the picture or adjust Zoom, then click Apply Crop. Save Destination afterward.';
-    });
-    const status=el('p','Choose the portion of the photo to display on destination cards.','sr-note');
+    wrapper.style.cssText='display:grid;gap:6px;margin:10px 0 14px;';
+    const status=el('p','Fine-tune the destination photo before saving.','sr-note');
     status.setAttribute('aria-live','polite');
-    const panel=el('div');panel.hidden=true;
-    panel.style.cssText='border:1px solid #d6b28d;border-radius:12px;padding:12px;background:#fff7ed;display:grid;gap:10px;justify-items:start;';
-    const instruction=el('p','Drag the image inside the portrait preview to choose the visible section. This 4:5 frame matches the desktop destination cards.','sr-note');
-    const canvas=el('canvas');
-    canvas.width=360;canvas.height=450;
-    canvas.style.cssText='display:block;width:min(100%,360px);aspect-ratio:4/5;height:auto;background:#142e4d;border:3px solid #d87428;border-radius:9px;cursor:grab;touch-action:none;user-select:none;';
+    const layer=el('dialog',undefined,'sr-crop-v2-layer');
+    layer.hidden=true;
+    const dialog=el('div',undefined,'sr-crop-v2-window');
+    dialog.setAttribute('role','dialog');
+    dialog.setAttribute('aria-modal','true');
+    dialog.setAttribute('aria-label','Destination Photo Crop Studio');
+    const header=el('div',undefined,'sr-crop-v2-head');
+    header.append(el('strong','Destination Photo Crop Studio'));
+    const close=btn('✕ Close',()=>closeStudio());
+    header.append(close);
+    const help=el('p','Drag the photo to move it. Zoom to choose the exact part that stays visible. Use the Card crop for destination tiles, or Wide crop for a horizontal image.','sr-crop-v2-help');
+    const body=el('div',undefined,'sr-crop-v2-body');
+    const stage=el('div',undefined,'sr-crop-v2-stage');
+    const canvas=el('canvas',undefined,'sr-crop-v2-canvas');
+    canvas.width=320;canvas.height=400;
     canvas.setAttribute('role','img');
-    canvas.setAttribute('aria-label','Crop preview: drag to reposition the photo');
-    const zoomLabel=el('label','Zoom');
-    zoomLabel.style.cssText='display:grid;gap:5px;width:min(100%,360px);font-size:12px;font-weight:700;color:#193b62;';
+    canvas.setAttribute('aria-label','Live crop preview — drag to move the photograph');
+    stage.append(canvas);
+    const controls=el('div',undefined,'sr-crop-v2-options');
+    const modeLabel=el('label','CROP STYLE');
+    const mode=el('select');
+    for(const [value,name] of [
+      ['card','Destination Card · 4:5'],
+      ['wide','Wide Landscape · 16:9'],
+      ['square','Square · 1:1']
+    ]) {
+      const option=el('option',name);option.value=value;mode.append(option);
+    }
+    mode.value='card';modeLabel.append(mode);
+    const zoomLabel=el('label','ZOOM');
     const zoom=el('input');zoom.type='range';zoom.min='1';zoom.max='3';zoom.step='0.05';zoom.value='1';
-    zoom.setAttribute('aria-label','Photo crop zoom');
-    zoomLabel.append(zoom);
-    const apply=btn('Apply Crop',async()=>{
-      if(!activeImage)throw Error('Load an image before cropping.');
-      // JPEG is universally supported in Roblox-website browsers and is
-      // below the current server-side 750 KB PNG/JPEG/WebP upload limit.
-      const output=document.createElement('canvas');
-      output.width=640;output.height=800;
-      const ctx=output.getContext('2d');
-      if(!ctx)throw Error('Your browser does not support canvas cropping.');
-      const box=photoBox(output.width,output.height);
-      ctx.fillStyle='#15365a';ctx.fillRect(0,0,output.width,output.height);
-      ctx.drawImage(activeImage,box.x,box.y,box.w,box.h);
-      let encoded='';
+    zoom.setAttribute('aria-label','Crop zoom');zoomLabel.append(zoom);
+    const xLabel=el('label','HORIZONTAL POSITION');
+    const x=el('input');x.type='range';x.min='0';x.max='100';x.step='1';x.value='50';
+    x.setAttribute('aria-label','Horizontal photo position');xLabel.append(x);
+    const yLabel=el('label','VERTICAL POSITION');
+    const y=el('input');y.type='range';y.min='0';y.max='100';y.step='1';y.value='50';
+    y.setAttribute('aria-label','Vertical photo position');yLabel.append(y);
+    const reset=btn('↺ Reset View',()=>{
+      mode.value='card';zoom.value='1';x.value='50';y.value='50';focusX=.5;focusY=.5;draw();
+    });
+    controls.append(modeLabel,zoomLabel,xLabel,yLabel,reset);
+    body.append(stage,controls);
+    const message=el('p','Choose the section to keep.','sr-crop-v2-message');
+    message.setAttribute('aria-live','polite');
+    const footer=el('div',undefined,'sr-crop-v2-foot');
+    const cancel=btn('Cancel',()=>closeStudio());
+    const apply=btn('✓ Apply Crop',async()=>{
+      if(!image)return;
+      apply.disabled=true;
+      message.textContent='Preparing cropped image…';
       try{
-        for(const quality of [.86,.75,.62,.5]){
-          encoded=output.toDataURL('image/jpeg',quality);
-          const size=Math.ceil((encoded.split(',')[1]||'').length*3/4);
-          if(size<=740000)break;
-          encoded='';
+        const dims={card:[640,800],wide:[960,540],square:[720,720]}[mode.value]||[640,800];
+        const result=document.createElement('canvas');
+        result.width=dims[0];result.height=dims[1];
+        const context=result.getContext('2d');
+        if(!context)throw Error('Canvas is not available in this browser.');
+        const bounds=imageBounds(result.width,result.height);
+        context.fillStyle='#15365a';context.fillRect(0,0,result.width,result.height);
+        context.drawImage(image,bounds.left,bounds.top,bounds.width,bounds.height);
+        let url='';
+        for(const quality of [.88,.76,.64,.5,.37]) {
+          const candidate=result.toDataURL('image/jpeg',quality);
+          const size=Math.ceil((candidate.split(',')[1]||'').length*3/4);
+          if(size<=740000){url=candidate;break;}
         }
+        if(!url)throw Error('Cropped image exceeds 750 KB. Try a smaller input.');
+        onApplied(url);
+        status.textContent='Crop applied to the preview. Click the regular Save Destination / Save Destination Image button to publish it.';
+        status.className='sr-good';
+        closeStudio();
       }catch(err){
-        throw Error('This photo host blocks browser crop exports. Download the image and upload it directly, then crop again.');
-      }
-      if(!encoded)throw Error('Cropped image is too large. Choose a simpler image under 750 KB.');
-      onApplied(encoded);
-      status.textContent='Crop applied to preview. Click Save Destination / Save Destination Image to publish it.';
-      panel.hidden=true;panel.style.display='none';
+        message.textContent=/SecurityError|taint|cross.origin/i.test(String(err?.message||err))
+          ? 'This photo host blocks cropping. Download the image, then Upload Image and crop the local file.'
+          : String(err?.message||err);
+      }finally{apply.disabled=!image;}
     },'primary');
     apply.disabled=true;
-    const cancel=btn('Cancel Crop',()=>{panel.hidden=true;panel.style.display='none';status.textContent='Crop cancelled. Existing saved photo is unchanged.';});
-    panel.append(instruction,canvas,zoomLabel,row(apply,cancel));
-    wrapper.append(open,panel,status);
-    let activeImage=null,focusX=.5,focusY=.5,drag=null;
-    function clamp(x){return Math.max(0,Math.min(1,x));}
-    function photoBox(width,height){
-      if(!activeImage)return {x:0,y:0,w:width,h:height};
-      const naturalW=activeImage.naturalWidth,naturalH=activeImage.naturalHeight;
-      const scale=Math.max(width/naturalW,height/naturalH)*Number(zoom.value);
-      const w=naturalW*scale,h=naturalH*scale;
-      return {x:-(w-width)*focusX,y:-(h-height)*focusY,w,h};
+    footer.append(cancel,apply);
+    dialog.append(header,help,body,message,footer);
+    layer.append(dialog);
+    layer.addEventListener('click',event=>{if(event.target===layer)closeStudio();});
+    layer.addEventListener('cancel',event=>{event.preventDefault();closeStudio();});
+    layer.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeStudio();}
+    });
+    const open=btn('✂ Crop Photo',async()=>{
+      const src=String(getSource()||'').trim();
+      if(!src){status.textContent='Choose an image first (upload a file or paste an HTTPS URL).';return;}
+      document.body.append(layer);layer.hidden=false;layer.style.display='flex';
+      if(!layer.open)layer.showModal();
+      message.textContent='Loading image…';
+      apply.disabled=true;image=null;
+      try{
+        const requested=++loadVersion;
+        const photo=await new Promise((resolve,reject)=>{
+          const pic=new Image();
+          if(/^https?:\/\//.test(src))pic.crossOrigin='anonymous';
+          pic.onload=()=>resolve(pic);
+          pic.onerror=()=>reject(Error('Cannot load photo for cropping. Download the photo, use Upload Image, then try again.'));
+          pic.src=src;
+        });
+        if(requested!==loadVersion||layer.hidden)return;
+        image=photo;
+        mode.value='card';zoom.value='1';x.value='50';y.value='50';focusX=.5;focusY=.5;
+        draw();apply.disabled=false;
+        message.textContent='Drag the image, choose crop style and zoom. Apply is only a preview until Save.';
+      }catch(err){message.textContent=String(err?.message||err);}
+    },'primary');
+    wrapper.append(open,status);
+    let image=null,focusX=.5,focusY=.5,drag=null,loadVersion=0;
+    function closeStudio(){
+      loadVersion++;drag=null;if(layer.open)layer.close();layer.hidden=true;layer.style.display='none';layer.remove();
     }
-    function renderCrop(){
-      if(!activeImage)return;
+    function clamp(v){return Math.max(0,Math.min(1,v));}
+    function shape(){return {card:4/5,wide:16/9,square:1}[mode.value]||4/5;}
+    function imageBounds(width,height){
+      if(!image)return {left:0,top:0,width,height};
+      const nw=image.naturalWidth,nh=image.naturalHeight;
+      if(!nw||!nh)throw Error('Invalid source photo dimensions.');
+      const fit=Math.max(width/nw,height/nh)*Number(zoom.value);
+      const scaledW=nw*fit,scaledH=nh*fit;
+      return {left:-(scaledW-width)*focusX,top:-(scaledH-height)*focusY,width:scaledW,height:scaledH};
+    }
+    function draw(){
+      if(!image)return;
+      const ratio=shape();
+      canvas.width=ratio>1?480:Math.round(360*ratio);
+      canvas.height=Math.round(canvas.width/ratio);
       const ctx=canvas.getContext('2d');
-      const b=photoBox(canvas.width,canvas.height);
+      if(!ctx)return;
+      const b=imageBounds(canvas.width,canvas.height);
       ctx.clearRect(0,0,canvas.width,canvas.height);
-      ctx.drawImage(activeImage,b.x,b.y,b.w,b.h);
-      ctx.save();
-      ctx.strokeStyle='rgba(255,255,255,.42)';ctx.lineWidth=1;
-      for(const v of [1/3,2/3]){
-        ctx.beginPath();ctx.moveTo(canvas.width*v,0);ctx.lineTo(canvas.width*v,canvas.height);ctx.stroke();
-        ctx.beginPath();ctx.moveTo(0,canvas.height*v);ctx.lineTo(canvas.width,canvas.height*v);ctx.stroke();
+      ctx.drawImage(image,b.left,b.top,b.width,b.height);
+      ctx.strokeStyle='rgba(255,255,255,.50)';ctx.lineWidth=1;
+      for(const pct of [1/3,2/3]){
+        ctx.beginPath();ctx.moveTo(canvas.width*pct,0);ctx.lineTo(canvas.width*pct,canvas.height);ctx.stroke();
+        ctx.beginPath();ctx.moveTo(0,canvas.height*pct);ctx.lineTo(canvas.width,canvas.height*pct);ctx.stroke();
       }
-      ctx.restore();
     }
+    function updateX(v){focusX=clamp(v);x.value=String(Math.round(focusX*100));}
+    function updateY(v){focusY=clamp(v);y.value=String(Math.round(focusY*100));}
+    for(const input of [zoom,mode])input.addEventListener('input',draw);
+    x.addEventListener('input',()=>{updateX(Number(x.value)/100);draw();});
+    y.addEventListener('input',()=>{updateY(Number(y.value)/100);draw();});
     canvas.addEventListener('pointerdown',event=>{
-      if(!activeImage)return;
+      if(!image)return;
       drag={id:event.pointerId,x:event.clientX,y:event.clientY,fx:focusX,fy:focusY};
-      canvas.setPointerCapture(event.pointerId);
-      canvas.style.cursor='grabbing';
+      canvas.setPointerCapture(event.pointerId);canvas.style.cursor='grabbing';
     });
     canvas.addEventListener('pointermove',event=>{
-      if(!drag||drag.id!==event.pointerId||!activeImage)return;
-      const box=photoBox(canvas.width,canvas.height);
-      const cssScaleX=canvas.width/canvas.getBoundingClientRect().width;
-      const cssScaleY=canvas.height/canvas.getBoundingClientRect().height;
-      const overflowX=Math.max(0,box.w-canvas.width),overflowY=Math.max(0,box.h-canvas.height);
-      focusX=overflowX?clamp(drag.fx-(event.clientX-drag.x)*cssScaleX/overflowX):.5;
-      focusY=overflowY?clamp(drag.fy-(event.clientY-drag.y)*cssScaleY/overflowY):.5;
-      renderCrop();
+      if(!drag||drag.id!==event.pointerId||!image)return;
+      const rect=canvas.getBoundingClientRect();
+      const box=imageBounds(canvas.width,canvas.height);
+      const dx=(event.clientX-drag.x)*canvas.width/Math.max(1,rect.width);
+      const dy=(event.clientY-drag.y)*canvas.height/Math.max(1,rect.height);
+      const excessX=Math.max(0,box.width-canvas.width),excessY=Math.max(0,box.height-canvas.height);
+      updateX(excessX?drag.fx-dx/excessX:.5);
+      updateY(excessY?drag.fy-dy/excessY:.5);
+      draw();
     });
-    const finishDrag=()=>{drag=null;canvas.style.cursor='grab';};
-    canvas.addEventListener('pointerup',finishDrag);
-    canvas.addEventListener('pointercancel',finishDrag);
-    zoom.addEventListener('input',renderCrop);
-    // Explicit display keeps the crop controls properly hidden until opened.
-    panel.style.display='none';
+    const endDrag=()=>{drag=null;canvas.style.cursor='grab';};
+    canvas.addEventListener('pointerup',endDrag);
+    canvas.addEventListener('pointercancel',endDrag);
     return {element:wrapper,openCrop:()=>open.click()};
   }
 
