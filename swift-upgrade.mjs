@@ -6,6 +6,8 @@ import {deflateRawSync} from 'node:zlib';
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
 const DEFAULT_FOOD_OPTIONS = Object.freeze(['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan']);
+// Scaled copy of the Swift Rail badge supplied by the owner. Used on both PDF corners.
+const SWIFT_RAIL_BADGE_PNG = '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';
 const CORE = new Set(['SL', '3A', '2A', '1A', 'CC', 'EC', '2S']);
 // Railway Board coach prefixes. Layout variants are coach-design dependent.
 const TYPES = {
@@ -62,7 +64,7 @@ const REPORT_HEADERS = [
   'Class','Coach ID','Coach Number','Seat Number','Berth Type','Seat Preference','Quota',
   'Fictional Card Style','Boarding Note','Request Created (UTC)','Confirmed (UTC)','Rejection / Cancellation Reason',
   'Recorded Age (Legacy)','Recorded Gender (Legacy)','Recorded Citizenship (Legacy)','Recorded Country (Legacy)',
-  'Food Preference'
+  'Food Preference','VIKALP Opt-in','VIKALP Alternate Train','VIKALP Original Train'
 ];
 function reportRow(b){
   const mins = (String(b.departure||'').split(':').map(Number));
@@ -75,7 +77,7 @@ function reportRow(b){
     b.coachId,b.coachNumber,b.seat || '',b.berthType,b.preference,
     ({GN:'General',TQ:'Tatkal (legacy)',DP:'Duty Pass'})[b.quota]||b.quota||'General',
     b.demoCardBrand,b.boardingNote,b.createdAt,b.confirmedAt,b.reason,
-    b.age??'',b.gender??'',b.citizenship??'',b.countryName??'',b.foodPreference||'Not specified'].map(x=>String(x??''));
+    b.age??'',b.gender??'',b.citizenship??'',b.countryName??'',b.foodPreference||'Not specified',b.vikalpOpted?'Yes':'No',b.vikalpTransferredAt?(b.trainName||b.trainId):'',b.vikalpOriginalTrainName||''].map(x=>String(x??''));
 }
 function zipArchive(entries){
   const blocks=[],directory=[];let offset=0;
@@ -113,7 +115,7 @@ function bookingWorkbook(tickets,scope){
   ).join('')}</row>`).join('');
   const lastCol=cellName(REPORT_HEADERS.length-1);
   const styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF17365B"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFECF4FD"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
-  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20,24][i]}" customWidth="1"/>`).join('');
+  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20,24,20,30,30][i]}" customWidth="1"/>`).join('');
   const ws=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${rows.length}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${cols}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastCol}${rows.length}"/><pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`;
   const summaryRows=[['SWIFT RAIL BOOKING ARCHIVE',''],['Export scope',scope==='confirmed'?'Confirmed tickets only':'All bookings'],['Total rows',String(tickets.length)],['Confirmed',String(tickets.filter(x=>x.status==='Confirmed').length)],['Pending',String(tickets.filter(x=>x.status==='Pending').length)],['Rejected',String(tickets.filter(x=>x.status==='Rejected').length)],['Cancelled',String(tickets.filter(x=>x.status==='Cancelled').length)],['Generated (UTC)',new Date().toISOString()],['Privacy','Admin-only export. Store passenger records securely.']];
   const summarySheet=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B9"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><cols><col min="1" max="1" width="28" customWidth="1"/><col min="2" max="2" width="70" customWidth="1"/></cols><sheetData>${summaryRows.map((values,r)=>`<row r="${r+1}">${values.map((v,c)=>`<c r="${c?'B':'A'}${r+1}" t="inlineStr" s="${r===0?1:0}"><is><t xml:space="preserve">${XML(v)}</t></is></c>`).join('')}</row>`).join('')}</sheetData></worksheet>`;
@@ -154,10 +156,23 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   `);
   // Content-addressed photos keep catalog payloads small and prevent the
   // old data:image/base64 catalog-bloat issue from recurring.
+  db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('pdf_qr_secret',?)")
+    .run(crypto.randomBytes(32).toString('hex'));
   const publicBase = /^https:\/\//.test(String(env.BASE_URL || ''))
     ? String(env.BASE_URL).replace(/\/+$/,'')
     : 'https://swiftrail-ticket-booking-bot.injectcloud.space';
   const coverURL = digest => `${publicBase}/api/destination-cover/${digest}`;
+  // Unpredictable, constant-time validated QR bearer link. Only a holder of a
+  // confirmed PDF (or this QR) can obtain a copy without Discord login.
+  // Revoked automatically if a booking is cancelled, rejected or deleted.
+  const pdfQRSecret=()=>String(db.prepare("SELECT value FROM swift_settings WHERE key='pdf_qr_secret'").get()?.value||'');
+  function pdfShareToken(b){
+    return crypto.createHmac('sha256',Buffer.from(pdfQRSecret(),'hex'))
+      .update('swift-rail-pdf-v1|'+b.pnr+'|'+b.userId+'|'+b.createdAt)
+      .digest('hex').slice(0,40);
+  }
+  const publicPDFLink=b=>publicBase+'/ticket-download/'+b.pnr+'/'+pdfShareToken(b);
+
   function photoFromDataURL(value) {
     const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(value);
     if (!match || match[2].length > 1400000) throw Error('Upload a PNG, JPG or WebP under 750 KB.');
@@ -676,6 +691,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     item('From / To',`${b.from||''} → ${b.to||''}`,53,480,235);
     item('Class / Quota',`${b.coach||''} / ${({GN:'General',DP:'Duty Pass'})[b.quota]||b.quota||'General'}`,310,480,232);
 
+    doc.font('Helvetica').fontSize(9).fillColor(muted)
+      .text('VIKALP alternate train option: '+(b.vikalpOpted?'YES':'NO'),53,523,{width:480});
     doc.roundedRect(34,538,527,154,12).fill('#FFF0E7');
     doc.font('Helvetica-Bold').fontSize(13).fillColor('#9B3A20').text('REJECTION REASON',53,554);
     doc.moveTo(53,581).lineTo(542,581).strokeColor('#EDCCBB').stroke();
@@ -693,110 +710,112 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     doc.end();
   }
 
-  async function pdf(res, b) {
-    const {default:PDFDocument} = await import('pdfkit');
-    const doc = new PDFDocument({
-      size: 'A4', margin: 0,
-      info: {Title:`Swift Rail • ${b.pnr}`, Author:'Swift Rail', Subject:'Confirmed virtual roleplay ticket'}
-    });
-    doc.on('error', e => {
-      console.warn('Swift Rail PDF generation:',e.message);
-      if (!res.destroyed) res.destroy(e);
-    });
-    res.writeHead(200, {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="SwiftRail-${b.pnr}.pdf"`,
-      'Cache-Control': 'private, no-store',
-      'X-Content-Type-Options': 'nosniff'
-    });
+  async function pdf(res,b) {
+    const {default:PDFDocument}=await import('pdfkit');
+    const {default:QRCode}=await import('qrcode');
+    const url=publicPDFLink(b);
+    // Generate the QR locally: no booking data or download token is sent to a
+    // third-party QR service. Phone scan opens the actual PDF download URL.
+    const qr=await QRCode.toBuffer(url,{type:'png',width:300,margin:2,errorCorrectionLevel:'M'});
+    const doc=new PDFDocument({size:'A4',margin:0,
+      info:{Title:'Swift Rail Electronic Reservation Slip • '+b.pnr,
+        Author:'Swift Rail',Subject:'Virtual railway reservation • roleplay only'}});
+    doc.on('error',error=>{console.warn('Swift Rail ERS PDF:',error.message);if(!res.destroyed)res.destroy(error);});
+    res.writeHead(200,{'Content-Type':'application/pdf',
+      'Content-Disposition':'attachment; filename="SwiftRail-'+b.pnr+'-ERS.pdf"',
+      'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
     doc.pipe(res);
-    const N='#132D50', N2='#24496F', O='#EF762E', INK='#172F4B', LIGHT='#F3F7FC',
-      BORDER='#DDE6F0', MUTED='#60738C', GREEN='#137A57', WHITE='#FFFFFF';
-    const text = v => String(v ?? 'Not supplied').replace(/[\x00-\x1F\x7F]/g,' ').slice(0,110);
-    const top = (label,x,y,w=225) => doc.font('Helvetica-Bold').fontSize(8.3).fillColor(MUTED).text(label.toUpperCase(),x,y,{width:w,ellipsis:true});
-    const value = (v,x,y,w=225,size=12) => doc.font('Helvetica-Bold').fontSize(size).fillColor(INK).text(text(v),x,y,{width:w,height:25,ellipsis:true});
-    const pair = (label,val,x,y,w=225) => {top(label,x,y,w);value(val,x,y+14,w);};
-    const two = (label,val,x,y,w=220) => {top(label,x,y,w);value(val,x,y+14,w,11);};
-    const rounded = (x,y,w,h,color,r=13) => doc.roundedRect(x,y,w,h,r).fill(color);
-    const separator = (y,x=52,w=490) => doc.moveTo(x,y).lineTo(x+w,y).lineWidth(.8).strokeColor(BORDER).stroke();
-    const minuteCount = Number(b.minutes)||0;
-    const [h,m] = String(b.departure||'00:00').split(':').map(Number);
-    const arrivalTotal = (h*60+m+minuteCount);
-    const arrivalTime = Number.isFinite(arrivalTotal)
-      ? String(Math.floor(arrivalTotal/60)%24).padStart(2,'0')+':'+String(arrivalTotal%60).padStart(2,'0')
-      : '—';
-    const arrivedNextDay = arrivalTotal>=1440;
-    const berth = b.status==='Confirmed'
-      ? `${b.seat}  •  ${b.berthType || 'Assigned seat'}` : 'Not allocated';
-    const quota = ({GN:'General',TQ:'Tatkal',DP:'Staff / Duty Pass'})[b.quota]||b.quota||'General';
-    const coachId = b.coachId || (b.coachNumber ? `Coach ${b.coachNumber}` : 'Unassigned');
-    const payMethod = b.demoCardBrand ? `${text(b.demoCardBrand)} demo card` : 'Virtual card simulation';
-    const trainLabel = `${text(b.trainId)}  •  ${text(b.trainName)}`;
-
-    // FULL BLEED BRAND HEADER.
-    doc.rect(0,0,595.28,175).fill(N);
-    doc.rect(0,0,595.28,8).fill(O);
-    doc.circle(570,10,115).fill('#1B3C65');
-    doc.circle(555,28,64).fill('#254A71');
-    doc.font('Helvetica-Bold').fontSize(31).fillColor(WHITE).text('SWIFT RAIL',36,37);
-    doc.font('Helvetica').fontSize(9).fillColor('#B9D1EC')
-      .text('VIRTUAL RAILWAY  /  CONFIRMED BOARDING PASS',39,82,{characterSpacing:1});
-    doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#A8C8E6')
-      .text('RESERVATION NUMBER',40,121);
-    rounded(35,136,525,29,N2,8);
-    doc.font('Helvetica-Bold').fontSize(16).fillColor(WHITE).text(text(b.pnr),49,141);
-    doc.font('Helvetica-Bold').fontSize(9).fillColor('#A5F5CF')
-      .text('CONFIRMED',429,145,{width:113,align:'right'});
-
-    // ROUTE CARD — both timings, no wasted vertical area.
-    rounded(34,188,527,120,LIGHT);
-    top('YOUR JOURNEY',53,201,200);
-    doc.font('Helvetica-Bold').fontSize(20).fillColor(N).text(text(b.from),52,224,{width:192,ellipsis:true,height:27});
-    doc.font('Helvetica-Bold').fontSize(20).fillColor(O).text('>',270,226,{width:45,align:'center'});
-    doc.font('Helvetica-Bold').fontSize(20).fillColor(N).text(text(b.to),343,224,{width:191,align:'right',ellipsis:true,height:27});
-    doc.font('Helvetica-Bold').fontSize(14).fillColor(N2).text(text(b.departure),53,266);
-    doc.font('Helvetica-Bold').fontSize(14).fillColor(N2).text(arrivalTime+(arrivedNextDay?' +1 day':''),341,266,{width:193,align:'right'});
-    doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text('DEPARTURE',54,287);
-    doc.font('Helvetica').fontSize(8.5).fillColor(MUTED).text('ARRIVAL',341,287,{width:193,align:'right'});
-
-    // TRAIN STRIP.
-    rounded(34,318,527,66,'#E8F0FA');
-    top('TRAIN NUMBER / SERVICE',53,332,306);
-    value(trainLabel,53,346,305,13);
-    top('JOURNEY DATE',394,332,145);
-    value(text(b.date),394,346,145,12);
-
-    // PASSENGER DETAILS — all information entered in booking flow.
-    rounded(34,395,527,187,LIGHT);
-    doc.font('Helvetica-Bold').fontSize(13).fillColor(N).text('PASSENGER DETAILS',52,407);
-    separator(432);
-    pair('Passenger display name',b.passenger,53,442,235);
-    pair('Roblox username',b.robloxUsername||'Not provided',310,442,229);
-    pair('Discord username',b.discordUsername?`@${b.discordUsername}`:'Not provided',53,485,235);
-    pair('Requested berth / seat',b.preference||'No preference',310,485,229);
-    pair('Booking quota',quota,53,528,235);
-    pair('Food preference',b.foodPreference||'Not specified',310,528,229);
-
-    // COACH / SEAT ALLOCATION.
-    rounded(34,592,527,99,'#EBF8F4');
-    doc.font('Helvetica-Bold').fontSize(13).fillColor(GREEN).text('CONFIRMED SEAT ALLOCATION',52,603);
-    separator(624);
-    two('Coach / Class',`${coachId}  •  ${b.coach}`,53,636,205);
-    two('Seat / Berth',berth,265,636,260);
-
-    // FICTITIOUS PAYMENT / PROCESSING RECEIPT.
-    rounded(34,703,527,77,'#FFF1E3');
-    doc.font('Helvetica-Bold').fontSize(12).fillColor('#A84D12')
-      .text('VIRTUAL CHECKOUT RECEIPT',53,714);
-    doc.font('Helvetica').fontSize(9).fillColor(INK).text('Method',53,736);
-    doc.font('Helvetica-Bold').fontSize(10).fillColor(N).text(payMethod,53,750,{width:277,ellipsis:true});
-    doc.font('Helvetica').fontSize(9).fillColor(INK).text('SIMULATED TOTAL',372,736,{width:166,align:'right'});
-    doc.font('Helvetica-Bold').fontSize(14).fillColor('#A84D12').text('INR 0.00',362,750,{width:176,align:'right'});
-
-    doc.font('Helvetica').fontSize(8.3).fillColor(MUTED)
-      .text('SWIFT RAIL  •  ROBLOX ROLEPLAY ONLY  •  NOT VALID FOR REAL TRAIN TRAVEL',36,792,{width:524,align:'center'});
-    doc.font('Helvetica-Bold').fontSize(7.4).fillColor('#8796A6')
-      .text('No actual payment or financial details were collected.',36,809,{width:524,align:'center'});
+    const NAVY='#16395F',BLUE='#2470A4',ORANGE='#F2762F',INK='#182C41',GRAY='#536476';
+    const LINE='#CBD4DC',LIGHT='#F4F8FB',WHITE='#FFFFFF',GREEN='#137851';
+    const W=595.28;
+    const label=(value,x,y,w,align='left')=>doc.font('Helvetica-Bold').fontSize(8.1)
+      .fillColor(GRAY).text(String(value).toUpperCase(),x,y,{width:w,align,height:14,ellipsis:true});
+    const val=(value,x,y,w,size=11,align='left')=>doc.font('Helvetica-Bold').fontSize(size)
+      .fillColor(INK).text(String(value??'—').replace(/[\x00-\x1F]/g,' ').slice(0,130),x,y,
+        {width:w,align,height:29,ellipsis:true});
+    const line=(y,x=34,width=527,color=LINE)=>doc.moveTo(x,y).lineTo(x+width,y)
+      .lineWidth(.85).strokeColor(color).stroke();
+    const block=(title,y,height)=>{
+      doc.rect(34,y,527,height).lineWidth(.8).strokeColor(LINE).stroke();
+      doc.rect(34,y,527,25).fill('#EAF3FA');
+      doc.font('Helvetica-Bold').fontSize(11).fillColor(NAVY).text(title,43,y+7,{width:505});
+    };
+    const box=(caption,value,x,y,width,sz=10)=>{label(caption,x,y,width);val(value,x,y+15,width,sz);};
+    const badge=Buffer.from(SWIFT_RAIL_BADGE_PNG,'base64');
+    doc.rect(19,20,557,801).lineWidth(1.5).strokeColor(NAVY).stroke();
+    doc.font('Helvetica-Bold').fontSize(18).fillColor(NAVY)
+      .text('Electronic Reservation Slip (ERS)',91,31,{width:413,align:'center'});
+    doc.font('Helvetica-Bold').fontSize(11).fillColor(ORANGE)
+      .text('SWIFT RAIL  •  VIRTUAL RAILWAY',91,54,{width:413,align:'center'});
+    doc.image(badge,42,67,{fit:[83,83],align:'center',valign:'center'});
+    doc.image(badge,472,67,{fit:[83,83],align:'center',valign:'center'});
+    doc.font('Helvetica').fontSize(9).fillColor(GRAY)
+      .text('SWIFT RAIL RESERVATION',143,103,{width:308,align:'center'});
+    doc.font('Helvetica-Bold').fontSize(11).fillColor(NAVY)
+      .text('Journey Booking Confirmation',142,118,{width:310,align:'center'});
+    line(160);
+    // IRCTC-like three-stage journey summary but with Swift Rail branding.
+    const from=b.trainOrigin||b.from;
+    box('BOOKED FROM',from,42,171,153,11);
+    box('BOARDING AT',b.from||from,216,171,166,11);
+    box('TO',b.to,413,171,142,11);
+    doc.moveTo(388,204).lineTo(406,204).lineWidth(2.3).strokeColor(ORANGE).stroke();
+    doc.moveTo(400,199).lineTo(406,204).lineTo(400,209).strokeColor(ORANGE).stroke();
+    const when=value=>{
+      const d=new Date(value||'');
+      return Number.isFinite(d.getTime())?new Intl.DateTimeFormat('en-IN',{
+        timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',
+        hour:'2-digit',minute:'2-digit',hour12:true}).format(d)+' IST':'—';
+    };
+    label('Train departure',42,223,153);val(b.departure||'—',42,235,150,10);
+    label('Journey date',219,223,165);val(b.date,219,235,164,10);
+    const arrivalMinutes=Number(b.minutes)||0;
+    const pieces=String(b.departure||'').split(':').map(Number);
+    const total=Number.isInteger(pieces[0])&&Number.isInteger(pieces[1])?
+      pieces[0]*60+pieces[1]+arrivalMinutes:null;
+    const arrival=total===null?'—':String(Math.floor(total/60)%24).padStart(2,'0')+':'+String(total%60).padStart(2,'0')+(total>=1440?' (+1 day)':'');
+    label('Arrival',413,223,140);val(arrival,413,235,140,10);
+    line(261);
+    block('TRAIN & BOOKING DETAILS',270,113);
+    box('PNR',b.pnr,43,300,167,13);
+    box('TRAIN NO. / NAME',b.trainId+' / '+b.trainName,220,300,230,11);
+    box('CLASS',b.coach,460,300,85,12);
+    line(343,42,509);
+    box('QUOTA',b.quota==='DP'?'DUTY PASS (DP)':'GENERAL (GN)',43,350,158,10);
+    box('BOOKING DATE / TIME',when(b.createdAt),220,350,220,9);
+    box('STATUS','CONFIRMED',460,350,87,10);
+    block('PASSENGER DETAILS',391,103);
+    label('#',43,423,30);label('NAME',76,423,151);label('ROBLOX USERNAME',237,423,133);
+    label('COACH / SEAT / BERTH',380,423,165);
+    line(441,42,511);
+    val('1',43,452,27,10);
+    val(b.passenger,76,452,151,10);
+    val(b.robloxUsername||'—',237,452,133,9.2);
+    val((b.coachId||'—')+' / '+(b.seat||'—')+' / '+(b.berthType||'—'),380,452,167,9.2);
+    block('MEAL & PASSENGER PREFERENCES',503,111);
+    box('FOOD PREFERENCE',b.foodPreference||'Not specified',43,535,235,10.5);
+    box('SEAT PREFERENCE',b.preference||'No preference',295,535,249,10.5);
+    line(575,42,508);
+    const vikalp=b.vikalpOpted?'YES — ALTERNATE TRAIN REQUESTED':'NO — NOT SELECTED';
+    box('VIKALP OPT-IN',vikalp,43,584,245,9.2);
+    const moved=b.vikalpTransferredAt&&b.vikalpOriginalTrainId;
+    box('VIKALP TRANSFER',moved?'FROM '+b.vikalpOriginalTrainId+' TO '+b.trainId:'NOT TRANSFERRED',300,584,245,9.1);
+    block('VIRTUAL PAYMENT & PDF DOWNLOAD',623,148);
+    box('PAYMENT MODE',b.demoCardBrand||'Swift Rail demo card',43,660,249,9.8);
+    box('TOTAL VIRTUAL FARE','INR 0.00',43,707,249,14);
+    doc.font('Helvetica').fontSize(8).fillColor(GRAY)
+      .text('This is a fictional roleplay reservation. No real fare or tax was collected.',43,737,{width:315});
+    doc.image(qr,411,646,{fit:[116,116]});
+    doc.font('Helvetica-Bold').fontSize(8).fillColor(NAVY)
+      .text('SCAN TO DOWNLOAD PDF',389,630,{width:159,align:'center'});
+    // The QR URL is a randomly signed bearer link. It works without the
+    // original browser's Discord session, until this ticket is cancelled.
+    doc.font('Helvetica').fontSize(7).fillColor(GRAY)
+      .text('Secure ticket link • share only with trusted staff',365,782,{width:193,align:'right'});
+    line(795);
+    doc.font('Helvetica-Bold').fontSize(8.1).fillColor(NAVY)
+      .text('SWIFT RAIL • ROBLOX ROLEPLAY ONLY • NOT VALID FOR REAL TRAIN TRAVEL',31,801,
+        {width:533,align:'center'});
     doc.end();
   }
 
@@ -1298,7 +1317,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,available(t,date,x.code)])),remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
-      const s=await auth(req);csrf(req,s);if(!isOpen())fail(423,'Bookings are closed.');const data=await body(req),t=train(data.trainId);
+      const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
+      if(!isOpen() && data.quota!=='DP')fail(423,'Bookings are closed. Only verified Duty Pass staff may book for testing.');
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       const selectedLeg=routeLeg(t,data.from||t.from,data.to||t.to);
       if(!selectedLeg)fail(400,'Select two different stations in the correct order on this train route.');
@@ -1345,6 +1365,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const seatOpen=available(t,data.date,data.coach,selectedLeg.from,selectedLeg.to)>0;
         const queues=queueLimits(t,data.coach);
         let assignedStatus='Pending',queueNumber=null,waitlistType=null;
+        if(data.quota==='DP' && !seatOpen){
+          fail(409,'Duty Pass auto-confirmation requires an available berth and train capacity. No ticket was booked.');
+        }
         if(!seatOpen){
           if(RAC_CLASSES.has(data.coach) && queueCount(t,data.date,selectedLeg,data.coach,'RAC')<queues.racSlots){
             assignedStatus='RAC';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'RAC');
@@ -1355,10 +1378,18 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }
         b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
+        if(data.quota==='DP'){
+          // Staff role was verified before the transaction. Respect occupied
+          // berths and route cap, and auto-confirm in the SAME transaction.
+          const suggested=choose(b);
+          if(!suggested)fail(409,'No berth is available for Duty Pass automatic confirmation.');
+          assign(b,suggested.coachId,suggested.seat);
+        }
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         if(['RAC','Waitlisted'].includes(b.status))renumberQueues(t,data.date);
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
+      if(data.quota==='DP')audit(s,'Duty Pass auto-confirmed '+b.pnr+' • '+b.trainId+' / '+b.coachId+' / '+b.seat);
       return send(res,201,getTicket(b.pnr));
     }
   // Per-train revision tokens allow independent admins to edit DIFFERENT trains
@@ -1821,6 +1852,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           [REPORT_HEADERS[18],values[18],REPORT_HEADERS[19],values[19]],
           [REPORT_HEADERS[20],values[20],REPORT_HEADERS[21],values[21]],
           [REPORT_HEADERS[29],values[29], 'Seat Preference', values[18]],
+          ['VIKALP opted',b.vikalpOpted?'Yes':'No','VIKALP transferred to',b.vikalpTransferredAt?b.trainName:'Not transferred'],
           [REPORT_HEADERS[22],values[22],REPORT_HEADERS[23],values[23]],
           [REPORT_HEADERS[24],values[24], 'Recorded age / gender (legacy)',`${values[25]} ${values[26]}`.trim()],
           ['Recorded citizenship / country (legacy)',`${values[27]} ${values[28]}`.trim(),REPORT_HEADERS[15],values[15]]
@@ -1863,6 +1895,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       } catch(error) {db.exec('ROLLBACK');throw error;}
       audit(s,`Removed all ${kind}; historical tickets retained`);
       return send(res,200,{ok:true,kind,historyPreserved:true});
+    }
+    const qrPDF=p.match(/^\/ticket-download\/(SR[A-F0-9]{8})\/([a-f0-9]{40})$/);
+    if(qrPDF && req.method==='GET'){
+      const b=getTicket(qrPDF[1]);
+      if(!b||b.status!=='Confirmed')fail(404,'This confirmed ticket is no longer available.');
+      const supplied=Buffer.from(qrPDF[2],'hex');
+      const expected=Buffer.from(pdfShareToken(b),'hex');
+      if(supplied.length!==expected.length || !crypto.timingSafeEqual(supplied,expected))
+        fail(404,'Ticket link is invalid.');
+      await pdf(res,b);return true;
     }
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
     if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(!['Confirmed','Rejected'].includes(b.status))fail(403,'PDF is available for confirmed or rejected bookings only.');if(b.status==='Rejected')await rejectedPdf(res,b);else await pdf(res,b);return true;}
