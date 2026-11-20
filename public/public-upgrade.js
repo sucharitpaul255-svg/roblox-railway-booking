@@ -2008,6 +2008,15 @@
     const previous=window.showTicket;
     window.showTicket=function(ticket,fresh){
       const outcome=previous(ticket,fresh);
+      // Add food to the existing ticket details panel (including My Tickets -> View).
+      // No booking, API, PDF, identity or inventory logic changes.
+      const foodBox=$('modalContent')?.querySelector('.ticket-box');
+      if(foodBox && !foodBox.querySelector('.sr-food-preference-row')){
+        const foodRow=el('div',undefined,'ticket-row sr-food-preference-row');
+        foodRow.append(el('span','Food Preference'),
+          el('span',String(ticket?.foodPreference||'Not specified')));
+        foodBox.append(foodRow);
+      }
       if(!['Confirmed','Rejected'].includes(ticket?.status)){
         $('download')?.remove();
       }
@@ -2101,7 +2110,17 @@
         if(!Array.isArray(all))return result;
         content.querySelectorAll('.saved-ticket').forEach((card,index)=>{
           const ticket=all[index];
-          if(ticket?.status!=='Rejected')return;
+          if(!ticket)return;
+          // All statuses: show food preference directly in the My Tickets list.
+          // Preserve the existing rejection-reason and PDF buttons below.
+          if(!card.querySelector('.sr-food-list-note')){
+            const food=el('p','Food Preference: '+String(ticket.foodPreference||'Not specified'),
+              'sr-food-list-note');
+            food.style.cssText='margin:9px 0 0;padding:7px 11px;border-radius:8px;'+
+              'background:#fff4e6;color:#173b62;font-size:13px;font-weight:650;';
+            card.append(food);
+          }
+          if(ticket.status!=='Rejected')return;
           const note=el('p',`Rejection reason: ${String(ticket.reason||'').trim()||'Reason not recorded'}`);
           note.style.cssText='color:#992b31;background:#fff1ef;border-radius:7px;padding:8px 10px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;';
           card.append(note);
