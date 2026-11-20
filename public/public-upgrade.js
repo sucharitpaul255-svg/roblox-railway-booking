@@ -319,7 +319,7 @@
   }
   const tabs = [
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
-    ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'],
+    ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
     ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
@@ -355,6 +355,7 @@
         case 'overview': return overview();
         case 'stations': case 'trains': case 'destinations': case 'faqs': return collection(id);
         case 'settings': return settings();
+        case 'meals': return meals();
         case 'bookings': return await bookings(false, request);
         case 'pending': return await bookings(true, request);
         case 'queue': return await reservationQueue(request);
@@ -746,32 +747,8 @@
     });
     out.append(form);
   }
-  function settings() {
-    const out=page('Website Settings');
-    const form=el('form');
-    const controls={};
-    for(const [key,value] of Object.entries(catalog.settings||{})) {
-      if(key==='heroImage')continue;
-      const f=field(key,value,['description','footerText'].includes(key)?'textarea':'text');
-      controls[key]=f.input;form.append(f.wrapper);
-      if(key==='heroImage'||key==='logoImage')addImageUpload(form,f.input);
-    }
-    const save=el('button','Save Changes','primary');save.type='submit';
-    form.append(row(save,btn('Back',()=>changeTab('overview'))));
-    form.addEventListener('submit',async event=>{
-      event.preventDefault();if(save.disabled)return;save.disabled=true;
-      try{
-        const next=await api('/api/admin/catalog');
-        for(const [key,input] of Object.entries(controls))next.settings[key]=input.value;
-        await api('/api/admin/catalog','PUT',next);
-        await refreshCatalog();
-        const target=page('Settings Saved');
-        target.append(el('p','Settings saved. Refresh the public website to see your changes.','sr-good'),
-          btn('Back to Settings',()=>changeTab('settings')),btn('Overview',()=>changeTab('overview')));
-      }catch(e){error(e);}finally{save.disabled=false;}
-    });
-    out.append(form);
-
+  function meals() {
+    const out=page('Meals');
     // Food options can be changed without touching booking catalogue or history.
     const mealsCard=el('section',undefined,'sr-card');
     mealsCard.append(el('h3','Food Preference Options'));
@@ -876,6 +853,34 @@
       }
     }
     void loadMealOptions();
+
+  }
+
+  function settings() {
+    const out=page('Website Settings');
+    const form=el('form');
+    const controls={};
+    for(const [key,value] of Object.entries(catalog.settings||{})) {
+      if(key==='heroImage')continue;
+      const f=field(key,value,['description','footerText'].includes(key)?'textarea':'text');
+      controls[key]=f.input;form.append(f.wrapper);
+      if(key==='heroImage'||key==='logoImage')addImageUpload(form,f.input);
+    }
+    const save=el('button','Save Changes','primary');save.type='submit';
+    form.append(row(save,btn('Back',()=>changeTab('overview'))));
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(save.disabled)return;save.disabled=true;
+      try{
+        const next=await api('/api/admin/catalog');
+        for(const [key,input] of Object.entries(controls))next.settings[key]=input.value;
+        await api('/api/admin/catalog','PUT',next);
+        await refreshCatalog();
+        const target=page('Settings Saved');
+        target.append(el('p','Settings saved. Refresh the public website to see your changes.','sr-good'),
+          btn('Back to Settings',()=>changeTab('settings')),btn('Overview',()=>changeTab('overview')));
+      }catch(e){error(e);}finally{save.disabled=false;}
+    });
+    out.append(form);
 
     // TTC permission is website-configured. The Roblox tablet must still
     // verify Discord-to-Roblox account linking before granting access.
