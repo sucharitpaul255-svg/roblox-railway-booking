@@ -1146,6 +1146,7 @@
         el('p',(b.trainName||'Train')+' ['+(b.trainId||'—')+'] • '+b.from+' → '+b.to+
           ' • '+b.date+' • '+b.coach,'sr-note'),
         el('p','Requested Seat / Berth Preference: '+(b.preference||'No preference'),'sr-note'),
+        el('p','Food Preference: '+(b.foodPreference||'Not specified'),'sr-note'),
         el('p','Roblox: '+(b.robloxUsername||'—')+' • Discord: '+(b.discordUsername||'—')+
           ' • Quota: '+(({GN:'General',DP:'Duty Pass',TQ:'Tatkal (legacy)'})[b.quota]||b.quota||'General'),'sr-note'));
       if(b.status==='Pending')card.append(row(
@@ -1167,7 +1168,7 @@
         ['Train number',b.trainId],['Train name',b.trainName],
         ['Boarding from',b.from],['Destination',b.to],['Journey date',b.date],
         ['Departure',b.departure],['Class',b.coach],['Quota',b.quota],
-        ['Seat preference',b.preference],['Coach ID',b.coachId],
+        ['Seat preference',b.preference],['Food preference',b.foodPreference||'Not specified'],['Coach ID',b.coachId],
         ['Coach number',b.coachNumber],['Seat number',b.seat],['Berth type',b.berthType],
         ['Age (legacy)',b.age],['Gender (legacy)',b.gender],
         ['Citizenship (legacy)',b.citizenship],['Country (legacy)',b.countryName],
@@ -1451,6 +1452,7 @@
     const preferences = sleeping
       ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
       : ['No preference','Window','Aisle'];
+    const foodPreferences = ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan'];
     let captcha = null;
     let captchaAnswer = '';
     let busy = false;
@@ -1496,6 +1498,7 @@
         </div>
         <div class="srw-grid">
           ${wSelect('SEAT / BERTH PREFERENCE','srw-preference',preferences,details.preference)}
+          ${wSelect('FOOD PREFERENCE','srw-food',foodPreferences,details.foodPreference||'No meal required')}
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         <p class="srw-notice">Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
@@ -1514,6 +1517,7 @@
         robloxInput.value=cleanRobloxUsername;
         details.robloxUsername=cleanRobloxUsername;
         details.preference=$('srw-preference').value;
+        details.foodPreference=$('srw-food').value;
         details.boardingNote=$('srw-note').value.trim();
         await captchaStep(true);
       });
