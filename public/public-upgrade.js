@@ -1933,7 +1933,7 @@
           <span><strong>VIKALP • Alternate Train Option (Optional)</strong>
           <small>If your original train remains unconfirmed (Pending / RAC / Waiting List), Swift Rail staff may offer a confirmed seat in another train serving the same stations, date and class. Subject to available seats. Checking this box does NOT guarantee confirmation; an admin must approve the transfer.</small></span>
         </label>
-        <p class="srw-notice">Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <p class="srw-notice">${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed when a real free seat exists, even while public bookings are closed.':'VIKALP is optional and requires staff approval. Unconfirmed or waitlisted tickets do not guarantee a seat.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
