@@ -5,6 +5,7 @@ import {deflateRawSync} from 'node:zlib';
 
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
+const FOOD_PREFERENCES = new Set(['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan']);
 const CORE = new Set(['SL', '3A', '2A', '1A', 'CC', 'EC', '2S']);
 // Railway Board coach prefixes. Layout variants are coach-design dependent.
 const TYPES = {
@@ -60,7 +61,8 @@ const REPORT_HEADERS = [
   'Train Number','Train Name','From Station','To Station','Journey Date','Departure Time','Arrival Time',
   'Class','Coach ID','Coach Number','Seat Number','Berth Type','Seat Preference','Quota',
   'Fictional Card Style','Boarding Note','Request Created (UTC)','Confirmed (UTC)','Rejection / Cancellation Reason',
-  'Recorded Age (Legacy)','Recorded Gender (Legacy)','Recorded Citizenship (Legacy)','Recorded Country (Legacy)'
+  'Recorded Age (Legacy)','Recorded Gender (Legacy)','Recorded Citizenship (Legacy)','Recorded Country (Legacy)',
+  'Food Preference'
 ];
 function reportRow(b){
   const mins = (String(b.departure||'').split(':').map(Number));
@@ -73,7 +75,7 @@ function reportRow(b){
     b.coachId,b.coachNumber,b.seat || '',b.berthType,b.preference,
     ({GN:'General',TQ:'Tatkal (legacy)',DP:'Duty Pass'})[b.quota]||b.quota||'General',
     b.demoCardBrand,b.boardingNote,b.createdAt,b.confirmedAt,b.reason,
-    b.age??'',b.gender??'',b.citizenship??'',b.countryName??''].map(x=>String(x??''));
+    b.age??'',b.gender??'',b.citizenship??'',b.countryName??'',b.foodPreference||'Not specified'].map(x=>String(x??''));
 }
 function zipArchive(entries){
   const blocks=[],directory=[];let offset=0;
@@ -111,7 +113,7 @@ function bookingWorkbook(tickets,scope){
   ).join('')}</row>`).join('');
   const lastCol=cellName(REPORT_HEADERS.length-1);
   const styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF17365B"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFECF4FD"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
-  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20][i]}" customWidth="1"/>`).join('');
+  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20,24][i]}" customWidth="1"/>`).join('');
   const ws=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${rows.length}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${cols}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastCol}${rows.length}"/><pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`;
   const summaryRows=[['SWIFT RAIL BOOKING ARCHIVE',''],['Export scope',scope==='confirmed'?'Confirmed tickets only':'All bookings'],['Total rows',String(tickets.length)],['Confirmed',String(tickets.filter(x=>x.status==='Confirmed').length)],['Pending',String(tickets.filter(x=>x.status==='Pending').length)],['Rejected',String(tickets.filter(x=>x.status==='Rejected').length)],['Cancelled',String(tickets.filter(x=>x.status==='Cancelled').length)],['Generated (UTC)',new Date().toISOString()],['Privacy','Admin-only export. Store passenger records securely.']];
   const summarySheet=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B9"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><cols><col min="1" max="1" width="28" customWidth="1"/><col min="2" max="2" width="70" customWidth="1"/></cols><sheetData>${summaryRows.map((values,r)=>`<row r="${r+1}">${values.map((v,c)=>`<c r="${c?'B':'A'}${r+1}" t="inlineStr" s="${r===0?1:0}"><is><t xml:space="preserve">${XML(v)}</t></is></c>`).join('')}</row>`).join('')}</sheetData></worksheet>`;
@@ -704,7 +706,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     pair('Discord username',b.discordUsername?`@${b.discordUsername}`:'Not provided',53,485,235);
     pair('Requested berth / seat',b.preference||'No preference',310,485,229);
     pair('Booking quota',quota,53,528,235);
-    pair('Demo payment style',payMethod,310,528,229);
+    pair('Food preference',b.foodPreference||'Not specified',310,528,229);
 
     // COACH / SEAT ALLOCATION.
     rounded(34,592,527,99,'#EBF8F4');
@@ -1212,6 +1214,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!['GN','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
+      const foodPreference = data.foodPreference == null ? 'Not specified' : String(data.foodPreference);
+      if(foodPreference!=='Not specified' && !FOOD_PREFERENCES.has(foodPreference))
+        fail(400,'Choose a valid food preference.');
       const demoCardBrand = String(data.demoCardBrand || 'Swift Demo Card').trim();
       if (!['Swift Demo Card','Velo','RupeRail','MasterTrack'].includes(demoCardBrand))
         fail(400, 'Invalid fictional card design.');
@@ -1253,7 +1258,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             waitlistType='WL';
           }else fail(409,'All confirmed, RAC and waiting-list spaces are occupied for this journey.');
         }
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         if(['RAC','Waitlisted'].includes(b.status))renumberQueues(t,data.date);
@@ -1646,6 +1651,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           [REPORT_HEADERS[16],values[16],REPORT_HEADERS[17],values[17]],
           [REPORT_HEADERS[18],values[18],REPORT_HEADERS[19],values[19]],
           [REPORT_HEADERS[20],values[20],REPORT_HEADERS[21],values[21]],
+          [REPORT_HEADERS[29],values[29], 'Seat Preference', values[18]],
           [REPORT_HEADERS[22],values[22],REPORT_HEADERS[23],values[23]],
           [REPORT_HEADERS[24],values[24], 'Recorded age / gender (legacy)',`${values[25]} ${values[26]}`.trim()],
           ['Recorded citizenship / country (legacy)',`${values[27]} ${values[28]}`.trim(),REPORT_HEADERS[15],values[15]]
