@@ -1384,7 +1384,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const coaches=classCoaches(t,group.code);
         const taken=occupied(t,date,group.code,leg.from,leg.to);
         return {code:group.code,name:TYPES[group.code].name,
-          design:variant(group.code,group.variant)[0],
+          design:variant(group.code,group.variant)[0],layout:variant(group.code,group.variant)[2],
           coaches:coaches.map(coach=>{
             const used=taken.get(coach.id)||new Set();
             return {id:coach.id,capacity:coach.seats,booked:used.size,
@@ -1772,7 +1772,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           vikalpOriginalTrainId:old.trainId,vikalpOriginalTrainName:old.trainName,
           vikalpOriginalStatus:old.status,vikalpTransferredAt:now,
           trainId:target.id,trainName:target.name,trainOrigin:target.from,trainDestination:target.to,
-          from:leg.from,to:leg.to,departure:leg.departure,minutes:leg.minutes,stopCount:leg.stops,
+          from:leg.from,to:leg.to,departure:leg.departure,
+          boardingDeparture:boardableStops(target,leg.from,leg.to).find(stop=>stop.name===(old.boardingAt||old.from))?.departure||leg.departure,
+          minutes:leg.minutes,stopCount:leg.stops,
           coachId:chosenCoach.id,coachNumber:chosenCoach.number,seat:selected.seat,
           berthType:selected.pos.label,berthCode:selected.pos.code,
           status:'Confirmed',queueNumber:null,waitlistType:null,confirmedAt:now};
