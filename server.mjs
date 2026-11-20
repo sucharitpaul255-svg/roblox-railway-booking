@@ -396,6 +396,9 @@ function createRobloxBridge({ db, env, json }) {
           coach: status === 'Confirmed' ? display(b.coachId || '', 20) : '',
           seat: status === 'Confirmed' && Number(b.seat) > 0 ? String(Number(b.seat)) : '',
           berthType: status === 'Confirmed' ? display(b.berthType || '', 60) : '',
+          quota: ['GN','DP','TQ'].includes(b.quota) ? b.quota : 'GN',
+          quotaLabel: b.quota === 'DP' ? 'Duty Pass' : b.quota === 'TQ' ? 'Tatkal (legacy)' : 'General',
+          foodPreference: display(b.foodPreference || 'Not specified', 40),
         });
       }
 
@@ -876,6 +879,8 @@ const server = http.createServer(async (req, res) => {
           discordUsername: s.user.username,
           robloxUsername: input.robloxUsername,
           preference: input.preference,
+          foodPreference: ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan']
+            .includes(input.foodPreference) ? input.foodPreference : 'Not specified',
           seat,
           status: 'Confirmed',
           createdAt: new Date().toISOString()
