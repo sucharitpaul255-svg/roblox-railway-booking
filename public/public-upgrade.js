@@ -186,6 +186,45 @@
     #sr-panel .sr-route-version { color:#687991; font:600 11px system-ui; margin:3px 0 12px; }
     @media(prefers-color-scheme:dark){#sr-panel .sr-route-section{background:#27334a;border-color:#f48d43;}#sr-panel .sr-route-section h3{color:#ffb874;}#sr-panel .sr-route-summary{background:#233d5d;color:#fff;}#sr-panel .sr-route-section .sr-card{background:#34435c;color:#fff}}
   `;
+  css.textContent += `
+    /* Rich destination descriptions. Expand cards so text is never clipped. */
+    .destination-grid .destination.sr-rich-card {
+      display:flex!important; flex-direction:column!important; justify-content:flex-end!important;
+      height:auto!important; min-height:320px!important; overflow:hidden;
+      padding:58px 17px 17px!important; text-align:left;
+    }
+    .destination-grid .destination.sr-rich-card .destination-bottom {
+      position:relative!important; bottom:auto!important; left:auto!important;
+      right:auto!important; width:100%!important; min-width:0; margin-top:auto;
+    }
+    .destination-grid .destination.sr-rich-card .destination-bottom>strong {
+      font:800 clamp(20px,1.85vw,28px)/1.2 Manrope,system-ui,sans-serif!important;
+      overflow-wrap:anywhere; text-shadow:0 2px 10px #07152485;
+    }
+    .destination-grid .destination.sr-rich-card .sr-rich-description {
+      display:block; opacity:1!important; white-space:normal;
+      overflow:visible!important; overflow-wrap:anywhere; word-break:normal;
+      font:500 13px/1.55 Manrope,system-ui,sans-serif; letter-spacing:normal;
+      color:#fff; padding:10px 11px; margin-top:10px;
+      background:linear-gradient(125deg,#0b2348db,#0c2942b3);
+      border:1px solid #ffffff3b; border-radius:10px;
+    }
+    .destination-grid .destination.sr-rich-card .sr-rich-description p {margin:0 0 7px;line-height:1.55}
+    .destination-grid .destination.sr-rich-card .sr-rich-description p:last-child {margin-bottom:0}
+    .destination-grid .destination.sr-rich-card .sr-rich-description strong,
+    .destination-grid .destination.sr-rich-card .sr-rich-description em {
+      display:inline!important; font:inherit!important; color:inherit;
+    }
+    .destination-grid .destination.sr-rich-card .sr-rich-description strong {font-weight:850!important}
+    .destination-grid .destination.sr-rich-card .sr-rich-description em {font-style:italic!important}
+    .destination-grid .destination.sr-rich-card .destination-top {z-index:3}
+    .destination-grid .destination.sr-rich-card:not(.sr-photo-card) .destination-bottom>strong {
+      color:#153965!important;text-shadow:none;
+    }
+    @media(max-width:700px){
+      .destination-grid .destination.sr-rich-card .destination-bottom>strong {font-size:23px!important}
+    }
+  `;
   document.head.append(css);
 
   let session = null;
@@ -1468,6 +1507,9 @@
       if(b.status==='Pending')card.append(row(
         btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),
         btn('Reject',()=>rejectBooking(b.pnr),'danger')));
+      if(b.vikalpOpted && ['Pending','RAC','Waitlisted'].includes(b.status))
+        card.append(row(btn('VIKALP • Alternative Trains',()=>vikalpPanel(b.pnr),'primary')));
+      if(b.vikalpOpted)card.append(el('p','VIKALP opted in by passenger','sr-note'));
       if(b.status==='Confirmed')card.append(el('p','Coach '+(b.coachId||b.coachNumber||1)+
         ', Seat '+b.seat+(b.berthType?' • '+b.berthType:''),'sr-note'));
       if(String(b.boardingNote||'').trim()){
@@ -1511,6 +1553,44 @@
       out.append(row(previous,el('span','Page '+response.page+' / '+response.totalPages),next));
     }
   }
+  async function vikalpPanel(pnr) {
+    const request=++version;
+    page('VIKALP • Alternate Train').append(el('p','Finding available alternate trains…','sr-note'));
+    const data=await api('/api/admin/vikalp/options?pnr='+encodeURIComponent(pnr));
+    if(request!==version)return;
+    const out=page('VIKALP • Alternate Train • '+data.pnr);
+    out.append(el('p','Passenger opted in. Choose a suitable alternative; staff must approve the final transfer. Same date, route and class only. No extra real payment.','sr-note'));
+    out.append(el('p',data.from+' → '+data.to+' • '+data.date+' • '+data.className+' • Current: '+data.status,'sr-note'));
+    if(!data.alternatives?.length){
+      const explanation=data.canConfirmOriginal
+        ? 'The original train can still confirm this ticket. Allocate its free seat before considering VIKALP.'
+        : 'No confirmed seats available in a compatible alternate train right now. Keep the existing reservation unchanged and check again later.';
+      out.append(el('p',explanation,'sr-note'),
+        row(btn('Refresh VIKALP',()=>vikalpPanel(pnr)),btn('Back to Bookings',()=>changeTab('bookings'))));
+      return;
+    }
+    for(const option of data.alternatives){
+      const card=el('div',undefined,'sr-card');
+      const recommended=option===data.alternatives[0];
+      card.append(el('strong',(recommended?'BEST MATCH • ':'')+option.name+' ('+option.id+')'),
+        el('p',option.departure+' → '+option.arrival+' • '+option.freeSeats+' available • '+option.stops+' intermediate stops','sr-note'),
+        el('p','Seat suggestion: '+option.suggestedSeat.coachId+' / '+option.suggestedSeat.seat+
+          ' • '+option.suggestedSeat.berthType+(option.preferenceMatched?' ✓ Seat preference match':' • Preference not guaranteed'),'sr-note'),
+        el('p','Match score: '+option.estimatedMatchScore+' (heuristic, not a probability or guarantee)','sr-note'));
+      card.append(row(btn('Transfer & Confirm on This Train',async()=>{
+        if(!confirm('Transfer '+pnr+' to train '+option.id+' ('+option.name+')?\n\nThe original train reservation will be released and this PNR will become confirmed on the alternate train.'))return;
+        const transferred=await api('/api/admin/tickets/'+encodeURIComponent(pnr)+'/vikalp-transfer','POST',{
+          trainId:option.id,expectedTrainId:data.trainId,expectedStatus:data.status
+        });
+        await changeTab('bookings');
+        showMessage($('sr-content'),'VIKALP transfer confirmed: '+pnr+' → '+
+          transferred.booking.trainName+' • '+transferred.booking.coachId+' / '+transferred.booking.seat,true);
+      },recommended?'primary':'')));
+      out.append(card);
+    }
+    out.append(btn('Back to Bookings',()=>changeTab('bookings')));
+  }
+
   async function reservationQueue(request) {
     page('RAC / Waiting List').append(el('p','Loading reservation queue…','sr-note'));
     const records=await api('/api/admin/reservation-queue');
@@ -1530,6 +1610,7 @@
       const card=el('div',undefined,'sr-card');
       card.append(el('strong',`${b.displayStatus} • ${b.pnr} • ${b.passenger}`),
         el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
+      if(b.vikalpOpted)card.append(row(btn('VIKALP • Find Alternate Train',()=>vikalpPanel(b.pnr),'primary')));
       out.append(card);
     }
   }
@@ -1541,6 +1622,10 @@
     const out=page(`Manual Seat Allocation • ${pnr}`);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab('pending')));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
+    if(data.vikalpOpted && !data.canConfirmOriginal){
+      out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
+        row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
+    }
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
     out.append(chooser.wrapper);
@@ -1642,6 +1727,10 @@
     #sr-booking-wizard button:disabled{opacity:.55;cursor:not-allowed}
     #sr-booking-wizard .srw-captcha{font:900 30px ui-monospace,monospace;letter-spacing:8px;text-align:center;color:#173b65;padding:23px 6px;margin:15px 0;border:2px dashed #c2ac98;border-radius:14px;background:repeating-linear-gradient(110deg,#fff5e7 0 9px,#fbe7ce 10px 12px);user-select:none}
     #sr-booking-wizard .srw-notice{padding:12px;background:#fff0dc;border:1px solid #e9c7a6;border-radius:10px;margin:12px 0;color:#663d18}
+    #sr-booking-wizard .srw-vikalp-box{display:flex;gap:12px;align-items:flex-start;margin:12px 0;padding:14px;border-radius:12px;border:1px solid #b9d1e7;background:#eaf4fe;color:#163b60;cursor:pointer}
+    #sr-booking-wizard .srw-vikalp-box input{width:19px;height:19px;flex:0 0 19px;margin:2px 0 0;accent-color:#17633d}
+    #sr-booking-wizard .srw-vikalp-box strong{display:block;font-size:13px}
+    #sr-booking-wizard .srw-vikalp-box small{display:block;margin-top:6px;line-height:1.5;font-size:12px;font-weight:500;color:#405f80}
     #sr-booking-wizard .srw-error{padding:12px;background:#ffe3e3;color:#962b26;border-radius:9px;margin:10px 0}
     #sr-booking-wizard .srw-payment{display:grid;gap:10px;margin:16px 0}
     #sr-booking-wizard .srw-payment label{display:flex;gap:12px;align-items:center;border:1px solid #e6c7a8;border-radius:12px;padding:14px;background:#fff7ed;cursor:pointer}
@@ -1680,6 +1769,27 @@
     (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value) && value.length <= 1100000)
   );
 
+  function destinationRichDescription(value) {
+    const block=el('span',undefined,'sr-rich-description');
+    const text=String(value||'').replace(/\r\n?/g,'\n');
+    for(const rawLine of text.split('\n')){
+      const line=rawLine.trim();
+      if(!line)continue;
+      const paragraph=el('p');
+      const input=line.replace(/^[-•]\s+/, '• ');
+      // Supports simple **bold** and *italic* text pasted from Word/ChatGPT.
+      const fragments=input.split(/(\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g);
+      for(const part of fragments){
+        if(part.startsWith('**')&&part.endsWith('**')&&part.length>4)
+          paragraph.append(el('strong',part.slice(2,-2)));
+        else if(part.startsWith('*')&&part.endsWith('*')&&part.length>2)
+          paragraph.append(el('em',part.slice(1,-1)));
+        else paragraph.append(document.createTextNode(part));
+      }
+      block.append(paragraph);
+    }
+    return block;
+  }
   let latestCoverCatalog = [];
   async function repaintDestinations(source) {
     const publicData=source||await fetch('/api/catalog',{cache:'no-store',credentials:'same-origin'})
@@ -1696,7 +1806,8 @@
       heading.append(el('span',(destination.station||destination.to||destination.from||'').toUpperCase()),el('b','↗'));
       const content=el('span',undefined,'destination-bottom');
       content.append(el('small','DESTINATION'),el('strong',destination.title||''),
-        el('span',destination.description||destination.subtitle||''));
+        destinationRichDescription(destination.description||destination.subtitle||''));
+      card.classList.add('sr-rich-card');
       card.append(heading,content);
       if(safePhoto(destination.image)){
         card.style.setProperty('--sr-cover',`url("${destination.image}")`);
@@ -1817,6 +1928,11 @@
           ${wSelect('FOOD PREFERENCE','srw-food',foodPreferences,details.foodPreference||'No meal required')}
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
+        <label class="srw-vikalp-box" for="srw-vikalp">
+          <input type="checkbox" id="srw-vikalp" ${details.vikalpOpted?'checked':''}>
+          <span><strong>VIKALP • Alternate Train Option (Optional)</strong>
+          <small>If your original train remains unconfirmed (Pending / RAC / Waiting List), Swift Rail staff may offer a confirmed seat in another train serving the same stations, date and class. Subject to available seats. Checking this box does NOT guarantee confirmation; an admin must approve the transfer.</small></span>
+        </label>
         <p class="srw-notice">Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
@@ -1834,6 +1950,7 @@
         details.robloxUsername=cleanRobloxUsername;
         details.preference=$('srw-preference').value;
         details.foodPreference=$('srw-food').value;
+        details.vikalpOpted=$('srw-vikalp').checked;
         details.boardingNote=$('srw-note').value.trim();
         await captchaStep(true);
       });
@@ -2160,9 +2277,10 @@
         }else if(entry.queue==='WAITLIST'){
           if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
           if(label)label.textContent='Join Waiting List →';
-        }else if(entry.queue==='FULL'){
-          tile.disabled=true;if(seats)seats.textContent='FULL';
-          if(label)label.textContent='No more requests';
+        }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
+          tile.disabled=true;if(seats)seats.textContent='REGRET / WL';
+          if(label)label.textContent='Booking closed — quota full';
+          tile.title='REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
         }
       }
     }
@@ -2343,6 +2461,14 @@
         foodRow.append(el('span','Food Preference'),
           el('span',String(ticket?.foodPreference||'Not specified')));
         foodBox.append(foodRow);
+      }
+      if(ticket?.vikalpOpted && foodBox && !foodBox.querySelector('.sr-vikalp-ticket-row')){
+        const vikalp=el('div',undefined,'ticket-row sr-vikalp-ticket-row');
+        vikalp.append(el('span','VIKALP / Alternate Train'),
+          el('span',ticket.vikalpTransferredAt
+            ? 'Transferred from '+String(ticket.vikalpOriginalTrainId||'original train')
+            : 'Opted in • not guaranteed'));
+        foodBox.append(vikalp);
       }
       if(!['Confirmed','Rejected'].includes(ticket?.status)){
         $('download')?.remove();
