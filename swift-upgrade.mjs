@@ -463,7 +463,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const waitUsed=queueCount(t,date,leg,code,'Waitlisted');
       const racRemaining=RAC_CLASSES.has(code)?Math.max(0,q.racSlots-racUsed):0;
       const waitRemaining=Math.max(0,q.waitlistSlots-waitUsed);
-      classes[code]={seats,queue:seats>0?'AVAILABLE':racRemaining>0?'RAC':waitRemaining>0?'WAITLIST':'FULL',
+      classes[code]={seats,queue:seats>0?'AVAILABLE':racRemaining>0?'RAC':waitRemaining>0?'WAITLIST':'REGRET',
         racRemaining,waitRemaining,nextRac:racUsed+1,nextWl:waitUsed+1};
     }
     return {...leg,classes,remaining:Math.max(0,limit(t.id)-peakCount(t,date,leg))};
@@ -489,6 +489,50 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
     return (specific?candidates.find(x=>x.pos.label.startsWith(specific)):null)||candidates[0]||null;
   }
+  // Check whether the admin could actually confirm the original ticket.
+  // Pending reservations can consume a virtual booking cap; using available()
+  // alone would incorrectly suggest a transfer despite free physical berths.
+  function originalCanConfirm(b) {
+    const t=train(b.trainId);
+    if(!t)return false;
+    const leg=ticketLeg(t,b);
+    return !!leg && peakCount(t,b.date,leg,['Confirmed'])<limit(t.id) && !!choose(b);
+  }
+  // Swift Rail's VIKALP is an opt-in, admin-approved alternative train transfer.
+  // This simulation checks real seat availability; it does not promise transfer.
+  function vikalpChoices(b) {
+    if(!b || !b.vikalpOpted || !['Pending','RAC','Waitlisted'].includes(b.status) || originalCanConfirm(b))return [];
+    const original=train(b.trainId);
+    const legOriginal=original?routeLeg(original,b.from,b.to):null;
+    const requestTime=legOriginal?timeMinutes(legOriginal.departure):0;
+    const pref=String(b.preference||'No preference').toLowerCase();
+    const specific=pref==='no preference'||!pref?'':
+      pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':
+      pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':
+      pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':
+      pref.includes('aisle')?'Aisle':'';
+    return getCatalog().trains.filter(candidate=>candidate.id!==b.trainId&&candidate.active&&
+      journeyDate(candidate)===b.date&&plan(candidate).some(c=>c.code===b.coach))
+      .map(candidate=>{
+        const leg=routeLeg(candidate,b.from,b.to);
+        if(!leg)return null;
+        const seats=available(candidate,b.date,b.coach,leg.from,leg.to);
+        if(seats<=0)return null;
+        const selected=choose({...b,trainId:candidate.id});
+        if(!selected)return null;
+        const matching=!!specific&&selected.pos.label.startsWith(specific);
+        const minutesDelta=Math.min(1440,Math.abs(timeMinutes(leg.departure)-requestTime));
+        const score=Math.round(100+Math.min(seats,20)*3+(matching?35:0)-
+          Math.min(32,minutesDelta/20)-Math.min(40,leg.stops*5));
+        return {id:candidate.id,name:candidate.name,date:b.date,coach:b.coach,from:leg.from,to:leg.to,
+          departure:leg.departure,arrival:leg.arrival,stops:leg.stops,freeSeats:seats,
+          preferenceMatched:matching,estimatedMatchScore:score,
+          suggestedSeat:{coachId:selected.coachId,seat:selected.seat,berthType:selected.pos.label}};
+      }).filter(Boolean)
+      .sort((a,b)=>b.estimatedMatchScore-a.estimatedMatchScore||b.freeSeats-a.freeSeats||a.id.localeCompare(b.id))
+      .slice(0,10);
+  }
+
   function promoteQueues(t,date) {
     if(!t)return {promoted:0};
     const rows=db.prepare('SELECT body FROM bookings WHERE train_id=? AND date=? ORDER BY rowid ASC').all(t.id,date);
@@ -1264,6 +1308,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!['GN','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
+      const vikalpOpted = data.vikalpOpted === true;
       const foodPreference = data.foodPreference == null ? 'Not specified' : String(data.foodPreference);
       if(foodPreference!=='Not specified' && !storedFoodOptions().includes(foodPreference))
         fail(400,'Choose a valid food preference.');
@@ -1306,9 +1351,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           }else if(queueCount(t,data.date,selectedLeg,data.coach,'Waitlisted')<queues.waitlistSlots){
             assignedStatus='Waitlisted';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'Waitlisted');
             waitlistType='WL';
-          }else fail(409,'All confirmed, RAC and waiting-list spaces are occupied for this journey.');
+          }else fail(409,'REGRET/WL: All confirmed seats, RAC places and waiting-list slots are occupied. No new booking is permitted for this train and class.');
         }
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         if(['RAC','Waitlisted'].includes(b.status))renumberQueues(t,data.date);
@@ -1532,10 +1577,84 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return send(res,200,{ok:true,upgraded:changed});
     }
     if(p==='/api/admin/pending'&&req.method==='GET'){await auth(req,true);return send(res,200,db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all().map(x=>JSON.parse(x.body)));}
+    // VIKALP recommendations are live and require administrator access.
+    const vikalpOptionsURL='/api/admin/vikalp/options';
+    if(p===vikalpOptionsURL && req.method==='GET'){
+      await auth(req,true);
+      const pnr=String(url.searchParams.get('pnr')||'');
+      if(!PNR.test(pnr))fail(400,'Invalid PNR.');
+      const ticket=getTicket(pnr);
+      if(!ticket)fail(404,'Booking not found.');
+      if(!ticket.vikalpOpted)fail(409,'This passenger did not opt into VIKALP at booking.');
+      if(!['Pending','RAC','Waitlisted'].includes(ticket.status))
+        fail(409,'VIKALP is only available for pending, RAC or waitlisted bookings.');
+      return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),from:ticket.from,to:ticket.to,
+        date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
+    }
+    const vikalpTransfer=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/vikalp-transfer$/);
+    if(vikalpTransfer && req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const requestedTrainId=String(input.trainId||'').trim();
+      if(!requestedTrainId || requestedTrainId.length>50)fail(400,'Choose a listed alternate train.');
+      const pnr=vikalpTransfer[1];let result;
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const old=getTicket(pnr);
+        if(!old)fail(404,'Booking not found.');
+        if(!old.vikalpOpted || !['Pending','RAC','Waitlisted'].includes(old.status))
+          fail(409,'VIKALP requires passenger opt-in and an unconfirmed booking.');
+        if(input.expectedTrainId!==old.trainId || input.expectedStatus!==old.status)
+          fail(409,'Booking was updated by another admin. Refresh VIKALP options.');
+        const source=train(old.trainId),target=train(requestedTrainId);
+        if(!source||!target||source.id===target.id)
+          fail(409,'Selected alternate train is not available.');
+        // When the original train has space, standard confirmation takes priority.
+        if(originalCanConfirm(old))
+          fail(409,'The original train has free seats. Confirm the original booking instead.');
+        const candidates=vikalpChoices(old);
+        if(!candidates.some(item=>item.id===requestedTrainId))
+          fail(409,'Selected alternative no longer has a compatible free berth. Refresh alternatives.');
+        // Prevent a duplicate Roblox passenger reservation on the target service.
+        const targetTickets=db.prepare('SELECT body FROM bookings WHERE user_id=? AND train_id=? AND date=?')
+          .all(old.userId,target.id,old.date).map(record=>JSON.parse(record.body));
+        if(targetTickets.some(x=>x.pnr!==old.pnr&&['Pending','Confirmed','RAC','Waitlisted'].includes(x.status)&&
+           String(x.robloxUsername||'').toLowerCase()===String(old.robloxUsername||'').toLowerCase()))
+          fail(409,'Passenger already has a booking on the selected alternate train.');
+        const leg=routeLeg(target,old.from,old.to);
+        if(!leg || available(target,old.date,old.coach,leg.from,leg.to)<=0)
+          fail(409,'Alternate train has no eligible free seats now.');
+        const selected=choose({...old,trainId:target.id});
+        const chosenCoach=selected&&classCoaches(target,old.coach).find(c=>c.id===selected.coachId);
+        if(!chosenCoach || occupied(target,old.date,old.coach,old.from,old.to).get(selected.coachId)?.has(selected.seat))
+          fail(409,'Suggested seat was just occupied. Refresh alternatives.');
+        const now=new Date().toISOString();
+        const moved={...old,
+          vikalpOriginalTrainId:old.trainId,vikalpOriginalTrainName:old.trainName,
+          vikalpOriginalStatus:old.status,vikalpTransferredAt:now,
+          trainId:target.id,trainName:target.name,trainOrigin:target.from,trainDestination:target.to,
+          from:leg.from,to:leg.to,departure:leg.departure,minutes:leg.minutes,stopCount:leg.stops,
+          coachId:chosenCoach.id,coachNumber:chosenCoach.number,seat:selected.seat,
+          berthType:selected.pos.label,berthCode:selected.pos.code,
+          status:'Confirmed',queueNumber:null,waitlistType:null,confirmedAt:now};
+        delete moved.reason;
+        const updated=db.prepare('UPDATE bookings SET train_id=?,coach=?,seat=?,status=?,body=? WHERE pnr=? AND status=?')
+          .run(target.id,moved.coach,moved.seat,moved.status,JSON.stringify(moved),pnr,old.status);
+        if(updated.changes!==1)fail(409,'Booking was changed during transfer. No change was applied.');
+        // A released original booking/queue slot should advance existing RAC/WL.
+        promoteQueues(source,old.date);
+        db.exec('COMMIT');result=moved;
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      audit(admin,'VIKALP confirmed '+pnr+': '+result.vikalpOriginalTrainId+' -> '+result.trainId+
+        ' | '+result.coachId+'/'+result.seat);
+      return send(res,200,{ok:true,booking:result});
+    }
     if(p==='/api/admin/seat-map'&&req.method==='GET'){
       await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
       const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...position(c.layout,i+1)}))}));
-      return send(res,200,{pnr,className:b.coach,coaches,remainingTrainBookings:Math.max(0,limit(t.id)-peakCount(t,b.date,ticketLeg(t,b),['Confirmed']))});
+      return send(res,200,{pnr,className:b.coach,coaches,vikalpOpted:!!b.vikalpOpted,status:b.status,
+        seatsCurrentlyAvailable:available(t,b.date,b.coach,b.from,b.to),canConfirmOriginal:originalCanConfirm(b),
+        remainingTrainBookings:Math.max(0,limit(t.id)-peakCount(t,b.date,ticketLeg(t,b),['Confirmed']))});
     }
     if(p==='/api/admin/seat-config'&&req.method==='GET'){await auth(req,true);const t=train(url.searchParams.get('trainId'));if(!t)fail(404,'Train not found.');return send(res,200,{trainId:t.id,classes:plan(t).map(x=>({name:x.code,seats:x.seats,coaches:x.count}))});}
     const action=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/(confirm|reject)$/);
