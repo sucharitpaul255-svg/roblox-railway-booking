@@ -1502,6 +1502,7 @@
           ' • '+b.date+' • '+b.coach,'sr-note'),
         el('p','Requested Seat / Berth Preference: '+(b.preference||'No preference'),'sr-note'),
         el('p','Food Preference: '+(b.foodPreference||'Not specified'),'sr-note'),
+        el('p','Boarding At: '+(b.boardingAt||b.from||'—'),'sr-note'),
         el('p','Roblox: '+(b.robloxUsername||'—')+' • Discord: '+(b.discordUsername||'—')+
           ' • Quota: '+(({GN:'General',DP:'Duty Pass',TQ:'Tatkal (legacy)'})[b.quota]||b.quota||'General'),'sr-note'));
       if(b.status==='Pending')card.append(row(
@@ -1524,7 +1525,7 @@
         ['Passenger name',b.passenger],['Roblox username',b.robloxUsername],
         ['Discord username',b.discordUsername],['Discord user ID',b.userId],
         ['Train number',b.trainId],['Train name',b.trainName],
-        ['Boarding from',b.from],['Destination',b.to],['Journey date',b.date],
+        ['Boarding from',b.from],['Boarding At',b.boardingAt||b.from],['Destination',b.to],['Journey date',b.date],
         ['Departure',b.departure],['Class',b.coach],['Quota',b.quota],
         ['Seat preference',b.preference],['Food preference',b.foodPreference||'Not specified'],['Coach ID',b.coachId],
         ['Coach number',b.coachNumber],['Seat number',b.seat],['Berth type',b.berthType],
@@ -1880,6 +1881,7 @@
       ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
       : ['No preference','Window','Aisle'];
     let foodPreferences = ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan'];
+    let boardingStations=[train.from];
     let captcha = null;
     let captchaAnswer = '';
     let busy = false;
@@ -1926,6 +1928,8 @@
         <div class="srw-grid">
           ${wSelect('SEAT / BERTH PREFERENCE','srw-preference',preferences,details.preference)}
           ${wSelect('FOOD PREFERENCE','srw-food',foodPreferences,details.foodPreference||'No meal required')}
+          ${wSelect('BOARDING AT / BOARDING STATION','srw-boarding',boardingStations,details.boardingAt||train.from)}
+          <p class="srw-boarding-help">Booked From: <strong>${safeText(train.from)}</strong> · To: <strong>${safeText(train.to)}</strong>. You may board at the booked-from station or a later scheduled stop before your destination. Your ticket remains reserved from the booked-from station; this does not change your journey fare.</p>
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         <label class="srw-vikalp-box" for="srw-vikalp">
@@ -1950,6 +1954,7 @@
         details.robloxUsername=cleanRobloxUsername;
         details.preference=$('srw-preference').value;
         details.foodPreference=$('srw-food').value;
+        details.boardingAt=$('srw-boarding').value;
         details.vikalpOpted=$('srw-vikalp').checked;
         details.boardingNote=$('srw-note').value.trim();
         await captchaStep(true);
@@ -2096,6 +2101,15 @@
       // The server still validates the submitted name, so mismatched versions
       // cannot create an invalid ticket.
       console.warn('Swift Rail meal options unavailable:',err.message);
+    }
+    try{
+      const routeParams=new URLSearchParams({trainId:String(train.id),from:String(train.from),to:String(train.to)});
+      const validStops=await request('/api/public/boarding-stations?'+routeParams.toString());
+      if(!Array.isArray(validStops.stops)||!validStops.stops.length)throw Error('No valid boarding stations.');
+      boardingStations=validStops.stops.map(stop=>String(stop.name));
+    }catch(err){
+      console.warn('Swift Rail boarding stations:',err.message);
+      boardingStations=[train.from]; // compatibility fallback for older backend
     }
     detailsStep();
   }
@@ -2461,6 +2475,11 @@
         foodRow.append(el('span','Food Preference'),
           el('span',String(ticket?.foodPreference||'Not specified')));
         foodBox.append(foodRow);
+      }
+      if(foodBox&&!foodBox.querySelector('.sr-boarding-ticket-row')){
+        const boardingRow=el('div',undefined,'ticket-row sr-boarding-ticket-row');
+        boardingRow.append(el('span','Boarding At'),el('span',String(ticket?.boardingAt||ticket?.from||'Not specified')));
+        foodBox.append(boardingRow);
       }
       if(ticket?.vikalpOpted && foodBox && !foodBox.querySelector('.sr-vikalp-ticket-row')){
         const vikalp=el('div',undefined,'ticket-row sr-vikalp-ticket-row');
