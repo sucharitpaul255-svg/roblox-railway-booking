@@ -60,7 +60,7 @@ const XML = x => String(x ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,'')
   .replace(/"/g,'&quot;').replace(/'/g,'&apos;');
 const REPORT_HEADERS = [
   'PNR','Status','Passenger Name','Roblox Username','Discord Username','Discord User ID',
-  'Train Number','Train Name','From Station','To Station','Journey Date','Departure Time','Arrival Time',
+  'Train Number','Train Name','From Station','Boarding At','To Station','Journey Date','Departure Time','Arrival Time',
   'Class','Coach ID','Coach Number','Seat Number','Berth Type','Seat Preference','Quota',
   'Fictional Card Style','Boarding Note','Request Created (UTC)','Confirmed (UTC)','Rejection / Cancellation Reason',
   'Recorded Age (Legacy)','Recorded Gender (Legacy)','Recorded Citizenship (Legacy)','Recorded Country (Legacy)',
@@ -73,7 +73,7 @@ function reportRow(b){
   const arrive = Number.isFinite(total)
     ? `${String(Math.floor(total/60)%24).padStart(2,'0')}:${String(total%60).padStart(2,'0')}${total>=1440?' (+1 day)':''}` : '';
   return [b.pnr,b.status==='RAC'?`RAC ${b.queueNumber||1}`:b.status==='Waitlisted'?`WL ${b.queueNumber||1}`:b.status,b.passenger,b.robloxUsername,b.discordUsername,b.userId,
-    b.trainId,b.trainName,b.from,b.to,b.date,b.departure,arrive,b.coach,
+    b.trainId,b.trainName,b.from,b.boardingAt||b.from,b.to,b.date,b.departure,arrive,b.coach,
     b.coachId,b.coachNumber,b.seat || '',b.berthType,b.preference,
     ({GN:'General',TQ:'Tatkal (legacy)',DP:'Duty Pass'})[b.quota]||b.quota||'General',
     b.demoCardBrand,b.boardingNote,b.createdAt,b.confirmedAt,b.reason,
@@ -115,7 +115,7 @@ function bookingWorkbook(tickets,scope){
   ).join('')}</row>`).join('');
   const lastCol=cellName(REPORT_HEADERS.length-1);
   const styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF17365B"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFECF4FD"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
-  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20,24,20,30,30][i]}" customWidth="1"/>`).join('');
+  const cols=REPORT_HEADERS.map((_,i)=>`<col min="${i+1}" max="${i+1}" width="${[17,14,25,24,21,24,18,28,19,22,19,17,17,18,12,13,15,15,23,22,19,22,25,26,26,36,19,20,26,20,24,20,30,30][i]}" customWidth="1"/>`).join('');
   const ws=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${rows.length}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${cols}</cols><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:${lastCol}${rows.length}"/><pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`;
   const summaryRows=[['SWIFT RAIL BOOKING ARCHIVE',''],['Export scope',scope==='confirmed'?'Confirmed tickets only':'All bookings'],['Total rows',String(tickets.length)],['Confirmed',String(tickets.filter(x=>x.status==='Confirmed').length)],['Pending',String(tickets.filter(x=>x.status==='Pending').length)],['Rejected',String(tickets.filter(x=>x.status==='Rejected').length)],['Cancelled',String(tickets.filter(x=>x.status==='Cancelled').length)],['Generated (UTC)',new Date().toISOString()],['Privacy','Admin-only export. Store passenger records securely.']];
   const summarySheet=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B9"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><cols><col min="1" max="1" width="28" customWidth="1"/><col min="2" max="2" width="70" customWidth="1"/></cols><sheetData>${summaryRows.map((values,r)=>`<row r="${r+1}">${values.map((v,c)=>`<c r="${c?'B':'A'}${r+1}" t="inlineStr" s="${r===0?1:0}"><is><t xml:space="preserve">${XML(v)}</t></is></c>`).join('')}</row>`).join('')}</sheetData></worksheet>`;
@@ -376,6 +376,21 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       stops:Math.max(0,end-start-1),route:points.map(p=>p.station)};
   }
   const ticketLeg=(t,b)=>routeLeg(t,b.from||t.from,b.to||t.to)||routeLeg(t,t.from,t.to);
+
+  function boardableStops(t,bookedFrom,to){
+    const leg=routeLeg(t,bookedFrom,to);
+    if(!leg)return [];
+    // A passenger may start at the booked-from station or a later scheduled
+    // stop, but never at the destination or after it. Original reserved leg
+    // still controls seat inventory to avoid premature resale/double booking.
+    const points=routePoints(t);
+    return points.slice(leg.start,leg.end).map((point,i)=>({
+      name:point.station,code:point.code||'',
+      departure:timeAt(t.departure,point.offsetDeparture),
+      isOrigin:i===0
+    }));
+  }
+
   const overlap=(a,b)=>a.start<b.end&&b.start<a.end;
   const activeTicketStatuses=new Set(['Pending','Confirmed']);
   function relevantTickets(t,date,statuses,code=null){
@@ -446,6 +461,24 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       layout:variant(entry.code,entry.variant)[2],variant:entry.variant
     })));
   }
+
+  // Swift Rail game-only 72-berth LHB 3AC (B coaches).
+  // Numbering is the user's actual Roblox 3AC layout, not standard IR 3AC.
+  const SWIFT_LHB_3AC_72 = [
+    ['LB','Lower berth'],['MB','Middle berth'],['UB','Upper berth'],
+    ['SL','Side lower'],['SU','Side upper'],['UB','Upper berth'],
+    ['MB','Middle berth'],['LB','Lower berth']
+  ];
+  function seatPosition(coach,seatNumber) {
+    if(coach.classCode!=='3A'||coach.seats!==72||coach.variant!==0)
+      return position(coach.layout,seatNumber);
+    const i=seatNumber-1, bay=Math.floor(i/8),offset=i%8;
+    // Cabins 2 and 9 swap seats 4 and 5, as supplied by the game owner.
+    const labels=[...SWIFT_LHB_3AC_72];
+    if((bay===1||bay===8)&&offset===3) return {code:'SU',label:'Side upper',bay:bay+1};
+    if((bay===1||bay===8)&&offset===4) return {code:'SL',label:'Side lower',bay:bay+1};
+    return {code:labels[offset][0],label:labels[offset][1],bay:bay+1};
+  }
   const classCoaches=(t,code)=>physical(t).filter(x=>x.classCode===code);
   function occupied(t,date,code,from=t.from,to=t.to){
     const requested=routeLeg(t,from,to)||routeLeg(t,t.from,t.to);
@@ -491,7 +524,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(!coach||!integer(seatNumber,1,coach.seats))fail(400,'Choose a valid coach and berth.');
     if(occupied(t,b.date,b.coach,b.from,b.to).get(coach.id)?.has(Number(seatNumber)))fail(409,'That berth is already occupied. Refresh the map.');
     if(peakCount(t,b.date,ticketLeg(t,b),['Confirmed'])>=limit(t.id))fail(409,'Train-wide booking limit reached for this route segment.');
-    const pos=position(coach.layout,Number(seatNumber));
+    const pos=seatPosition(coach,Number(seatNumber));
     Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
     delete b.reason;update(b);
   }
@@ -500,7 +533,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const used=occupied(t,b.date,b.coach,b.from,b.to);
     const pref=String(b.preference||'').toLowerCase();
     const candidates=[];
-    for(const coach of classCoaches(t,b.coach))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))candidates.push({coachId:coach.id,seat:n,pos:position(coach.layout,n)});
+    for(const coach of classCoaches(t,b.coach))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))candidates.push({coachId:coach.id,seat:n,pos:seatPosition(coach,n)});
     const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
     return (specific?candidates.find(x=>x.pos.label.startsWith(specific)):null)||candidates[0]||null;
   }
@@ -531,6 +564,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       .map(candidate=>{
         const leg=routeLeg(candidate,b.from,b.to);
         if(!leg)return null;
+        if(!boardableStops(candidate,b.from,b.to).some(stop=>stop.name===(b.boardingAt||b.from)))return null;
         const seats=available(candidate,b.date,b.coach,leg.from,leg.to);
         if(seats<=0)return null;
         const selected=choose({...b,trainId:candidate.id});
@@ -755,9 +789,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       .text('Journey Booking Confirmation',142,118,{width:310,align:'center'});
     line(160);
     // IRCTC-like three-stage journey summary but with Swift Rail branding.
-    const from=b.trainOrigin||b.from;
-    box('BOOKED FROM',from,42,171,153,11);
-    box('BOARDING AT',b.from||from,216,171,166,11);
+    const from=b.from||b.trainOrigin;
+    box('BOOKED FROM',b.from||from,42,171,153,11);
+    // Distinct blue boarding arrow, inspired by the supplied ERS reference.
+    doc.save().fillColor(BLUE).moveTo(214,166).lineTo(371,166)
+      .lineTo(387,177).lineTo(371,188).lineTo(214,188).closePath().fill().restore();
+    doc.font('Helvetica-Bold').fontSize(9.3).fillColor(WHITE)
+      .text('BOARDING AT',230,172,{width:139,align:'center'});
+    val(b.boardingAt||b.from||from,218,192,163,10);
     box('TO',b.to,413,171,142,11);
     doc.moveTo(388,204).lineTo(406,204).lineWidth(2.3).strokeColor(ORANGE).stroke();
     doc.moveTo(400,199).lineTo(406,204).lineTo(400,209).strokeColor(ORANGE).stroke();
@@ -800,18 +839,29 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     box('VIKALP OPT-IN',vikalp,43,584,245,9.2);
     const moved=b.vikalpTransferredAt&&b.vikalpOriginalTrainId;
     box('VIKALP TRANSFER',moved?'FROM '+b.vikalpOriginalTrainId+' TO '+b.trainId:'NOT TRANSFERRED',300,584,245,9.1);
-    block('VIRTUAL PAYMENT & PDF DOWNLOAD',623,148);
-    box('PAYMENT MODE',b.demoCardBrand||'Swift Rail demo card',43,660,249,9.8);
-    box('TOTAL VIRTUAL FARE','INR 0.00',43,707,249,14);
+    block('VIRTUAL PAYMENT DETAILS',623,121);
+    label('DESCRIPTION',43,652,235);
+    label('AMOUNT',278,652,88,'right');
+    doc.font('Helvetica').fontSize(9).fillColor(INK)
+      .text('Virtual ticket fare',43,671,{width:220});
+    doc.text('INR 0.00',281,671,{width:86,align:'right'});
+    doc.text('Demo booking fee',43,690,{width:220});
+    doc.text('INR 0.00',281,690,{width:86,align:'right'});
+    doc.moveTo(43,708).lineTo(365,708).strokeColor(LINE).stroke();
+    doc.font('Helvetica-Bold').fontSize(10).fillColor(NAVY)
+      .text('TOTAL (VIRTUAL)',43,717,{width:220})
+      .text('INR 0.00',276,717,{width:91,align:'right'});
+    doc.font('Helvetica-Bold').fontSize(7.8).fillColor(NAVY)
+      .text('SCAN TO DOWNLOAD PDF',385,635,{width:164,align:'center'});
+    doc.image(qr,419,647,{fit:[100,90]});
+    doc.roundedRect(35,751,525,38,6).fill('#E9F3FC');
+    doc.roundedRect(35,751,5,38,2).fill(ORANGE);
+    doc.font('Helvetica-Bold').fontSize(10.5).fillColor(NAVY)
+      .text('YOUR NEXT SHIFT. YOUR NEXT ADVENTURE.',48,757,{width:485,align:'center'});
     doc.font('Helvetica').fontSize(8).fillColor(GRAY)
-      .text('This is a fictional roleplay reservation. No real fare or tax was collected.',43,737,{width:315});
-    doc.image(qr,411,646,{fit:[116,116]});
-    doc.font('Helvetica-Bold').fontSize(8).fillColor(NAVY)
-      .text('SCAN TO DOWNLOAD PDF',389,630,{width:159,align:'center'});
-    // The QR URL is a randomly signed bearer link. It works without the
-    // original browser's Discord session, until this ticket is cancelled.
-    doc.font('Helvetica').fontSize(7).fillColor(GRAY)
-      .text('Secure ticket link • share only with trusted staff',365,782,{width:193,align:'right'});
+      .text('Explore Swift Rail Roblox stations, join crew duties and enjoy virtual journeys.',48,772,{width:485,align:'center'});
+    // QR is a randomly signed bearer link: no passenger credentials embedded.
+
     line(795);
     doc.font('Helvetica-Bold').fontSize(8.1).fillColor(NAVY)
       .text('SWIFT RAIL • ROBLOX ROLEPLAY ONLY • NOT VALID FOR REAL TRAIN TRAVEL',31,801,
@@ -1315,6 +1365,56 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         return send(res,200,{open:b.open,announcement:'failed',message:`Booking status updated, but Discord could not publish the announcement: ${error.message}`});
       }
     }
+
+    // Public route + coach seat-map viewer. No passenger names or PNRs
+    // are returned; data is derived from current confirmed bookings.
+    if(p==='/api/public/seat-map' && req.method==='GET'){
+      const id=String(url.searchParams.get('trainId')||'').trim();
+      const date=String(url.searchParams.get('date')||'').trim();
+      const from=String(url.searchParams.get('from')||'').trim();
+      const to=String(url.searchParams.get('to')||'').trim();
+      if(!id||id.length>50||!/^\d{4}-\d{2}-\d{2}$/.test(date)||from.length>90||to.length>90)
+        fail(400,'Choose a train, journey date and stations.');
+      const t=train(id);
+      if(!t||!t.active||journeyDate(t)!==date)
+        fail(404,'Train or journey date is unavailable.');
+      const leg=routeLeg(t,from||t.from,to||t.to);
+      if(!leg)fail(400,'These stations are not in travel order on this train.');
+      const groups=plan(t).map(group=>{
+        const coaches=classCoaches(t,group.code);
+        const taken=occupied(t,date,group.code,leg.from,leg.to);
+        return {code:group.code,name:TYPES[group.code].name,
+          design:variant(group.code,group.variant)[0],layout:variant(group.code,group.variant)[2],
+          coaches:coaches.map(coach=>{
+            const used=taken.get(coach.id)||new Set();
+            return {id:coach.id,capacity:coach.seats,booked:used.size,
+              seats:Array.from({length:coach.seats},(_,index)=>{
+                const number=index+1;
+                const place=seatPosition(coach,number);
+                return {number,booked:used.has(number),code:place.code,
+                  label:place.label,bay:place.bay};
+              })
+            };
+          })
+        };
+      });
+      return send(res,200,{trainId:t.id,trainName:t.name,date,from:leg.from,to:leg.to,
+        coachTypes:groups,updatedAt:new Date().toISOString(),
+        notice:'Live confirmed seat status for selected route segment. Seats and availability may change.'});
+    }
+    // Public boarding choices: real stops within the booked leg only.
+    if(p==='/api/public/boarding-stations'&&req.method==='GET'){
+      const id=String(url.searchParams.get('trainId')||'').trim();
+      const from=String(url.searchParams.get('from')||'').trim();
+      const to=String(url.searchParams.get('to')||'').trim();
+      if(!id||id.length>50||from.length>90||to.length>90)
+        fail(400,'Train and booked route are required.');
+      const t=train(id);
+      if(!t||!t.active)fail(404,'Train unavailable.');
+      const stops=boardableStops(t,from,to);
+      if(!stops.length)fail(400,'No valid boarding stations on this route.');
+      return send(res,200,{trainId:t.id,from,to,stops});
+    }
     if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,available(t,date,x.code)])),remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
@@ -1322,6 +1422,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       const selectedLeg=routeLeg(t,data.from||t.from,data.to||t.to);
       if(!selectedLeg)fail(400,'Select two different stations in the correct order on this train route.');
+      const boardingStops=boardableStops(t,selectedLeg.from,selectedLeg.to);
+      const desiredBoarding=String(data.boardingAt||selectedLeg.from).trim();
+      const selectedBoarding=boardingStops.find(x=>x.name===desiredBoarding);
+      if(!selectedBoarding)
+        fail(400,'Boarding station must be the booked-from station or a later scheduled stop before destination.');
       if(!validDay(data.date)||data.date<new Date(Date.now()-86400000).toISOString().slice(0,10))fail(400,'Invalid journey date.');
       if(journeyDate(t)!==data.date)fail(409,'This train is not scheduled for the selected journey date. Search again for an available service.');
       if(data.quota==='TQ')fail(400,'Tatkal quota has been removed from Swift Rail. Please use General quota.');
@@ -1376,7 +1481,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             waitlistType='WL';
           }else fail(409,'REGRET/WL: All confirmed seats, RAC places and waiting-list slots are occupied. No new booking is permitted for this train and class.');
         }
-        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
+        b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,boardingAt:selectedBoarding.name,boardingDeparture:selectedBoarding.departure,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
         if(data.quota==='DP'){
           // Staff role was verified before the transaction. Respect occupied
@@ -1653,6 +1758,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
            String(x.robloxUsername||'').toLowerCase()===String(old.robloxUsername||'').toLowerCase()))
           fail(409,'Passenger already has a booking on the selected alternate train.');
         const leg=routeLeg(target,old.from,old.to);
+        const targetBoarding=boardableStops(target,old.from,old.to)
+          .some(stop=>stop.name===(old.boardingAt||old.from));
+        if(!targetBoarding)fail(409,'Alternative train does not stop at the selected boarding station.');
         if(!leg || available(target,old.date,old.coach,leg.from,leg.to)<=0)
           fail(409,'Alternate train has no eligible free seats now.');
         const selected=choose({...old,trainId:target.id});
@@ -1664,7 +1772,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           vikalpOriginalTrainId:old.trainId,vikalpOriginalTrainName:old.trainName,
           vikalpOriginalStatus:old.status,vikalpTransferredAt:now,
           trainId:target.id,trainName:target.name,trainOrigin:target.from,trainDestination:target.to,
-          from:leg.from,to:leg.to,departure:leg.departure,minutes:leg.minutes,stopCount:leg.stops,
+          from:leg.from,to:leg.to,departure:leg.departure,
+          boardingDeparture:boardableStops(target,leg.from,leg.to).find(stop=>stop.name===(old.boardingAt||old.from))?.departure||leg.departure,
+          minutes:leg.minutes,stopCount:leg.stops,
           coachId:chosenCoach.id,coachNumber:chosenCoach.number,seat:selected.seat,
           berthType:selected.pos.label,berthCode:selected.pos.code,
           status:'Confirmed',queueNumber:null,waitlistType:null,confirmedAt:now};
@@ -1682,7 +1792,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/seat-map'&&req.method==='GET'){
       await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
-      const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...position(c.layout,i+1)}))}));
+      const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...seatPosition(c,i+1)}))}));
       return send(res,200,{pnr,className:b.coach,coaches,vikalpOpted:!!b.vikalpOpted,status:b.status,
         seatsCurrentlyAvailable:available(t,b.date,b.coach,b.from,b.to),canConfirmOriginal:originalCanConfirm(b),
         remainingTrainBookings:Math.max(0,limit(t.id)-peakCount(t,b.date,ticketLeg(t,b),['Confirmed']))});

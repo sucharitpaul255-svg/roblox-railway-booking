@@ -1502,6 +1502,7 @@
           ' • '+b.date+' • '+b.coach,'sr-note'),
         el('p','Requested Seat / Berth Preference: '+(b.preference||'No preference'),'sr-note'),
         el('p','Food Preference: '+(b.foodPreference||'Not specified'),'sr-note'),
+        el('p','Boarding At: '+(b.boardingAt||b.from||'—'),'sr-note'),
         el('p','Roblox: '+(b.robloxUsername||'—')+' • Discord: '+(b.discordUsername||'—')+
           ' • Quota: '+(({GN:'General',DP:'Duty Pass',TQ:'Tatkal (legacy)'})[b.quota]||b.quota||'General'),'sr-note'));
       if(b.status==='Pending')card.append(row(
@@ -1524,7 +1525,7 @@
         ['Passenger name',b.passenger],['Roblox username',b.robloxUsername],
         ['Discord username',b.discordUsername],['Discord user ID',b.userId],
         ['Train number',b.trainId],['Train name',b.trainName],
-        ['Boarding from',b.from],['Destination',b.to],['Journey date',b.date],
+        ['Boarding from',b.from],['Boarding At',b.boardingAt||b.from],['Destination',b.to],['Journey date',b.date],
         ['Departure',b.departure],['Class',b.coach],['Quota',b.quota],
         ['Seat preference',b.preference],['Food preference',b.foodPreference||'Not specified'],['Coach ID',b.coachId],
         ['Coach number',b.coachNumber],['Seat number',b.seat],['Berth type',b.berthType],
@@ -1763,6 +1764,133 @@
   `;
   document.head.append(wizardCSS);
 
+
+  // Uses the active route-search snapshot and the existing confirmed booking
+  // ledger. No passenger names / Roblox IDs are returned by the map endpoint.
+  const seatMapStyle=el('style');
+  seatMapStyle.textContent="\n  #sr-booking-wizard .srw-boarding-help{grid-column:1/-1;background:#f2f8ff;border-left:3px solid #2874b7;\n    padding:11px 13px;border-radius:8px;font-size:12px;color:#284b6e;margin:1px 0 3px;line-height:1.55}\n  .coach-strip .sr-map-choice{display:flex;flex-direction:column;gap:8px;min-width:185px;flex:0 0 190px;scroll-snap-align:start}\n  .coach-strip .sr-map-choice .coach-tile{flex:1 1 auto;min-width:0;width:100%;box-sizing:border-box}\n  .sr-map-launch{border:1px solid #dc9460;color:#9d441b;background:#fff3e4;border-radius:10px;padding:9px 12px;\n    font:800 12px system-ui;cursor:pointer;transition:transform .15s ease,background .15s}\n  .sr-map-launch:hover{background:#ffe5ca;transform:translateY(-2px)}\n  .sr-map-dialog{position:fixed;inset:0;margin:auto;border:0;padding:0;color:#163557;max-width:min(1000px,96vw);\n    width:min(950px,96vw);max-height:90vh;background:#f9f3e9;border-radius:20px;box-shadow:0 30px 85px #081b33a8;overflow:hidden}\n  .sr-map-dialog::backdrop{background:#0b1c34bd;backdrop-filter:blur(5px)}\n  .sr-map-shell{display:flex;flex-direction:column;max-height:90vh}\n  .sr-map-head{padding:18px 23px;background:linear-gradient(115deg,#12395f,#195581);\n    color:white;display:flex;gap:14px;justify-content:space-between;align-items:start}\n  .sr-map-head h2{font:800 clamp(20px,2.8vw,28px) system-ui;margin:0 0 5px}\n  .sr-map-head p{font:500 12px system-ui;margin:0;color:#d1e8fa}\n  .sr-map-close{border:1px solid #ffffff8a;border-radius:11px;background:#ffffff25;color:#fff;\n    font:800 14px system-ui;padding:8px 13px;cursor:pointer}\n  .sr-map-body{overflow-y:auto;padding:18px 22px 24px}\n  .sr-map-status{font:600 12px system-ui;margin:4px 0 12px;color:#496582}\n  .sr-map-tabs,.sr-map-coaches{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}\n  .sr-map-tab,.sr-map-coach{border:1px solid #cbd7e5;background:#fff;border-radius:10px;\n    padding:9px 12px;color:#214463;font:750 12px system-ui;cursor:pointer}\n  .sr-map-tab[aria-pressed=true],.sr-map-coach[aria-pressed=true]{background:#17446e;border-color:#17446e;color:#fff}\n  .sr-map-legend{display:flex;gap:15px;flex-wrap:wrap;align-items:center;background:#fff;\n    padding:11px 13px;border:1px solid #e6d5bd;border-radius:12px;font:650 12px system-ui}\n  .sr-map-dot{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:middle}\n  .sr-map-dot.free{background:#2b9a68}.sr-map-dot.booked{background:#b43b48}\n  .sr-map-summary{margin:14px 0;font:750 13px system-ui;color:#244c70}\n  .sr-map-cabins{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:13px;align-items:start}\n  .sr-map-cabin{background:#fff;border:1px solid #dce5ed;border-radius:13px;padding:13px;box-shadow:0 4px 14px #1a345914}\n  .sr-map-cabin-name{font:800 11px system-ui;color:#65758a;margin:0 0 11px;letter-spacing:.3px}\n  .sr-map-columns{display:grid;grid-template-columns:minmax(0,3fr) 12px minmax(0,1.4fr);gap:7px}\n  .sr-map-main,.sr-map-side{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;align-content:start}\n  .sr-map-side{grid-template-columns:repeat(1,minmax(0,1fr))}\n  .sr-map-cabin.chair .sr-map-columns{grid-template-columns:minmax(0,3fr) 12px minmax(0,2fr)}\n  .sr-map-cabin.chair .sr-map-side{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .sr-map-aisle{height:100%;min-height:46px;border-radius:12px;\n    background:repeating-linear-gradient(180deg,#e2e9f0,#e2e9f0 9px,#fff 9px,#fff 17px)}\n  .sr-map-seat{border:1px solid #9bd7b8;background:#dcf7e7;color:#13583d;border-radius:7px;\n    min-height:43px;display:flex;flex-direction:column;align-items:center;justify-content:center;\n    font:800 11px system-ui;cursor:pointer;padding:4px 2px}\n  .sr-map-seat.booked{background:#f9d9dc;color:#962d3a;border-color:#e3a2aa}\n  .sr-map-seat small{font:700 9px system-ui;opacity:.82;margin-top:1px}\n  .sr-map-seat:hover{outline:2px solid #ed8c37;outline-offset:1px}\n  .sr-map-note{font:500 11px/1.5 system-ui;color:#526b85;margin:13px 0 0}\n  @media(max-width:575px){.sr-map-body{padding:12px}.sr-map-head{padding:15px}\n    .sr-map-cabins{grid-template-columns:1fr}.coach-strip .sr-map-choice{min-width:175px;flex-basis:175px}}\n  @media(prefers-reduced-motion:reduce){.sr-map-launch{transition:none}}";
+  document.head.append(seatMapStyle);
+
+  function showLiveSeatMap(trainId,date,from,to,initialClass){
+    const dialog=el('dialog');dialog.className='sr-map-dialog';
+    const shell=el('div',undefined,'sr-map-shell');
+    const header=el('div',undefined,'sr-map-head');
+    const heading=el('div');
+    heading.append(el('h2','Live Train Seat Map'),el('p',trainId+' • '+from+' → '+to+' • '+date));
+    const closeBtn=el('button','✕ Close','sr-map-close');closeBtn.type='button';
+    header.append(heading,closeBtn);
+    const body=el('div',undefined,'sr-map-body');
+    const status=el('p','Loading coach composition…','sr-map-status');
+    const typeTabs=el('div',undefined,'sr-map-tabs');
+    const coachTabs=el('div',undefined,'sr-map-coaches');
+    const legend=el('div',undefined,'sr-map-legend');
+    const seatSurface=el('div');
+    const notice=el('p','Seat map displays confirmed booked seats only.','sr-map-note');
+    body.append(status,typeTabs,coachTabs,legend,seatSurface,notice);
+    shell.append(header,body);dialog.append(shell);document.body.append(dialog);
+    let disposed=false,fetchId=0,selectedClass=initialClass||'',selectedCoachId='',interval=null;
+    const clickable=(text,cls,callback)=>{
+      const b=el('button',text,cls);b.type='button';b.addEventListener('click',callback);return b;
+    };
+    const destroy=()=>{
+      if(disposed)return;disposed=true;fetchId++;
+      if(interval!==null)clearInterval(interval);
+      dialog.remove();
+    };
+    const close=()=>{if(dialog.open)dialog.close();else destroy();};
+    closeBtn.addEventListener('click',close);
+    dialog.addEventListener('close',destroy,{once:true});
+    dialog.addEventListener('click',event=>{if(event.target===dialog)close();});
+    if(typeof dialog.showModal==='function')dialog.showModal();
+    else{dialog.setAttribute('open','');dialog.style.display='block';}
+
+    function render(snapshot){
+      const groups=Array.isArray(snapshot.coachTypes)?snapshot.coachTypes:[];
+      typeTabs.replaceChildren();coachTabs.replaceChildren();seatSurface.replaceChildren();
+      legend.replaceChildren();
+      if(!groups.length){seatSurface.textContent='No reserved coaches configured for this service.';return;}
+      if(!groups.some(g=>g.code===selectedClass))selectedClass=groups[0].code;
+      groups.forEach(group=>{
+        const tab=clickable(group.name+' ('+group.code+')','sr-map-tab',()=>{
+          selectedClass=group.code;selectedCoachId='';render(snapshot);
+        });
+        tab.setAttribute('aria-pressed',String(group.code===selectedClass));
+        typeTabs.append(tab);
+      });
+      const group=groups.find(g=>g.code===selectedClass);
+      if(!group||!group.coaches.length){seatSurface.textContent='No coaches available in this class.';return;}
+      if(!group.coaches.some(c=>c.id===selectedCoachId))selectedCoachId=group.coaches[0].id;
+      group.coaches.forEach(coach=>{
+        const option=clickable(coach.id,'sr-map-coach',()=>{selectedCoachId=coach.id;render(snapshot);});
+        option.setAttribute('aria-pressed',String(coach.id===selectedCoachId));
+        coachTabs.append(option);
+      });
+      const coach=group.coaches.find(c=>c.id===selectedCoachId);
+      for(const [name,type] of [['Available','free'],['Booked','booked']]){
+        const part=el('span');
+        part.append(el('span',undefined,'sr-map-dot '+type),document.createTextNode(name));
+        legend.append(part);
+      }
+      seatSurface.append(el('p',group.name+' • '+group.design+' • '+coach.id+' • '+
+        coach.booked+' booked of '+coach.capacity+' seats','sr-map-summary'));
+      const grid=el('div',undefined,'sr-map-cabins');
+      const chair=String(group.layout||'').startsWith('chair');
+      const grouped=new Map();
+      for(const place of coach.seats){
+        const bay=Number(place.bay)||1;
+        if(!grouped.has(bay))grouped.set(bay,[]);
+        grouped.get(bay).push(place);
+      }
+      for(const [bay,places] of grouped){
+        const cabin=el('section',undefined,'sr-map-cabin'+(chair?' chair':''));
+        cabin.append(el('p',(chair?'ROW ':'CABIN ')+bay+' • '+places[0].number+'–'+
+          places[places.length-1].number,'sr-map-cabin-name'));
+        const cols=el('div',undefined,'sr-map-columns');
+        const mainSeats=el('div',undefined,'sr-map-main'),sideSeats=el('div',undefined,'sr-map-side');
+        const aisle=el('div',undefined,'sr-map-aisle');
+        const chairSideSize=String(group.layout)==='chair6'?3:2;
+        for(const place of places){
+          const b=clickable(String(place.number),'sr-map-seat'+(place.booked?' booked':''),()=>{
+            notice.textContent=coach.id+' / '+place.number+' • '+place.label+' • '+
+              (place.booked?'BOOKED':'AVAILABLE')+' • '+from+' → '+to;
+          });
+          b.append(el('small',place.code||''));
+          b.title=coach.id+' • Seat '+place.number+' • '+place.label+' • '+
+            (place.booked?'BOOKED':'AVAILABLE');
+          const isSide=chair?places.indexOf(place)>=Math.max(0,places.length-chairSideSize):
+            ['SL','SM','SU'].includes(place.code);
+          (isSide?sideSeats:mainSeats).append(b);
+        }
+        cols.append(mainSeats,aisle,sideSeats);
+        cabin.append(cols);grid.append(cabin);
+      }
+      seatSurface.append(grid);
+      notice.textContent='CONFIRMED seats are Booked. Pending/RAC/WL have no allocated seat. '+
+        'Live status refreshed '+new Date().toLocaleTimeString('en-IN')+'.';
+    }
+    const refresh=async()=>{
+      const id=++fetchId;
+      try{
+        const query=new URLSearchParams({trainId,date,from,to});
+        const response=await fetch('/api/public/seat-map?'+query.toString(),
+          {credentials:'same-origin',cache:'no-store'});
+        let result;
+        try{result=await response.json();}catch{throw Error('Invalid server response (HTTP '+response.status+').');}
+        if(!response.ok)throw Error(result.error||'Unable to load seat map.');
+        if(disposed||id!==fetchId)return;
+        status.textContent='Live occupancy • '+result.trainName+' • '+result.coachTypes.length+
+          ' coach types • Automatic refresh every 30 seconds';
+        render(result);
+      }catch(err){
+        if(disposed||id!==fetchId)return;
+        status.textContent='Seat map is temporarily unavailable: '+err.message;
+        seatSurface.replaceChildren();
+      }
+    };
+    void refresh();
+    interval=setInterval(()=>{if(!disposed&&dialog.open)void refresh();},30000);
+  }
+
   const safeText = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const safePhoto = value => typeof value === 'string' && (
     /^https:\/\/[^\s<>"']{1,2000}$/.test(value) ||
@@ -1880,6 +2008,7 @@
       ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
       : ['No preference','Window','Aisle'];
     let foodPreferences = ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan'];
+    let boardingStations=[train.from];
     let captcha = null;
     let captchaAnswer = '';
     let busy = false;
@@ -1926,6 +2055,8 @@
         <div class="srw-grid">
           ${wSelect('SEAT / BERTH PREFERENCE','srw-preference',preferences,details.preference)}
           ${wSelect('FOOD PREFERENCE','srw-food',foodPreferences,details.foodPreference||'No meal required')}
+          ${wSelect('BOARDING AT / BOARDING STATION','srw-boarding',boardingStations,details.boardingAt||train.from)}
+          <p class="srw-boarding-help">Booked From: <strong>${safeText(train.from)}</strong> · To: <strong>${safeText(train.to)}</strong>. You may board at the booked-from station or a later scheduled stop before your destination. Your ticket remains reserved from the booked-from station; this does not change your journey fare.</p>
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         <label class="srw-vikalp-box" for="srw-vikalp">
@@ -1950,6 +2081,7 @@
         details.robloxUsername=cleanRobloxUsername;
         details.preference=$('srw-preference').value;
         details.foodPreference=$('srw-food').value;
+        details.boardingAt=$('srw-boarding').value;
         details.vikalpOpted=$('srw-vikalp').checked;
         details.boardingNote=$('srw-note').value.trim();
         await captchaStep(true);
@@ -2096,6 +2228,15 @@
       // The server still validates the submitted name, so mismatched versions
       // cannot create an invalid ticket.
       console.warn('Swift Rail meal options unavailable:',err.message);
+    }
+    try{
+      const routeParams=new URLSearchParams({trainId:String(train.id),from:String(train.from),to:String(train.to)});
+      const validStops=await request('/api/public/boarding-stations?'+routeParams.toString());
+      if(!Array.isArray(validStops.stops)||!validStops.stops.length)throw Error('No valid boarding stations.');
+      boardingStations=validStops.stops.map(stop=>String(stop.name));
+    }catch(err){
+      console.warn('Swift Rail boarding stations:',err.message);
+      boardingStations=[train.from]; // compatibility fallback for older backend
     }
     detailsStep();
   }
@@ -2269,6 +2410,20 @@
       for(const tile of card.querySelectorAll('.coach-tile')){
         const entry=data.classes?.[tile.dataset.coach];
         if(!entry)continue;
+        if(!tile.parentElement?.classList.contains('sr-map-choice')){
+          // Keep Book Now intact. The independent seat-map control is always
+          // available, including when the class has reached REGRET.
+          const wrapper=el('div',undefined,'sr-map-choice');
+          tile.parentNode.insertBefore(wrapper,tile);wrapper.append(tile);
+          const button=el('button','◉ View Seat Map','sr-map-launch');
+          button.type='button';
+          button.addEventListener('click',event=>{
+            event.preventDefault();event.stopPropagation();
+            showLiveSeatMap(trainId,String($('date')?.value||''),data.from,data.to,tile.dataset.coach);
+          });
+          wrapper.append(button);
+        }
+
         const seats=tile.querySelector('.coach-seats');
         const label=tile.querySelector('.coach-action');
         if(entry.queue==='RAC'){
@@ -2461,6 +2616,11 @@
         foodRow.append(el('span','Food Preference'),
           el('span',String(ticket?.foodPreference||'Not specified')));
         foodBox.append(foodRow);
+      }
+      if(foodBox&&!foodBox.querySelector('.sr-boarding-ticket-row')){
+        const boardingRow=el('div',undefined,'ticket-row sr-boarding-ticket-row');
+        boardingRow.append(el('span','Boarding At'),el('span',String(ticket?.boardingAt||ticket?.from||'Not specified')));
+        foodBox.append(boardingRow);
       }
       if(ticket?.vikalpOpted && foodBox && !foodBox.querySelector('.sr-vikalp-ticket-row')){
         const vikalp=el('div',undefined,'ticket-row sr-vikalp-ticket-row');
