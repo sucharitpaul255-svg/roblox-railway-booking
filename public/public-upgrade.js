@@ -515,7 +515,10 @@
       };
       reader.readAsDataURL(file);
     });
-    form.append(title.wrapper,station.wrapper,description.wrapper,image.wrapper,upload.wrapper,preview);
+    const crop=destinationCropTool(()=>pendingImage||image.input.value.trim(),value=>{
+      pendingImage=value;image.input.value='';preview.hidden=false;preview.src=value;
+    });
+    form.append(title.wrapper,station.wrapper,description.wrapper,image.wrapper,upload.wrapper,preview,crop.element);
     const save=el('button','Save Destination','primary');save.type='submit';
     form.append(row(save,btn('Back',()=>changeTab('destinations'))));
     form.addEventListener('submit',async event=>{
@@ -591,6 +594,132 @@
     });
     form.append(upload.wrapper);
   }
+  // Destination cover cropper: client-side only. Existing photo endpoints,
+  // catalog fields and public card CSS remain unchanged. The crop is applied
+  // to the pending photo, never to the saved destination until Save is clicked.
+  function destinationCropTool(getSource,onApplied) {
+    const wrapper=el('div');
+    wrapper.style.cssText='display:grid;gap:9px;margin:12px 0 16px;';
+    const open=btn('Crop / Reposition Image',async()=>{
+      const src=String(getSource()||'').trim();
+      if(!src){status.textContent='Upload an image or paste an HTTPS image URL first.';return;}
+      panel.hidden=false;
+      status.textContent='Loading image for cropping…';
+      apply.disabled=true;
+      let image;
+      try{
+        image=await new Promise((resolve,reject)=>{
+          const picture=new Image();
+          // For a third-party URL, its server must permit cross-origin canvas
+          // usage. Same-origin destination-cover URLs and uploads are supported.
+          picture.crossOrigin='anonymous';
+          picture.onload=()=>resolve(picture);
+          picture.onerror=()=>reject(Error('This image cannot be cropped directly. Download it and use Upload Image instead.'));
+          picture.src=src;
+        });
+      }catch(err){status.textContent=err.message;return;}
+      if(!panel.isConnected)return;
+      activeImage=image;
+      zoom.value='1';
+      focusX=.5;focusY=.5;
+      renderCrop();
+      apply.disabled=false;
+      status.textContent='Drag the picture or adjust Zoom, then click Apply Crop. Save Destination afterward.';
+    });
+    const status=el('p','Choose the portion of the photo to display on destination cards.','sr-note');
+    status.setAttribute('aria-live','polite');
+    const panel=el('div');panel.hidden=true;
+    panel.style.cssText='border:1px solid #d6b28d;border-radius:12px;padding:12px;background:#fff7ed;display:grid;gap:10px;justify-items:start;';
+    const instruction=el('p','Drag the image inside the portrait preview to choose the visible section. This 4:5 frame matches the desktop destination cards.','sr-note');
+    const canvas=el('canvas');
+    canvas.width=360;canvas.height=450;
+    canvas.style.cssText='display:block;width:min(100%,360px);aspect-ratio:4/5;height:auto;background:#142e4d;border:3px solid #d87428;border-radius:9px;cursor:grab;touch-action:none;user-select:none;';
+    canvas.setAttribute('role','img');
+    canvas.setAttribute('aria-label','Crop preview: drag to reposition the photo');
+    const zoomLabel=el('label','Zoom');
+    zoomLabel.style.cssText='display:grid;gap:5px;width:min(100%,360px);font-size:12px;font-weight:700;color:#193b62;';
+    const zoom=el('input');zoom.type='range';zoom.min='1';zoom.max='3';zoom.step='0.05';zoom.value='1';
+    zoom.setAttribute('aria-label','Photo crop zoom');
+    zoomLabel.append(zoom);
+    const apply=btn('Apply Crop',async()=>{
+      if(!activeImage)throw Error('Load an image before cropping.');
+      // JPEG is universally supported in Roblox-website browsers and is
+      // below the current server-side 750 KB PNG/JPEG/WebP upload limit.
+      const output=document.createElement('canvas');
+      output.width=640;output.height=800;
+      const ctx=output.getContext('2d');
+      if(!ctx)throw Error('Your browser does not support canvas cropping.');
+      const box=photoBox(output.width,output.height);
+      ctx.fillStyle='#15365a';ctx.fillRect(0,0,output.width,output.height);
+      ctx.drawImage(activeImage,box.x,box.y,box.w,box.h);
+      let encoded='';
+      try{
+        for(const quality of [.86,.75,.62,.5]){
+          encoded=output.toDataURL('image/jpeg',quality);
+          const size=Math.ceil((encoded.split(',')[1]||'').length*3/4);
+          if(size<=740000)break;
+          encoded='';
+        }
+      }catch(err){
+        throw Error('This photo host blocks browser crop exports. Download the image and upload it directly, then crop again.');
+      }
+      if(!encoded)throw Error('Cropped image is too large. Choose a simpler image under 750 KB.');
+      onApplied(encoded);
+      status.textContent='Crop applied to preview. Click Save Destination / Save Destination Image to publish it.';
+      panel.hidden=true;
+    },'primary');
+    apply.disabled=true;
+    const cancel=btn('Cancel Crop',()=>{panel.hidden=true;status.textContent='Crop cancelled. Existing saved photo is unchanged.';});
+    panel.append(instruction,canvas,zoomLabel,row(apply,cancel));
+    wrapper.append(open,panel,status);
+    let activeImage=null,focusX=.5,focusY=.5,drag=null;
+    function clamp(x){return Math.max(0,Math.min(1,x));}
+    function photoBox(width,height){
+      if(!activeImage)return {x:0,y:0,w:width,h:height};
+      const naturalW=activeImage.naturalWidth,naturalH=activeImage.naturalHeight;
+      const scale=Math.max(width/naturalW,height/naturalH)*Number(zoom.value);
+      const w=naturalW*scale,h=naturalH*scale;
+      return {x:-(w-width)*focusX,y:-(h-height)*focusY,w,h};
+    }
+    function renderCrop(){
+      if(!activeImage)return;
+      const ctx=canvas.getContext('2d');
+      const b=photoBox(canvas.width,canvas.height);
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(activeImage,b.x,b.y,b.w,b.h);
+      ctx.save();
+      ctx.strokeStyle='rgba(255,255,255,.42)';ctx.lineWidth=1;
+      for(const v of [1/3,2/3]){
+        ctx.beginPath();ctx.moveTo(canvas.width*v,0);ctx.lineTo(canvas.width*v,canvas.height);ctx.stroke();
+        ctx.beginPath();ctx.moveTo(0,canvas.height*v);ctx.lineTo(canvas.width,canvas.height*v);ctx.stroke();
+      }
+      ctx.restore();
+    }
+    canvas.addEventListener('pointerdown',event=>{
+      if(!activeImage)return;
+      drag={id:event.pointerId,x:event.clientX,y:event.clientY,fx:focusX,fy:focusY};
+      canvas.setPointerCapture(event.pointerId);
+      canvas.style.cursor='grabbing';
+    });
+    canvas.addEventListener('pointermove',event=>{
+      if(!drag||drag.id!==event.pointerId||!activeImage)return;
+      const box=photoBox(canvas.width,canvas.height);
+      const cssScaleX=canvas.width/canvas.getBoundingClientRect().width;
+      const cssScaleY=canvas.height/canvas.getBoundingClientRect().height;
+      const overflowX=Math.max(0,box.w-canvas.width),overflowY=Math.max(0,box.h-canvas.height);
+      focusX=overflowX?clamp(drag.fx-(event.clientX-drag.x)*cssScaleX/overflowX):.5;
+      focusY=overflowY?clamp(drag.fy-(event.clientY-drag.y)*cssScaleY/overflowY):.5;
+      renderCrop();
+    });
+    const finishDrag=()=>{drag=null;canvas.style.cursor='grab';};
+    canvas.addEventListener('pointerup',finishDrag);
+    canvas.addEventListener('pointercancel',finishDrag);
+    zoom.addEventListener('input',renderCrop);
+    // Keep [hidden] authoritative: the inline display:grid must not unhide it.
+    panel.style.display='';
+    return {element:wrapper,openCrop:()=>open.click()};
+  }
+
   function trainEditor(index) {
     const existing = index < 0 ? null : catalog.trains[index];
     // Lock token belongs to THIS editor session: background refreshes cannot
@@ -1078,6 +1207,10 @@
         };
         reader.readAsDataURL(file);
       });
+      const crop=destinationCropTool(()=>pendingPhoto||image.input.value.trim(),value=>{
+        pendingPhoto=value;image.input.value='';cover.src=value;
+      });
+      card.append(crop.element);
       const saveImage=btn('Save Destination Image',async()=>{
         const value=pendingPhoto || image.input.value.trim();
         if(value && !imageIsSafe(value))throw Error('Use an HTTPS image URL or upload a PNG/JPEG/WebP file.');
