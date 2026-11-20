@@ -1060,7 +1060,8 @@ const server = http.createServer(async (req, res) => {
       '/privacy': 'privacy.html',
       '/privacy.html': 'privacy.html',
       '/policies.css': 'policies.css',
-      '/public-upgrade.js': 'public-upgrade.js'
+      '/public-upgrade.js': 'public-upgrade.js',
+      '/seat-map-entry.js': 'seat-map-entry.js'
     };
 
     if (!files[p]) {
