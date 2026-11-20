@@ -603,7 +603,7 @@
     const open=btn('Crop / Reposition Image',async()=>{
       const src=String(getSource()||'').trim();
       if(!src){status.textContent='Upload an image or paste an HTTPS image URL first.';return;}
-      panel.hidden=false;
+      panel.hidden=false;panel.style.display='grid';
       status.textContent='Loading image for cropping…';
       apply.disabled=true;
       let image;
@@ -666,10 +666,10 @@
       if(!encoded)throw Error('Cropped image is too large. Choose a simpler image under 750 KB.');
       onApplied(encoded);
       status.textContent='Crop applied to preview. Click Save Destination / Save Destination Image to publish it.';
-      panel.hidden=true;
+      panel.hidden=true;panel.style.display='none';
     },'primary');
     apply.disabled=true;
-    const cancel=btn('Cancel Crop',()=>{panel.hidden=true;status.textContent='Crop cancelled. Existing saved photo is unchanged.';});
+    const cancel=btn('Cancel Crop',()=>{panel.hidden=true;panel.style.display='none';status.textContent='Crop cancelled. Existing saved photo is unchanged.';});
     panel.append(instruction,canvas,zoomLabel,row(apply,cancel));
     wrapper.append(open,panel,status);
     let activeImage=null,focusX=.5,focusY=.5,drag=null;
@@ -715,8 +715,8 @@
     canvas.addEventListener('pointerup',finishDrag);
     canvas.addEventListener('pointercancel',finishDrag);
     zoom.addEventListener('input',renderCrop);
-    // Keep [hidden] authoritative: the inline display:grid must not unhide it.
-    panel.style.display='';
+    // Explicit display keeps the crop controls properly hidden until opened.
+    panel.style.display='none';
     return {element:wrapper,openCrop:()=>open.click()};
   }
 
