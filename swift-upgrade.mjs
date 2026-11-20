@@ -5,7 +5,7 @@ import {deflateRawSync} from 'node:zlib';
 
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
-const FOOD_PREFERENCES = new Set(['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan']);
+const DEFAULT_FOOD_OPTIONS = Object.freeze(['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan']);
 const CORE = new Set(['SL', '3A', '2A', '1A', 'CC', 'EC', '2S']);
 // Railway Board coach prefixes. Layout variants are coach-design dependent.
 const TYPES = {
@@ -207,6 +207,31 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // TTC access is configured in Admin Portal, not by a hardcoded inspector ID list.
   // Default off: no one receives TTC permission until an administrator selects a role.
   db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('ttc_role_id','')").run();
+  // Administrator-managed labels only. Existing booking bodies are NEVER rewritten.
+  // Keep labels short and ASCII for the Roblox paper ticket and PDF font.
+  db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('food_options',?)")
+    .run(JSON.stringify(DEFAULT_FOOD_OPTIONS));
+  const FOOD_OPTION_MAX = 24;
+  function storedFoodOptions() {
+    const row=db.prepare("SELECT value FROM swift_settings WHERE key='food_options'").get();
+    let options;
+    try { options=JSON.parse(row?.value||'null'); }catch { options=null; }
+    return Array.isArray(options)&&options.length>0?options:[...DEFAULT_FOOD_OPTIONS];
+  }
+  const currentFoodRevision=options=>crypto.createHash('sha256')
+    .update(JSON.stringify(options)).digest('hex');
+  const foodNameValid=name=>typeof name==='string'&&name.length>=2&&
+    name.length<=FOOD_OPTION_MAX&&/^[A-Za-z0-9][A-Za-z0-9 ,.&()/'-]*$/.test(name);
+  function normalizedFoodOptions(options) {
+    if(!Array.isArray(options)||options.length<1||options.length>15)
+      fail(400,'Keep between 1 and 15 food options.');
+    const values=options.map(name=>typeof name==='string'?name.trim().replace(/\s+/g,' '):'');
+    if(values.some(name=>!foodNameValid(name)))
+      fail(400,'Each meal name must be 2-24 characters: English letters, numbers and simple punctuation only.');
+    if(new Set(values.map(name=>name.toLowerCase())).size!==values.length)
+      fail(400,'Duplicate food option names are not allowed.');
+    return values;
+  }
   const dutyRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='duty_pass_role_id'").get()?.value || '').trim();
   const ttcRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='ttc_role_id'").get()?.value || '').trim();
   async function memberHasRole(userId, role) {
@@ -1062,6 +1087,31 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       audit(session,roleId?'TTC role configured':'TTC role disabled');
       return send(res,200,{ok:true,roleId,configured:!!roleId,verified});
     }
+    // Public readonly list used by the booking wizard.
+    if(p==='/api/food-options' && req.method==='GET'){
+      return send(res,200,{options:storedFoodOptions()});
+    }
+    if(p==='/api/admin/food-options' && req.method==='GET'){
+      await auth(req,true);
+      const options=storedFoodOptions();
+      return send(res,200,{options,revision:currentFoodRevision(options)});
+    }
+    if(p==='/api/admin/food-options' && req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const data=await body(req);
+      const options=normalizedFoodOptions(data.options);
+      const current=db.prepare("SELECT value FROM swift_settings WHERE key='food_options'").get()?.value;
+      const previous=storedFoodOptions();
+      if(data.revision!==currentFoodRevision(previous))
+        fail(409,'Meal list changed in another Admin Portal session. Reload food options before saving.');
+      const next=JSON.stringify(options);
+      const result=db.prepare("UPDATE swift_settings SET value=? WHERE key='food_options' AND value=?")
+        .run(next,current);
+      if(result.changes!==1)
+        fail(409,'Meal options changed while saving. Reload the list.');
+      audit(admin,'Food options updated: '+options.length+' active');
+      return send(res,200,{ok:true,options,revision:currentFoodRevision(options)});
+    }
     if (p === '/api/booking-captcha'  && req.method === 'GET') {
       const s = await auth(req);
       return send(res, 200, captchaFor(s.user.id));
@@ -1215,7 +1265,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
       const foodPreference = data.foodPreference == null ? 'Not specified' : String(data.foodPreference);
-      if(foodPreference!=='Not specified' && !FOOD_PREFERENCES.has(foodPreference))
+      if(foodPreference!=='Not specified' && !storedFoodOptions().includes(foodPreference))
         fail(400,'Choose a valid food preference.');
       const demoCardBrand = String(data.demoCardBrand || 'Swift Demo Card').trim();
       if (!['Swift Demo Card','Velo','RupeRail','MasterTrack'].includes(demoCardBrand))

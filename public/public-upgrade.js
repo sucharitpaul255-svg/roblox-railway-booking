@@ -772,6 +772,111 @@
     });
     out.append(form);
 
+    // Food options can be changed without touching booking catalogue or history.
+    const mealsCard=el('section',undefined,'sr-card');
+    mealsCard.append(el('h3','Food Preference Options'));
+    mealsCard.append(el('p','Add, edit or remove meal names offered to passengers when they book. Only the meal name is required. Old tickets keep the meal name originally booked.','sr-note'));
+    const mealRows=el('div');
+    mealRows.style.cssText='display:grid;gap:9px;margin:12px 0;';
+    const mealInfo=el('p','Loading meal options…','sr-note');
+    mealInfo.setAttribute('aria-live','polite');
+    const mealAdd=btn('+ Add Meal',()=>{
+      if(mealEntries.length>=15){mealInfo.textContent='Maximum 15 meal choices.';return;}
+      mealEntries.push({name:'',editing:true});
+      redrawMeals();
+      const fields=mealRows.querySelectorAll('input');
+      fields[fields.length-1]?.focus();
+    });
+    const mealSave=btn('Save Food Options',async()=>{
+      if(!mealRevision)throw Error('Meal options have not loaded. Press Reload Meals.');
+      const values=mealEntries.map(x=>x.name.trim().replace(/\s+/g,' '));
+      if(values.length<1||values.length>15)throw Error('Keep 1 to 15 food options.');
+      if(values.some(v=>v.length<2||v.length>24||!/^[A-Za-z0-9][A-Za-z0-9 ,.&()/'-]*$/.test(v)))
+        throw Error('Meal names must be 2–24 characters using English letters, numbers and simple punctuation.');
+      if(new Set(values.map(v=>v.toLowerCase())).size!==values.length)
+        throw Error('Duplicate meal names are not allowed.');
+      mealSave.disabled=true;
+      try{
+        const saved=await api('/api/admin/food-options','PUT',{options:values,revision:mealRevision});
+        mealRevision=saved.revision;
+        mealEntries=saved.options.map(name=>({name,editing:false}));
+        redrawMeals();
+        mealInfo.textContent='Meal names saved. New bookings will use this list; existing tickets remain unchanged.';
+        mealInfo.className='sr-good';
+      }catch(err){
+        mealInfo.textContent=err.message;
+        mealInfo.className='sr-error';
+      }finally{mealSave.disabled=false;}
+    },'primary');
+    const mealReload=btn('Reload Meals',()=>loadMealOptions());
+    mealsCard.append(mealRows,row(mealAdd,mealSave,mealReload),mealInfo);
+    out.append(mealsCard);
+    let mealEntries=[];
+    let mealRevision='';
+    function redrawMeals(){
+      mealRows.replaceChildren();
+      mealEntries.forEach((entry,index)=>{
+        const line=el('div');
+        line.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;';
+        const label=el('span',String(index+1)+'.','sr-note');
+        label.style.cssText='min-width:20px;font-weight:700;';
+        const input=el('input');
+        input.type='text';
+        input.value=entry.name;
+        input.maxLength=24;
+        input.placeholder='Meal name';
+        input.setAttribute('aria-label','Meal option '+(index+1));
+        input.readOnly=!entry.editing;
+        input.style.cssText='flex:1 1 180px;min-width:140px;box-sizing:border-box;padding:9px 11px;border:1px solid #dab896;border-radius:9px;background:#fffaf4;color:#18395e;';
+        input.addEventListener('input',()=>{
+          entry.name=input.value;
+          mealInfo.textContent='Unsaved changes — click Save Food Options.';
+          mealInfo.className='sr-note';
+        });
+        const edit=btn(entry.editing?'Done':'Edit',()=>{
+          entry.editing=!entry.editing;
+          redrawMeals();
+          if(entry.editing)mealRows.querySelectorAll('input')[index]?.focus();
+        });
+        const remove=btn('− Remove',()=>{
+          if(mealEntries.length===1){
+            mealInfo.textContent='At least one food option must remain.';
+            mealInfo.className='sr-error';
+            return;
+          }
+          mealEntries.splice(index,1);
+          redrawMeals();
+          mealInfo.textContent='Unsaved changes — click Save Food Options.';
+          mealInfo.className='sr-note';
+        },'danger');
+        line.append(label,input,edit,remove);
+        mealRows.append(line);
+      });
+    }
+    async function loadMealOptions(){
+      mealReload.disabled=true;
+      mealSave.disabled=true;
+      mealInfo.textContent='Loading meal options…';
+      mealInfo.className='sr-note';
+      try{
+        const payload=await api('/api/admin/food-options');
+        if(!mealsCard.isConnected)return;
+        if(!Array.isArray(payload.options)||!payload.options.length||!payload.revision)
+          throw Error('Server returned an invalid meal configuration.');
+        mealRevision=payload.revision;
+        mealEntries=payload.options.map(name=>({name,editing:false}));
+        redrawMeals();
+        mealInfo.textContent='Ready. Click Edit to rename, − Remove to delete, or + Add Meal.';
+      }catch(err){
+        mealInfo.textContent='Could not load meal options: '+err.message;
+        mealInfo.className='sr-error';
+      }finally{
+        mealReload.disabled=false;
+        mealSave.disabled=!mealRevision;
+      }
+    }
+    void loadMealOptions();
+
     // TTC permission is website-configured. The Roblox tablet must still
     // verify Discord-to-Roblox account linking before granting access.
     const ttcCard=el('section',undefined,'sr-card');
@@ -1452,7 +1557,7 @@
     const preferences = sleeping
       ? ['No preference','Lower','Middle','Upper','Side Lower','Side Upper']
       : ['No preference','Window','Aisle'];
-    const foodPreferences = ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan'];
+    let foodPreferences = ['No meal required','Vegetarian','Non-Vegetarian','Jain','Eggetarian','Vegan'];
     let captcha = null;
     let captchaAnswer = '';
     let busy = false;
@@ -1652,6 +1757,17 @@
           if($('srw-submit'))$('srw-submit').disabled=false;
         }
       });
+    }
+    try{
+      const configured=await request('/api/food-options');
+      if(!Array.isArray(configured.options)||!configured.options.length)
+        throw Error('No meal choices configured.');
+      foodPreferences=configured.options;
+    }catch(err){
+      // Old API versions temporarily fall back to the currently supported list.
+      // The server still validates the submitted name, so mismatched versions
+      // cannot create an invalid ticket.
+      console.warn('Swift Rail meal options unavailable:',err.message);
     }
     detailsStep();
   }
