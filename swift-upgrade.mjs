@@ -1380,6 +1380,19 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }
     }
 
+    // Public, non-sensitive deployment version: makes it easy to prove
+    // which backend build InjectCloud actually serves after a redeploy.
+    // Never expose token, session, user, passenger or PNR information.
+    if(p==='/api/public/build-version'&&req.method==='GET'){
+      return send(res,200,{
+        product:'Swift Rail',
+        backendVersion:'17.0-admin-green-berth-confirm',
+        manualSeatAllotment:'physical-vacancy-only',
+        publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
+        publicVikalp:'RAC-and-Waitlist-only'
+      });
+    }
+
     // Public route + coach seat-map viewer. No passenger names or PNRs
     // are returned; data is derived from current confirmed bookings.
     if(p==='/api/public/seat-map' && req.method==='GET'){
