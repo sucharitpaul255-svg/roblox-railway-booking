@@ -523,11 +523,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       // Show REGRET to all new customers regardless of real free seats.
       for(const item of Object.values(classes)){
         item.seats=0;item.queue='REGRET';item.racRemaining=0;item.waitRemaining=0;
-        item.manualRegret=true;
+        // Public API intentionally does not reveal whether REGRET was
+        // automatic or manually activated by Swift Rail administration.
       }
     }
-    return {...leg,classes,remaining:isRegretManual?0:Math.max(0,limit(t.id)-count(t.id,date)),
-      manualRegret:isRegretManual};
+    return {...leg,classes,remaining:isRegretManual?0:Math.max(0,limit(t.id)-count(t.id,date))};
   }
   function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
   function assign(b, coachId, seatNumber) {
@@ -1370,7 +1370,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         id:t.id,name:t.name,trainFrom:t.from,trainTo:t.to,
         from:leg.from,to:leg.to,departure:leg.departure,arrival:leg.arrival,minutes:leg.minutes,
         stops:leg.stops,route:leg.route,classes:leg.classes,capacityRemaining:leg.remaining,
-        journeyDate:date,active:t.active,manualRegret:leg.manualRegret
+        journeyDate:date,active:t.active
       }))});
     }
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
@@ -1434,11 +1434,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'18.0-regret-switchboard',
+        backendVersion:'19.0-regret-only-dark-dropdown-contrast',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
-        manualRegret:'per-train, new-bookings-only'
+        regretDisplay:'REGRET'
       });
     }
 
@@ -1491,13 +1491,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!stops.length)fail(400,'No valid boarding stations on this route.');
       return send(res,200,{trainId:t.id,from,to,stops});
     }
-    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,manualRegret(t.id)?0:available(t,date,x.code)])),remainingTrainBookings:manualRegret(t.id)?0:Math.max(0,limit(t.id)-count(t.id,date)),manualRegret:manualRegret(t.id)}))});}
+    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,manualRegret(t.id)?0:available(t,date,x.code)])),remainingTrainBookings:manualRegret(t.id)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
       if(!isOpen() && data.quota!=='DP')fail(423,'Bookings are closed. Only verified Duty Pass staff may book for testing.');
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       if(manualRegret(t.id))
-        fail(409,'REGRET: Admin has closed NEW bookings for this train. No ticket or PNR was issued.');
+        fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
       const selectedLeg=routeLeg(t,data.from||t.from,data.to||t.to);
       if(!selectedLeg)fail(400,'Select two different stations in the correct order on this train route.');
       const boardingStops=boardableStops(t,selectedLeg.from,selectedLeg.to);
@@ -1529,7 +1529,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         // Under BEGIN IMMEDIATE, re-check admin override against concurrent
         // changes; a newly locked train must never issue a new PNR.
         if(manualRegret(t.id))
-          fail(409,'REGRET: This train is manually closed for NEW reservations. No ticket or PNR was issued.');
+          fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
         // Persistent, transactional duplicate protection. The same signed-in
         // Discord user cannot book the same Roblox passenger twice on the same
         // train/date, including different route segments or coach classes.
