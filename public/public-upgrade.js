@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '13.0-auto-rac-wl-duplicate-protection';
+  window.SWIFT_RAIL_UI_VERSION = '14.0-trainwide-4rac-6wl-admin-controls';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
