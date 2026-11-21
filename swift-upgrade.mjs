@@ -523,15 +523,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const coach=coaches.find(x=>x.id===coachId);
     if(!coach||!integer(seatNumber,1,coach.seats))fail(400,'Choose a valid coach and berth.');
     if(occupied(t,b.date,b.coach,b.from,b.to).get(coach.id)?.has(Number(seatNumber)))fail(409,'That berth is already occupied. Refresh the map.');
-    if(count(t.id,b.date,['Confirmed'])>=limit(t.id))
-      fail(409,'Train-wide confirmed seat limit reached.');
-    // Staff may allot a PHYSICALLY AVAILABLE berth to an existing RAC/WL
-    // passenger even if the public booking quota is filled by Pending tickets.
-    // The strict Confirmed-only cap above still prevents more confirmed seats
-    // than the admin's chosen limit. The occupied-seat check above prevents
-    // any double allocation to a coach or berth on overlapping route legs.
-    // Do not count Pending reservations as Confirmed here: Pending tickets
-    // have no physical seat allocated, and doing so disabled green seats.
+    // STAFF ALLOTMENT OVERRIDE: the train's maxBookings setting is a PUBLIC
+    // booking-admission cap, NOT a limit on staff confirmation of EXISTING
+    // reservations. An authenticated admin may assign any available GREEN
+    // berth (even when 30/30 public bookings have been admitted).
+    // Only actual coach + seat existence and overlap-aware physical occupancy
+    // checks above control this action. Never disable based on maxBookings.
     const pos=seatPosition(coach,Number(seatNumber));
     Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
     delete b.reason;update(b);
@@ -1744,8 +1741,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!ticket.vikalpOpted)fail(409,'This passenger did not opt into VIKALP at booking.');
       if(!['Pending','RAC','Waitlisted'].includes(ticket.status))
         fail(409,'VIKALP is only available for pending, RAC or waitlisted bookings.');
-      return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),from:ticket.from,to:ticket.to,
-        date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
+      const originalTrain=train(ticket.trainId);
+      const canStaffAllotOriginal=!!originalTrain && !!choose(ticket);
+      return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),canStaffAllotOriginal,
+        from:ticket.from,to:ticket.to,date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
     }
     const vikalpTransfer=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/vikalp-transfer$/);
     if(vikalpTransfer && req.method==='POST'){
@@ -1814,10 +1813,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
       const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...seatPosition(c,i+1)}))}));
       const physicallyOpen=coaches.reduce((n,coach)=>n+coach.seats.filter(seat=>!seat.taken).length,0);
-      const confirmedUsed=count(t.id,b.date,['Confirmed']);
+      const confirmedUsed=count(t.id,b.date,['Confirmed']); // informational only, not a staff seat-allotment cap
       return send(res,200,{pnr,className:b.coach,coaches,vikalpOpted:!!b.vikalpOpted,status:b.status,
         seatsCurrentlyAvailable:physicallyOpen,canConfirmOriginal:originalCanConfirm(b),
-        canAllotSeat:physicallyOpen>0&&confirmedUsed<limit(t.id),
+        canAllotSeat:physicallyOpen>0,
+        staffSeatPolicy:'physical-vacancy-only',
         confirmedUsed,confirmedLimit:limit(t.id),
         remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,b.date))});
     }
