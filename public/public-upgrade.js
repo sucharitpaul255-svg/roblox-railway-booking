@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '16.0-staff-unlimited-vacant-berths-queued-vikalp-only';
+  window.SWIFT_RAIL_UI_VERSION = '17.0-admin-confirm-always-active-green-seat-only';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
@@ -1674,7 +1674,7 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
-    const buildNotice=el('p','SWIFT RAIL V16 • STAFF ALLOTMENT • Physical vacant berths are not locked by the public booking limit.','sr-note');
+    const buildNotice=el('p','SWIFT RAIL V17 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Public booking limits do not apply.','sr-note');
     buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
     out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
@@ -1683,12 +1683,12 @@
       out.append(el('p','Passenger opted for VIKALP. You may allot an available GREEN berth on this original train, or check compatible alternate trains. Public booking limits do not block staff allotment.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
-    out.append(el('p','Confirmed tickets on this train/date: '+(data.confirmedUsed??'—')+
-      ' • Public new-booking limit: '+(data.confirmedLimit??'—')+
-      ' • Staff can allot any truly vacant GREEN berth to an existing Pending/RAC/WL booking, even above the public limit.','sr-note'));
-    if(!data.canAllotSeat){
-      out.append(el('p','No physically vacant berth remains in this class for the booked route. Staff cannot assign a red/occupied berth.','sr-error'));
-    }
+    // Staff manual confirmation is never visually blocked by maxBookings
+    // or the public reservation counter. Only red/taken individual berths are
+    // non-selectable. Backend validates the berth again transactionally.
+    const countFree=data.coaches.reduce((sum,coach)=>sum+coach.seats.filter(seat=>!seat.taken).length,0);
+    out.append(el('p',countFree+
+      ' green berth(s) available across this travel class. Select a coach and a green berth, then confirm.','sr-note'));
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
     out.append(chooser.wrapper);
@@ -1711,14 +1711,34 @@
     };
     chooser.input.addEventListener('change',draw);draw();
     const confirmSeat=btn('Confirm Coach + Seat',async()=>{
-      if(!picked)throw Error('Choose a free berth first.');
-      await api(`/api/admin/tickets/${pnr}/confirm`,'POST',{coachId:chooser.input.value,seat:picked});
-      await changeTab(backTab);
-      showMessage($('sr-content'),'Seat confirmed for '+pnr+'. RAC/WL queue positions have been updated.',true);
+      const coach=data.coaches.find(c=>c.id===chooser.input.value);
+      const selected=coach?.seats.find(seat=>seat.number===picked);
+      if(!selected||selected.taken)
+        throw Error('Select a GREEN, unoccupied berth before confirming. Red berths cannot be used.');
+      // The server rechecks physical occupancy inside an immediate SQLite
+      // transaction, so even two staff members cannot double-allot a berth.
+      confirmSeat.disabled=true;
+      confirmSeat.textContent='Confirming selected berth…';
+      try {
+        const result=await api(`/api/admin/tickets/${pnr}/confirm`,'POST',
+          {coachId:chooser.input.value,seat:picked});
+        await changeTab(backTab);
+        showMessage($('sr-content'),
+          'Confirmed '+pnr+' • '+chooser.input.value+' / '+picked+
+          '. Passenger ticket status and RAC/WL queue updated.',true);
+      } catch(err) {
+        confirmSeat.disabled=false;
+        confirmSeat.textContent='Confirm Coach + Seat';
+        if(/already occupied|just booked/i.test(err.message||'')){
+          showMessage(out,'The berth was booked by another staff member. Reopen the seat map and select another green berth.');
+          return;
+        }
+        showMessage(out,err.message||'Unable to confirm berth. Check the deployed backend version.',false);
+      }
     },'primary');
-    // Staff uses ONLY real physical occupancy on the booked route. No
-    // maxBookings/public-capacity limit applies to manual seat allocation.
-    confirmSeat.disabled=!data.canAllotSeat;
+    // Keep the action enabled at all times; use validated green seats on click.
+    // Public maxBookings and count cannot lock this staff-only action.
+    confirmSeat.disabled=false;
     const actions=[confirmSeat];
     if(data.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(pnr),'danger'));
     actions.push(btn('Back',()=>changeTab(backTab)));
@@ -2082,7 +2102,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V16';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V17';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
