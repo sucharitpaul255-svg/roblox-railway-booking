@@ -1496,6 +1496,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
       if(!isOpen() && data.quota!=='DP')fail(423,'Bookings are closed. Only verified Duty Pass staff may book for testing.');
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
+      if(manualRegret(t.id))
+        fail(409,'REGRET: Admin has closed NEW bookings for this train. No ticket or PNR was issued.');
       const selectedLeg=routeLeg(t,data.from||t.from,data.to||t.to);
       if(!selectedLeg)fail(400,'Select two different stations in the correct order on this train route.');
       const boardingStops=boardableStops(t,selectedLeg.from,selectedLeg.to);
@@ -1524,6 +1526,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const demoPayment = db.prepare('SELECT token_hash FROM swift_demo_payments WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL')
           .get(paymentHash, s.user.id, Date.now());
         if (!demoPayment) fail(409,'Demo payment verification expired or already used. Restart the booking flow.');
+        // Under BEGIN IMMEDIATE, re-check admin override against concurrent
+        // changes; a newly locked train must never issue a new PNR.
+        if(manualRegret(t.id))
+          fail(409,'REGRET: This train is manually closed for NEW reservations. No ticket or PNR was issued.');
         // Persistent, transactional duplicate protection. The same signed-in
         // Discord user cannot book the same Roblox passenger twice on the same
         // train/date, including different route segments or coach classes.
@@ -1636,7 +1642,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(saved.changes!==1)fail(409,'Catalog changed. Refresh the train list before deleting.');
         for(const table of [
           'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
-          'swift_train_stops','swift_train_queues','swift_coaches'
+          'swift_train_stops','swift_train_queues','swift_coaches',
+          'swift_manual_regret'
         ]) db.prepare(`DELETE FROM ${table} WHERE train_id=?`).run(id);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
@@ -1731,7 +1738,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(old && orig!==merged.id){
           const linked=[
             'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
-            'swift_train_stops','swift_train_queues','swift_coaches'
+            'swift_train_stops','swift_train_queues','swift_coaches',
+            'swift_manual_regret'
           ];
           for(const table of linked){
             if(db.prepare(`SELECT train_id FROM ${table} WHERE train_id=? LIMIT 1`).get(merged.id))
@@ -2105,6 +2113,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           db.prepare('DELETE FROM swift_train_limits').run();
           db.prepare('DELETE FROM swift_train_coach_plans').run();db.prepare('DELETE FROM swift_train_stops').run();db.prepare('DELETE FROM swift_train_queues').run();db.prepare('DELETE FROM swift_train_schedules').run();
           db.prepare('DELETE FROM swift_coaches').run();
+          db.prepare('DELETE FROM swift_manual_regret').run();
         }
         db.exec('COMMIT');
       } catch(error) {db.exec('ROLLBACK');throw error;}
