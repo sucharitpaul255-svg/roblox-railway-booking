@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '15.0-admin-green-seat-rac-vikalp-regret-guard';
+  window.SWIFT_RAIL_UI_VERSION = '16.0-staff-unlimited-vacant-berths-queued-vikalp-only';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
@@ -974,7 +974,7 @@
       const cards=el('div',undefined,'sr-grid');
       cards.style.margin='12px 0';
       cards.append(
-        stat('CONFIRMED CAPACITY',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
+        stat('PUBLIC BOOKING LIMIT',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
         stat('RAC',String(rac),rac?firstRac+'–'+(firstWl-1):'Not offered for these coach classes','#ad6714'),
         stat('WAITING LIST',String(wl),firstWl+'–'+(regretAt-1),'#4756a7'),
         stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','#b62424')
@@ -984,7 +984,7 @@
         'Train-wide quota: '+confirmed+' Pending/Confirmed seat reservations + up to '+rac+' RAC + '+wl+' Waiting List. RAC/WL pools are shared across ALL coaches and classes, not multiplied per coach.','sr-note'));
       if(cap>physicalTotal)capPreview.append(el('p','Physical coach capacity is only '+physicalTotal+', so confirmed capacity is lower than the entered cap. Add coaches or reduce the limit.','sr-error'));
       if(selected.length>1)capPreview.append(el('p','Mixed coach classes: RAC is available only for eligible berth classes. Other classes may enter WL earlier; individual class thresholds can differ.','sr-note'));
-      capPreview.append(el('p','RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older existing queues can change what is currently bookable.','sr-note'));
+      capPreview.append(el('p','The displayed limit controls NEW public booking admission only. Staff may allot any physically vacant GREEN berth to an existing ticket even above this limit. RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older queues can change current availability.','sr-note'));
     };
     const previewCount=()=>{
       for(const [code,control] of Object.entries(controls)){
@@ -1611,10 +1611,11 @@
     const out=page('VIKALP • Alternate Train • '+data.pnr);
     out.append(el('p','Passenger opted in. Choose a suitable alternative; staff must approve the final transfer. Same date, route and class only. No extra real payment.','sr-note'));
     out.append(el('p',data.from+' → '+data.to+' • '+data.date+' • '+data.className+' • Current: '+data.status,'sr-note'));
+    if(data.canStaffAllotOriginal)out.append(el('p','Staff may also allot any GREEN available berth on the original train, regardless of its public booking quota.','sr-good'));
     if(!data.alternatives?.length){
-      const explanation=data.canConfirmOriginal
-        ? 'The original train can still confirm this ticket. Allocate its free seat before considering VIKALP.'
-        : 'No confirmed seats available in a compatible alternate train right now. Keep the existing reservation unchanged and check again later.';
+      const explanation=data.canStaffAllotOriginal
+        ? 'No compatible alternate train is available right now. Staff can still choose a GREEN berth on the original train using Allot Seat / Confirm, even if the public booking limit is full.'
+        : 'No free physical berth is available on the original train or a compatible VIKALP service. Keep the existing RAC/WL reservation and check again later.';
       out.append(el('p',explanation,'sr-note'),
         row(btn('Refresh VIKALP',()=>vikalpPanel(pnr)),btn('Back to Bookings',()=>changeTab('bookings'))));
       return;
@@ -1673,19 +1674,20 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
+    const buildNotice=el('p','SWIFT RAIL V16 • STAFF ALLOTMENT • Physical vacant berths are not locked by the public booking limit.','sr-note');
+    buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
+    out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
     if(data.vikalpOpted && !data.canConfirmOriginal){
-      out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
+      out.append(el('p','Passenger opted for VIKALP. You may allot an available GREEN berth on this original train, or check compatible alternate trains. Public booking limits do not block staff allotment.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
-    out.append(el('p','Confirmed berths: '+(data.confirmedUsed??'—')+' / '+(data.confirmedLimit??'—')+
-      ' • Green physical seats are available for staff allotment while confirmed capacity remains. Public Pending reservations do not lock individual green berths.','sr-note'));
+    out.append(el('p','Confirmed tickets on this train/date: '+(data.confirmedUsed??'—')+
+      ' • Public new-booking limit: '+(data.confirmedLimit??'—')+
+      ' • Staff can allot any truly vacant GREEN berth to an existing Pending/RAC/WL booking, even above the public limit.','sr-note'));
     if(!data.canAllotSeat){
-      const reason=data.seatsCurrentlyAvailable<1
-        ? 'There are no physically unoccupied seats for this class and route. Check other coaches or VIKALP if selected.'
-        : 'This train has reached its configured maximum CONFIRMED ticket count. Increase the confirmed booking limit or release a confirmed seat before allotting another.';
-      out.append(el('p',reason,'sr-error'));
+      out.append(el('p','No physically vacant berth remains in this class for the booked route. Staff cannot assign a red/occupied berth.','sr-error'));
     }
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
@@ -1714,8 +1716,8 @@
       await changeTab(backTab);
       showMessage($('sr-content'),'Seat confirmed for '+pnr+'. RAC/WL queue positions have been updated.',true);
     },'primary');
-    // Staff allocation uses real green-seat availability plus confirmed cap,
-    // not public seat quota (which may be full due to pending requests).
+    // Staff uses ONLY real physical occupancy on the booked route. No
+    // maxBookings/public-capacity limit applies to manual seat allocation.
     confirmSeat.disabled=!data.canAllotSeat;
     const actions=[confirmSeat];
     if(data.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(pnr),'danger'));
@@ -2080,7 +2082,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V16';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2109,7 +2111,7 @@
       if(!res.ok)throw Error(payload.error||`HTTP ${res.status}`);
       return payload;
     };
-    const queuedStatus=status=>status==='RAC'||status==='WAITLIST';
+    const queuedStatus=status=>status==='RAC'||status==='WAITLIST'; // VIKALP checkbox is NEVER added for AVAILABLE
     async function refreshQueueStatus(){
       // Recheck the live route/class, not a stale tile or initial search.
       const query=new URLSearchParams({from:String(train.from),to:String(train.to),date:String(train.date)});
@@ -2146,7 +2148,7 @@
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         ${vikalpOptionMarkup()}
-        <p class="srw-notice">${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed when a real free seat exists, even while public bookings are closed.':queuedStatus(bookingQueueState)?'Current status: '+(bookingQueueState==='RAC'?'RAC':'Waiting List')+'. VIKALP may be chosen above; no confirmed berth is guaranteed.':'Current status: AVAILABLE — reservation requests are submitted for staff approval. VIKALP is not offered while confirmed booking capacity is available.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: you may opt for VIKALP above. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking. Staff will assign a confirmed seat after approval.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
