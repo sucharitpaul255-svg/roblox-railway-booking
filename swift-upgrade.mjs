@@ -329,23 +329,17 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(!row)return [];
     try {const stops=JSON.parse(row.stops_json);return Array.isArray(stops)?stops:[];}catch{return [];}
   }
-  // Virtual RAC limits are derived automatically from the coach composition
-  // and this train's configured *total booking* cap, not editable admin quotas.
-  // Indian Railways' RAC/WL figures vary by coach/rake/train/route, so these are
-  // deliberately an approximation; we do not claim to reproduce PRS allocation.
-  const RAC_PER_COACH = {
-    SL:[10,14], '3A':[4,8], '3E':[4,4], '2A':[4,6], GR3A:[4,4]
-  };
+  // Swift Rail simulation rules: one shared RAC pool (4) and one shared
+  // waiting-list pool (6) for an entire train on each journey date.
+  // This is NOT the official Indian Railways quota algorithm. Neither pool
+  // is multiplied by coach count or coach class. RAC applies only to berth
+  // classes where standing/sitting RAC is meaningful.
+  const RAC_SLOTS_PER_TRAIN=4;
+  const WAITING_SLOTS_PER_TRAIN=6;
   function queueLimits(t,code) {
-    const composition=plan(t);
-    const physicalTotal=composition.reduce((sum,item)=>sum+item.count*item.seats,0);
-    const group=composition.find(item=>item.code===code);
-    if(!group||!physicalTotal)return {racSlots:0,waitlistSlots:0};
-    const virtualClassCap=Math.max(1,limit(t.id)*group.count*group.seats/physicalTotal);
-    const racPerCoach=(RAC_PER_COACH[code]||[])[group.variant||0]||0;
-    const racSlots=racPerCoach ? Math.max(1,Math.ceil(virtualClassCap*racPerCoach/group.seats)) : 0;
-    const waitlistSlots=Math.min(200,Math.max(5,Math.ceil(virtualClassCap*1.25)));
-    return {racSlots,waitlistSlots};
+    if(!plan(t).some(item=>item.code===code))return {racSlots:0,waitlistSlots:0};
+    return {racSlots:RAC_CLASSES.has(code)?RAC_SLOTS_PER_TRAIN:0,
+      waitlistSlots:WAITING_SLOTS_PER_TRAIN,scope:'train/date shared across classes'};
   }
   function routePoints(t) {
     const points=[{station:t.from,offsetArrival:0,offsetDeparture:0,code:stationFor(t.from)?.code||''}];
@@ -407,8 +401,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     return maximum;
   }
-  function queueCount(t,date,leg,code,kind){
-    return relevantTickets(t,date,[kind],code).filter(b=>overlap(leg,ticketLeg(t,b))).length;
+  function queueCount(t,date,_leg,_code,kind){
+    // Shared train/date pools: no duplicate 4 RAC + 6 WL allowances
+    // for every coach class, route leg or coach instance.
+    return relevantTickets(t,date,[kind]).length;
   }
   const RAC_CLASSES=new Set(['SL','3A','3E','2A','GR3A']);
   function newQueueNumber(t,date,leg,code,kind) {
@@ -423,9 +419,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const b=JSON.parse(row.body);
       if(!['RAC','Waitlisted'].includes(b.status))continue;
       const leg=ticketLeg(t,b);if(!leg)continue;
-      const position=1+preceding.filter(prior=>
-        prior.b.status===b.status && prior.b.coach===b.coach && overlap(prior.leg,leg)
-      ).length;
+      const position=1+preceding.filter(prior=>prior.b.status===b.status).length;
       if(b.queueNumber!==position){b.queueNumber=position;update(b);}
       preceding.push({b,leg});
     }
@@ -498,7 +492,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const used=occupied(t,date,code,from,to);
     let free=0;
     for(const coach of classCoaches(t,code))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))free++;
-    return Math.max(0,Math.min(free,limit(t.id)-peakCount(t,date,leg)));
+    // Pending approvals are unassigned but still reserve a physical place
+    // in their class. Without this check a 20-seat rake could accept 30
+    // pending requests while every berth appeared free on the live map.
+    const classCapacity=classCoaches(t,code).reduce((sum,coach)=>sum+coach.seats,0);
+    const classReserved=relevantTickets(t,date,['Pending','Confirmed'],code).length;
+    return Math.max(0,Math.min(free,limit(t.id)-count(t.id,date),
+      classCapacity-classReserved));
   }
   function routeAvailability(t,date,from,to){
     const leg=routeLeg(t,from,to);
@@ -507,14 +507,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     for(const item of plan(t)){
       const code=item.code, seats=available(t,date,code,from,to);
       const q=queueLimits(t,code);
-      const racUsed=queueCount(t,date,leg,code,'RAC');
-      const waitUsed=queueCount(t,date,leg,code,'Waitlisted');
+      const racUsed=queueCount(t,date,leg,null,'RAC');
+      const waitUsed=queueCount(t,date,leg,null,'Waitlisted');
       const racRemaining=RAC_CLASSES.has(code)?Math.max(0,q.racSlots-racUsed):0;
       const waitRemaining=Math.max(0,q.waitlistSlots-waitUsed);
       classes[code]={seats,queue:seats>0?'AVAILABLE':racRemaining>0?'RAC':waitRemaining>0?'WAITLIST':'REGRET',
         racRemaining,waitRemaining,nextRac:racUsed+1,nextWl:waitUsed+1};
     }
-    return {...leg,classes,remaining:Math.max(0,limit(t.id)-peakCount(t,date,leg))};
+    return {...leg,classes,remaining:Math.max(0,limit(t.id)-count(t.id,date))};
   }
   function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
   function assign(b, coachId, seatNumber) {
@@ -523,7 +523,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const coach=coaches.find(x=>x.id===coachId);
     if(!coach||!integer(seatNumber,1,coach.seats))fail(400,'Choose a valid coach and berth.');
     if(occupied(t,b.date,b.coach,b.from,b.to).get(coach.id)?.has(Number(seatNumber)))fail(409,'That berth is already occupied. Refresh the map.');
-    if(peakCount(t,b.date,ticketLeg(t,b),['Confirmed'])>=limit(t.id))fail(409,'Train-wide booking limit reached for this route segment.');
+    if(count(t.id,b.date,['Confirmed'])>=limit(t.id))
+      fail(409,'Train-wide confirmed seat limit reached.');
+    // Pending reservations reserve a share of the configured train-wide cap.
+    // RAC/WL manual confirmations may not jump ahead of those reservations.
+    if(b.status==='RAC'||b.status==='Waitlisted'){
+      if(count(t.id,b.date)>=limit(t.id))
+        fail(409,'Train-wide booking capacity is reserved. Process the queue after a seat opens.');
+    }else if(b.status==='Pending'&&count(t.id,b.date)>limit(t.id)){
+      fail(409,'Train has more pending reservations than its current booking limit.');
+    }
     const pos=seatPosition(coach,Number(seatNumber));
     Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
     delete b.reason;update(b);
@@ -544,7 +553,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const t=train(b.trainId);
     if(!t)return false;
     const leg=ticketLeg(t,b);
-    return !!leg && peakCount(t,b.date,leg,['Confirmed'])<limit(t.id) && !!choose(b);
+    if(!leg || !choose(b))return false;
+    if(b.status==='Pending')return count(t.id,b.date,['Confirmed'])<limit(t.id);
+    // VIKALP for RAC/WL must respect reserved Pending tickets, not just
+    // currently confirmed seats, or the button stays wrongly blocked.
+    return available(t,b.date,b.coach,b.from,b.to)>0;
   }
   // Swift Rail's VIKALP is an opt-in, admin-approved alternative train transfer.
   // This simulation checks real seat availability; it does not promise transfer.
@@ -594,7 +607,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         b.status='Pending';b.queueNumber=null;b.waitlistType=null;b.promotedAt=new Date().toISOString();
         update(b);promoted++;continue;
       }
-      if(b.status==='Waitlisted'&&RAC_CLASSES.has(b.coach)&&queueCount(t,date,leg,b.coach,'RAC')<queueLimits(t,b.coach).racSlots){
+      if(b.status==='Waitlisted'&&RAC_CLASSES.has(b.coach)&&queueCount(t,date,leg,null,'RAC')<queueLimits(t,b.coach).racSlots){
         b.status='RAC';b.queueNumber=newQueueNumber(t,date,leg,b.coach,'RAC');
         b.waitlistType=null;b.promotedAt=new Date().toISOString();update(b);promoted++;
       }
@@ -1296,8 +1309,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/queue-limits'&&req.method==='GET'){
       await auth(req,true);
-      return send(res,200,{automatic:true,limits:Object.fromEntries(getCatalog().trains.map(t=>
-        [t.id,Object.fromEntries(plan(t).map(item=>[item.code,queueLimits(t,item.code)]))]))});
+      return send(res,200,{automatic:true,scope:'train/date',racPerTrain:RAC_SLOTS_PER_TRAIN,
+        waitingListPerTrain:WAITING_SLOTS_PER_TRAIN,
+        limits:Object.fromEntries(getCatalog().trains.map(t=>
+          [t.id,Object.fromEntries(plan(t).map(item=>[item.code,queueLimits(t,item.code)]))]))});
     }
     if(p==='/api/route-search'&&req.method==='GET'){
       const from=String(url.searchParams.get('from')||''),to=String(url.searchParams.get('to')||'');
@@ -1474,9 +1489,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           fail(409,'Duty Pass auto-confirmation requires an available berth and train capacity. No ticket was booked.');
         }
         if(!seatOpen){
-          if(RAC_CLASSES.has(data.coach) && queueCount(t,data.date,selectedLeg,data.coach,'RAC')<queues.racSlots){
+          if(RAC_CLASSES.has(data.coach) && queueCount(t,data.date,selectedLeg,null,'RAC')<queues.racSlots){
             assignedStatus='RAC';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'RAC');
-          }else if(queueCount(t,data.date,selectedLeg,data.coach,'Waitlisted')<queues.waitlistSlots){
+          }else if(queueCount(t,data.date,selectedLeg,null,'Waitlisted')<queues.waitlistSlots){
             assignedStatus='Waitlisted';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'Waitlisted');
             waitlistType='WL';
           }else fail(409,'REGRET/WL: All confirmed seats, RAC places and waiting-list slots are occupied. No new booking is permitted for this train and class.');
@@ -1795,15 +1810,34 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...seatPosition(c,i+1)}))}));
       return send(res,200,{pnr,className:b.coach,coaches,vikalpOpted:!!b.vikalpOpted,status:b.status,
         seatsCurrentlyAvailable:available(t,b.date,b.coach,b.from,b.to),canConfirmOriginal:originalCanConfirm(b),
-        remainingTrainBookings:Math.max(0,limit(t.id)-peakCount(t,b.date,ticketLeg(t,b),['Confirmed']))});
+        remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,b.date))});
     }
     if(p==='/api/admin/seat-config'&&req.method==='GET'){await auth(req,true);const t=train(url.searchParams.get('trainId'));if(!t)fail(404,'Train not found.');return send(res,200,{trainId:t.id,classes:plan(t).map(x=>({name:x.code,seats:x.seats,coaches:x.count}))});}
     const action=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/(confirm|reject)$/);
     if(action&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);
-      db.exec('BEGIN IMMEDIATE');let b;try{b=getTicket(action[1]);if(!b)fail(404,'Ticket not found.');if(b.status!=='Pending')fail(409,'Only pending requests can be reviewed.');
-        if(action[2]==='confirm'){const t=train(b.trainId);const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);assign(b,coachId,data.seat);}
-        else{b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);}
+      db.exec('BEGIN IMMEDIATE');let b;try{
+        b=getTicket(action[1]);if(!b)fail(404,'Ticket not found.');
+        if(!['Pending','RAC','Waitlisted'].includes(b.status))
+          fail(409,'Only pending, RAC or waiting-list requests can receive a seat.');
+        if(action[2]==='confirm'){
+          const t=train(b.trainId);
+          const wasQueued=['RAC','Waitlisted'].includes(b.status);
+          const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);
+          // Reuse the same atomic seat/route-cap checks as ordinary confirmations.
+          // RAC/WL tickets keep their existing PNR and can be confirmed by staff
+          // only when an actual unoccupied berth and confirmed quota are free.
+          assign(b,coachId,data.seat);
+          if(wasQueued){
+            // Reclaim its queue slot and advance other queue members safely.
+            renumberQueues(t,b.date);
+            promoteQueues(t,b.date);
+          }
+        }else{
+          if(b.status!=='Pending')fail(409,'Only pending requests can be rejected here.');
+          b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);
+          update(b);promoteQueues(train(b.trainId),b.date);
+        }
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
       audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);
@@ -1811,7 +1845,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/auto-confirm'&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);if(data.confirm!=='AUTO CONFIRM PENDING')fail(400,'Type AUTO CONFIRM PENDING.');
       const rows=db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all();const confirmed=[],skipped=[];
-      db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);const t=train(b.trainId);if(!t||peakCount(t,b.date,ticketLeg(t,b),['Confirmed'])>=limit(t.id)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
+      db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);const t=train(b.trainId);if(!t||count(t.id,b.date,['Confirmed'])>=limit(t.id)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
       audit(s,`Auto-confirmed ${confirmed.length}`);return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
     }
     // Admin-only booking archive. These routes intentionally run before the
