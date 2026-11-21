@@ -974,7 +974,7 @@
       const cards=el('div',undefined,'sr-grid');
       cards.style.margin='12px 0';
       cards.append(
-        stat('CONFIRMED CAPACITY',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
+        stat('PUBLIC BOOKING LIMIT',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
         stat('RAC',String(rac),rac?firstRac+'–'+(firstWl-1):'Not offered for these coach classes','#ad6714'),
         stat('WAITING LIST',String(wl),firstWl+'–'+(regretAt-1),'#4756a7'),
         stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','#b62424')
@@ -984,7 +984,7 @@
         'Train-wide quota: '+confirmed+' Pending/Confirmed seat reservations + up to '+rac+' RAC + '+wl+' Waiting List. RAC/WL pools are shared across ALL coaches and classes, not multiplied per coach.','sr-note'));
       if(cap>physicalTotal)capPreview.append(el('p','Physical coach capacity is only '+physicalTotal+', so confirmed capacity is lower than the entered cap. Add coaches or reduce the limit.','sr-error'));
       if(selected.length>1)capPreview.append(el('p','Mixed coach classes: RAC is available only for eligible berth classes. Other classes may enter WL earlier; individual class thresholds can differ.','sr-note'));
-      capPreview.append(el('p','RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older existing queues can change what is currently bookable.','sr-note'));
+      capPreview.append(el('p','The displayed limit controls NEW public booking admission only. Staff may allot any physically vacant GREEN berth to an existing ticket even above this limit. RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older queues can change current availability.','sr-note'));
     };
     const previewCount=()=>{
       for(const [code,control] of Object.entries(controls)){
