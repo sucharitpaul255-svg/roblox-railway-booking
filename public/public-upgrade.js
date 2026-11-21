@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '15.0-admin-green-seat-rac-vikalp-regret-guard';
+  window.SWIFT_RAIL_UI_VERSION = '16.0-staff-unlimited-vacant-berths-queued-vikalp-only';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
@@ -1673,19 +1673,20 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
+    const buildNotice=el('p','SWIFT RAIL V16 • STAFF ALLOTMENT • Physical vacant berths are not locked by the public booking limit.','sr-note');
+    buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
+    out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
     if(data.vikalpOpted && !data.canConfirmOriginal){
       out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
-    out.append(el('p','Confirmed berths: '+(data.confirmedUsed??'—')+' / '+(data.confirmedLimit??'—')+
-      ' • Green physical seats are available for staff allotment while confirmed capacity remains. Public Pending reservations do not lock individual green berths.','sr-note'));
+    out.append(el('p','Confirmed tickets on this train/date: '+(data.confirmedUsed??'—')+
+      ' • Public new-booking limit: '+(data.confirmedLimit??'—')+
+      ' • Staff can allot any truly vacant GREEN berth to an existing Pending/RAC/WL booking, even above the public limit.','sr-note'));
     if(!data.canAllotSeat){
-      const reason=data.seatsCurrentlyAvailable<1
-        ? 'There are no physically unoccupied seats for this class and route. Check other coaches or VIKALP if selected.'
-        : 'This train has reached its configured maximum CONFIRMED ticket count. Increase the confirmed booking limit or release a confirmed seat before allotting another.';
-      out.append(el('p',reason,'sr-error'));
+      out.append(el('p','No physically vacant berth remains in this class for the booked route. Staff cannot assign a red/occupied berth.','sr-error'));
     }
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
@@ -1714,8 +1715,8 @@
       await changeTab(backTab);
       showMessage($('sr-content'),'Seat confirmed for '+pnr+'. RAC/WL queue positions have been updated.',true);
     },'primary');
-    // Staff allocation uses real green-seat availability plus confirmed cap,
-    // not public seat quota (which may be full due to pending requests).
+    // Staff uses ONLY real physical occupancy on the booked route. No
+    // maxBookings/public-capacity limit applies to manual seat allocation.
     confirmSeat.disabled=!data.canAllotSeat;
     const actions=[confirmSeat];
     if(data.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(pnr),'danger'));
@@ -2080,7 +2081,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V16';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2109,7 +2110,7 @@
       if(!res.ok)throw Error(payload.error||`HTTP ${res.status}`);
       return payload;
     };
-    const queuedStatus=status=>status==='RAC'||status==='WAITLIST';
+    const queuedStatus=status=>status==='RAC'||status==='WAITLIST'; // VIKALP checkbox is NEVER added for AVAILABLE
     async function refreshQueueStatus(){
       // Recheck the live route/class, not a stale tile or initial search.
       const query=new URLSearchParams({from:String(train.from),to:String(train.to),date:String(train.date)});
@@ -2146,7 +2147,7 @@
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         ${vikalpOptionMarkup()}
-        <p class="srw-notice">${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed when a real free seat exists, even while public bookings are closed.':queuedStatus(bookingQueueState)?'Current status: '+(bookingQueueState==='RAC'?'RAC':'Waiting List')+'. VIKALP may be chosen above; no confirmed berth is guaranteed.':'Current status: AVAILABLE — reservation requests are submitted for staff approval. VIKALP is not offered while confirmed booking capacity is available.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: you may opt for VIKALP above. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking. Staff will assign a confirmed seat after approval.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
