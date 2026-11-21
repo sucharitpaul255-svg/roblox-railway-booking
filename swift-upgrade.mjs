@@ -1801,9 +1801,28 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const action=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/(confirm|reject)$/);
     if(action&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);
-      db.exec('BEGIN IMMEDIATE');let b;try{b=getTicket(action[1]);if(!b)fail(404,'Ticket not found.');if(b.status!=='Pending')fail(409,'Only pending requests can be reviewed.');
-        if(action[2]==='confirm'){const t=train(b.trainId);const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);assign(b,coachId,data.seat);}
-        else{b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);}
+      db.exec('BEGIN IMMEDIATE');let b;try{
+        b=getTicket(action[1]);if(!b)fail(404,'Ticket not found.');
+        if(!['Pending','RAC','Waitlisted'].includes(b.status))
+          fail(409,'Only pending, RAC or waiting-list requests can receive a seat.');
+        if(action[2]==='confirm'){
+          const t=train(b.trainId);
+          const wasQueued=['RAC','Waitlisted'].includes(b.status);
+          const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);
+          // Reuse the same atomic seat/route-cap checks as ordinary confirmations.
+          // RAC/WL tickets keep their existing PNR and can be confirmed by staff
+          // only when an actual unoccupied berth and confirmed quota are free.
+          assign(b,coachId,data.seat);
+          if(wasQueued){
+            // Reclaim its queue slot and advance other queue members safely.
+            renumberQueues(t,b.date);
+            promoteQueues(t,b.date);
+          }
+        }else{
+          if(b.status!=='Pending')fail(409,'Only pending requests can be rejected here.');
+          b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);
+          update(b);promoteQueues(train(b.trainId),b.date);
+        }
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
       audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);
