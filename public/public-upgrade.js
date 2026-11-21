@@ -863,6 +863,9 @@
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
     form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,active.wrapper));
+    const capPreview=el('section',undefined,'sr-card sr-cap-preview');
+    capPreview.style.cssText='margin:10px 0 17px;padding:15px;border:1px solid #b5d4ee;background:#eef7ff;border-radius:13px;';
+    form.append(capPreview);
     form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
 
     // Ordered intermediate station editor. Station choices always come from
@@ -940,6 +943,49 @@
     const composition=el('div',undefined,'sr-grid');
     const saved=new Map((coachPlans[initial.id]||[]).map(x=>[x.code,x]));
     const controls={};
+
+    const showCapPreview=()=>{
+      capPreview.replaceChildren(el('strong','LIVE BOOKING LIMIT PREVIEW • Confirmed → RAC → WL → REGRET'));
+      const cap=Number(max.input.value);
+      if(!Number.isSafeInteger(cap)||cap<1||cap>10000){
+        capPreview.append(el('p','Enter a whole-number booking limit from 1 to 10,000.','sr-note'));return;
+      }
+      const selected=Object.entries(controls).map(([code,control])=>{
+        const count=Number(control.count.value)||0;
+        const variantNumber=Number(control.variant.value)||0;
+        const seats=coachTypes[code].variants[variantNumber]?.[1]||0;
+        return {code,count,variant:variantNumber,seats,name:coachTypes[code].name};
+      }).filter(item=>item.count>0&&item.seats>0);
+      if(!selected.length){
+        capPreview.append(el('p',cap+' is the maximum number of pending/confirmed berth reservations across this train. Select at least one coach to see RAC/WL and REGRET thresholds.','sr-note'));return;
+      }
+      const physicalTotal=selected.reduce((total,item)=>total+item.count*item.seats,0);
+      const rules={SL:[10,14],'3A':[4,8],'3E':[4,4],'2A':[4,6],GR3A:[4,4]};
+      const summaries=selected.map(item=>{
+        const virtualClassCap=Math.max(1,cap*item.count*item.seats/physicalTotal);
+        const racPerCoach=(rules[item.code]||[])[item.variant]||0;
+        const rac=racPerCoach?Math.max(1,Math.ceil(virtualClassCap*racPerCoach/item.seats)):0;
+        const wl=Math.min(200,Math.max(5,Math.ceil(virtualClassCap*1.25)));
+        return {...item,rac,wl};
+      });
+      const confirmed=Math.min(cap,physicalTotal);
+      capPreview.append(el('p','Train confirmed-berth limit: '+cap+' • Physical seats: '+physicalTotal+' • Maximum simultaneously held confirmed/pending berths: '+confirmed+'.','sr-note'));
+      if(summaries.length===1){
+        const item=summaries[0],racStart=confirmed+1,wlStart=confirmed+item.rac+1;
+        const regretAt=confirmed+item.rac+item.wl+1;
+        capPreview.append(
+          el('p','1–'+confirmed+' • Confirmed capacity (initially Pending until approved)','sr-note'),
+          el('p',item.rac?racStart+'–'+(wlStart-1)+' • RAC 1–'+item.rac:'No RAC for this coach class','sr-note'),
+          el('p',wlStart+'–'+(regretAt-1)+' • Waiting List 1–'+item.wl,'sr-note'),
+          el('strong','Booking '+regretAt+' onward: REGRET / No new reservation'));
+      }else{
+        capPreview.append(el('p','Multiple classes share the confirmed train limit. Exact RAC/WL starting booking numbers depend on each class, route segment and existing reservations.','sr-note'));
+        for(const item of summaries){
+          capPreview.append(el('p',item.name+' ('+item.code+'): '+item.count+' coach(es) • RAC '+item.rac+' • WL '+item.wl+' • REGRET once this class queue is full.','sr-note'));
+        }
+      }
+      capPreview.append(el('p','Live estimate uses the same virtual quota formula as Swift Rail. RAC/WL are additional queue positions, not confirmed berths. Journey segments, existing reservations and coach changes may affect actual availability.','sr-note'));
+    };
     const previewCount=()=>{
       for(const [code,control] of Object.entries(controls)){
         const count=Number(control.count.value)||0;
@@ -959,13 +1005,14 @@
       const variation=selectField('Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+` • ${v[1]} seats`})),prior?.variant||0);
       const preview=el('p','','sr-coach-preview');
       controls[code]={count:count.input,variant:variation.input,preview};
-      count.input.addEventListener('input',previewCount);
-      variation.input.addEventListener('change',previewCount);
+      count.input.addEventListener('input',()=>{previewCount();showCapPreview();});
+      variation.input.addEventListener('change',()=>{previewCount();showCapPreview();});
       card.append(count.wrapper,variation.wrapper,preview);
       composition.append(card);
     }
     form.append(composition);
-    previewCount();
+    previewCount();showCapPreview();
+    max.input.addEventListener('input',showCapPreview);
     form.append(el('p','Coach IDs and berth types are generated automatically. For coach-specific deviations or unusual tourist rakes, check the actual rake chart before using the preset.','sr-note'));
     const save=el('button','Save Train, Stops & Coaches','primary');save.type='submit';
     form.append(row(save,btn('Back',()=>changeTab('trains'))));
@@ -1505,9 +1552,11 @@
         el('p','Boarding At: '+(b.boardingAt||b.from||'—'),'sr-note'),
         el('p','Roblox: '+(b.robloxUsername||'—')+' • Discord: '+(b.discordUsername||'—')+
           ' • Quota: '+(({GN:'General',DP:'Duty Pass',TQ:'Tatkal (legacy)'})[b.quota]||b.quota||'General'),'sr-note'));
-      if(b.status==='Pending')card.append(row(
-        btn('Select Seat / Confirm',()=>allocate(b.pnr),'primary'),
-        btn('Reject',()=>rejectBooking(b.pnr),'danger')));
+      if(['Pending','RAC','Waitlisted'].includes(b.status)){
+        const actions=[btn(b.status==='Pending'?'Select Seat / Confirm':'Allot Seat / Confirm',()=>allocate(b.pnr),'primary')];
+        if(b.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(b.pnr),'danger'));
+        card.append(row(...actions));
+      }
       if(b.vikalpOpted && ['Pending','RAC','Waitlisted'].includes(b.status))
         card.append(row(btn('VIKALP • Alternative Trains',()=>vikalpPanel(b.pnr),'primary')));
       if(b.vikalpOpted)card.append(el('p','VIKALP opted in by passenger','sr-note'));
@@ -1611,22 +1660,26 @@
       const card=el('div',undefined,'sr-card');
       card.append(el('strong',`${b.displayStatus} • ${b.pnr} • ${b.passenger}`),
         el('p',`${b.trainName} • ${b.from} → ${b.to} • ${b.date} • ${b.coach}`,'sr-note'));
-      if(b.vikalpOpted)card.append(row(btn('VIKALP • Find Alternate Train',()=>vikalpPanel(b.pnr),'primary')));
+      const actions=[btn('Allot Seat / Confirm',()=>allocate(b.pnr,'queue'),'primary')];
+      if(b.vikalpOpted)actions.push(btn('VIKALP • Find Alternate Train',()=>vikalpPanel(b.pnr),'primary'));
+      card.append(row(...actions));
+      card.append(el('p',b.vikalpOpted?'VIKALP selected at booking. Staff may use an eligible alternate train if no original seat is available.':'VIKALP not opted in by passenger.','sr-note'));
       out.append(card);
     }
   }
-  async function allocate(pnr) {
+  async function allocate(pnr,backTab='bookings') {
     const request=++version;
     page(`Seat Allocation • ${pnr}`).append(el('p','Loading live coach/berth map…','sr-note'));
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
-    if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab('pending')));return;}
+    if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
     if(data.vikalpOpted && !data.canConfirmOriginal){
       out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
+    if(!data.canConfirmOriginal)out.append(el('p','No confirmed berth capacity is free on this train/segment. You can review the map but cannot confirm a seat until a berth opens. Check VIKALP if the passenger opted in.','sr-error'));
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
     out.append(chooser.wrapper);
@@ -1648,15 +1701,17 @@
       }
     };
     chooser.input.addEventListener('change',draw);draw();
-    out.append(row(
-      btn('Confirm Coach + Seat',async()=>{
-        if(!picked)throw Error('Choose a free berth first.');
-        await api(`/api/admin/tickets/${pnr}/confirm`,'POST',{coachId:chooser.input.value,seat:picked});
-        await changeTab('pending');
-      },'primary'),
-      btn('Reject',()=>rejectBooking(pnr),'danger'),
-      btn('Back',()=>changeTab('pending'))
-    ));
+    const confirmSeat=btn('Confirm Coach + Seat',async()=>{
+      if(!picked)throw Error('Choose a free berth first.');
+      await api(`/api/admin/tickets/${pnr}/confirm`,'POST',{coachId:chooser.input.value,seat:picked});
+      await changeTab(backTab);
+      showMessage($('sr-content'),'Seat confirmed for '+pnr+'. RAC/WL queue positions have been updated.',true);
+    },'primary');
+    confirmSeat.disabled=!data.canConfirmOriginal;
+    const actions=[confirmSeat];
+    if(data.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(pnr),'danger'));
+    actions.push(btn('Back',()=>changeTab(backTab)));
+    out.append(row(...actions));
   }
   function rejectBooking(pnr) {
     const out=page(`Reject Booking • ${pnr}`);
