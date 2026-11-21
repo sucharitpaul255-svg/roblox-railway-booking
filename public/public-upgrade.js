@@ -862,10 +862,9 @@
     const active=selectField('Service Active',[
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
-    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,active.wrapper));
     const capPreview=el('section',undefined,'sr-card sr-cap-preview');
-    capPreview.style.cssText='margin:10px 0 17px;padding:15px;border:1px solid #b5d4ee;background:#eef7ff;border-radius:13px;';
-    form.append(capPreview);
+    capPreview.style.cssText='grid-column:1/-1;margin:4px 0 14px;padding:16px;border:1px solid #b5d4ee;background:#eef7ff;border-radius:13px;';
+    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,capPreview,active.wrapper));
     form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
 
     // Ordered intermediate station editor. Station choices always come from
@@ -945,46 +944,47 @@
     const controls={};
 
     const showCapPreview=()=>{
-      capPreview.replaceChildren(el('strong','LIVE BOOKING LIMIT PREVIEW • Confirmed → RAC → WL → REGRET'));
+      capPreview.replaceChildren(el('strong','LIVE BOOKING BREAKDOWN • Confirmed → RAC → Waiting List → REGRET'));
       const cap=Number(max.input.value);
       if(!Number.isSafeInteger(cap)||cap<1||cap>10000){
-        capPreview.append(el('p','Enter a whole-number booking limit from 1 to 10,000.','sr-note'));return;
+        capPreview.append(el('p','Enter a whole number from 1 to 10,000.','sr-note'));return;
       }
       const selected=Object.entries(controls).map(([code,control])=>{
         const count=Number(control.count.value)||0;
         const variantNumber=Number(control.variant.value)||0;
         const seats=coachTypes[code].variants[variantNumber]?.[1]||0;
-        return {code,count,variant:variantNumber,seats,name:coachTypes[code].name};
+        return {code,count,seats};
       }).filter(item=>item.count>0&&item.seats>0);
       if(!selected.length){
-        capPreview.append(el('p',cap+' is the maximum number of pending/confirmed berth reservations across this train. Select at least one coach to see RAC/WL and REGRET thresholds.','sr-note'));return;
+        capPreview.append(el('p','Add your coach composition to calculate actual berth capacity and the booking thresholds.','sr-note'));return;
       }
-      const physicalTotal=selected.reduce((total,item)=>total+item.count*item.seats,0);
-      const rules={SL:[10,14],'3A':[4,8],'3E':[4,4],'2A':[4,6],GR3A:[4,4]};
-      const summaries=selected.map(item=>{
-        const virtualClassCap=Math.max(1,cap*item.count*item.seats/physicalTotal);
-        const racPerCoach=(rules[item.code]||[])[item.variant]||0;
-        const rac=racPerCoach?Math.max(1,Math.ceil(virtualClassCap*racPerCoach/item.seats)):0;
-        const wl=Math.min(200,Math.max(5,Math.ceil(virtualClassCap*1.25)));
-        return {...item,rac,wl};
-      });
+      const physicalTotal=selected.reduce((sum,item)=>sum+item.count*item.seats,0);
       const confirmed=Math.min(cap,physicalTotal);
-      capPreview.append(el('p','Train confirmed-berth limit: '+cap+' • Physical seats: '+physicalTotal+' • Maximum simultaneously held confirmed/pending berths: '+confirmed+'.','sr-note'));
-      if(summaries.length===1){
-        const item=summaries[0],racStart=confirmed+1,wlStart=confirmed+item.rac+1;
-        const regretAt=confirmed+item.rac+item.wl+1;
-        capPreview.append(
-          el('p','1–'+confirmed+' • Confirmed capacity (initially Pending until approved)','sr-note'),
-          el('p',item.rac?racStart+'–'+(wlStart-1)+' • RAC 1–'+item.rac:'No RAC for this coach class','sr-note'),
-          el('p',wlStart+'–'+(regretAt-1)+' • Waiting List 1–'+item.wl,'sr-note'),
-          el('strong','Booking '+regretAt+' onward: REGRET / No new reservation'));
-      }else{
-        capPreview.append(el('p','Multiple classes share the confirmed train limit. Exact RAC/WL starting booking numbers depend on each class, route segment and existing reservations.','sr-note'));
-        for(const item of summaries){
-          capPreview.append(el('p',item.name+' ('+item.code+'): '+item.count+' coach(es) • RAC '+item.rac+' • WL '+item.wl+' • REGRET once this class queue is full.','sr-note'));
-        }
-      }
-      capPreview.append(el('p','Live estimate uses the same virtual quota formula as Swift Rail. RAC/WL are additional queue positions, not confirmed berths. Journey segments, existing reservations and coach changes may affect actual availability.','sr-note'));
+      const racEligible=selected.some(item=>['SL','3A','3E','2A','GR3A'].includes(item.code));
+      const rac=racEligible?4:0,wl=6;
+      const firstRac=confirmed+1,firstWl=confirmed+rac+1,regretAt=confirmed+rac+wl+1;
+      const stat=(label,value,detail,color)=>{
+        const box=el('div',undefined,'sr-card');
+        box.style.cssText='margin:0;background:#fff;border:1px solid #dae5ef;border-radius:12px;min-width:0;';
+        const heading=el('strong',label);heading.style.color=color;
+        const number=el('div',value);number.style.cssText='font-size:22px;font-weight:800;margin-top:7px;color:#193456;';
+        box.append(heading,number,el('p',detail,'sr-note'));
+        return box;
+      };
+      const cards=el('div',undefined,'sr-grid');
+      cards.style.margin='12px 0';
+      cards.append(
+        stat('CONFIRMED CAPACITY',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
+        stat('RAC',String(rac),rac?firstRac+'–'+(firstWl-1):'Not offered for these coach classes','#ad6714'),
+        stat('WAITING LIST',String(wl),firstWl+'–'+(regretAt-1),'#4756a7'),
+        stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','#b62424')
+      );
+      capPreview.append(cards);
+      capPreview.append(el('p',
+        'Train-wide quota: '+confirmed+' Pending/Confirmed seat reservations + up to '+rac+' RAC + '+wl+' Waiting List. RAC/WL pools are shared across ALL coaches and classes, not multiplied per coach.','sr-note'));
+      if(cap>physicalTotal)capPreview.append(el('p','Physical coach capacity is only '+physicalTotal+', so confirmed capacity is lower than the entered cap. Add coaches or reduce the limit.','sr-error'));
+      if(selected.length>1)capPreview.append(el('p','Mixed coach classes: RAC is available only for eligible berth classes. Other classes may enter WL earlier; individual class thresholds can differ.','sr-note'));
+      capPreview.append(el('p','RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older existing queues can change what is currently bookable.','sr-note'));
     };
     const previewCount=()=>{
       for(const [code,control] of Object.entries(controls)){
