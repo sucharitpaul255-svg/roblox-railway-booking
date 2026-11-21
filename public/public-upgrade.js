@@ -1611,10 +1611,11 @@
     const out=page('VIKALP • Alternate Train • '+data.pnr);
     out.append(el('p','Passenger opted in. Choose a suitable alternative; staff must approve the final transfer. Same date, route and class only. No extra real payment.','sr-note'));
     out.append(el('p',data.from+' → '+data.to+' • '+data.date+' • '+data.className+' • Current: '+data.status,'sr-note'));
+    if(data.canStaffAllotOriginal)out.append(el('p','Staff may also allot any GREEN available berth on the original train, regardless of its public booking quota.','sr-good'));
     if(!data.alternatives?.length){
-      const explanation=data.canConfirmOriginal
-        ? 'The original train can still confirm this ticket. Allocate its free seat before considering VIKALP.'
-        : 'No confirmed seats available in a compatible alternate train right now. Keep the existing reservation unchanged and check again later.';
+      const explanation=data.canStaffAllotOriginal
+        ? 'No compatible alternate train is available right now. Staff can still choose a GREEN berth on the original train using Allot Seat / Confirm, even if the public booking limit is full.'
+        : 'No free physical berth is available on the original train or a compatible VIKALP service. Keep the existing RAC/WL reservation and check again later.';
       out.append(el('p',explanation,'sr-note'),
         row(btn('Refresh VIKALP',()=>vikalpPanel(pnr)),btn('Back to Bookings',()=>changeTab('bookings'))));
       return;
@@ -1679,7 +1680,7 @@
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
     if(data.vikalpOpted && !data.canConfirmOriginal){
-      out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
+      out.append(el('p','Passenger opted for VIKALP. You may allot an available GREEN berth on this original train, or check compatible alternate trains. Public booking limits do not block staff allotment.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
     out.append(el('p','Confirmed tickets on this train/date: '+(data.confirmedUsed??'—')+
