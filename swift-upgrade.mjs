@@ -525,14 +525,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(occupied(t,b.date,b.coach,b.from,b.to).get(coach.id)?.has(Number(seatNumber)))fail(409,'That berth is already occupied. Refresh the map.');
     if(count(t.id,b.date,['Confirmed'])>=limit(t.id))
       fail(409,'Train-wide confirmed seat limit reached.');
-    // Pending reservations reserve a share of the configured train-wide cap.
-    // RAC/WL manual confirmations may not jump ahead of those reservations.
-    if(b.status==='RAC'||b.status==='Waitlisted'){
-      if(count(t.id,b.date)>=limit(t.id))
-        fail(409,'Train-wide booking capacity is reserved. Process the queue after a seat opens.');
-    }else if(b.status==='Pending'&&count(t.id,b.date)>limit(t.id)){
-      fail(409,'Train has more pending reservations than its current booking limit.');
-    }
+    // Staff may allot a PHYSICALLY AVAILABLE berth to an existing RAC/WL
+    // passenger even if the public booking quota is filled by Pending tickets.
+    // The strict Confirmed-only cap above still prevents more confirmed seats
+    // than the admin's chosen limit. The occupied-seat check above prevents
+    // any double allocation to a coach or berth on overlapping route legs.
+    // Do not count Pending reservations as Confirmed here: Pending tickets
+    // have no physical seat allocated, and doing so disabled green seats.
     const pos=seatPosition(coach,Number(seatNumber));
     Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
     delete b.reason;update(b);
@@ -554,10 +553,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(!t)return false;
     const leg=ticketLeg(t,b);
     if(!leg || !choose(b))return false;
-    if(b.status==='Pending')return count(t.id,b.date,['Confirmed'])<limit(t.id);
-    // VIKALP for RAC/WL must respect reserved Pending tickets, not just
-    // currently confirmed seats, or the button stays wrongly blocked.
-    return available(t,b.date,b.coach,b.from,b.to)>0;
+    // The staff seat-allotment UI must reflect *confirmed* capacity plus
+    // actual occupied berths, not pending public-booking reservations.
+    // VIKALP is only considered when staff cannot confirm on the original.
+    return count(t.id,b.date,['Confirmed'])<limit(t.id);
   }
   // Swift Rail's VIKALP is an opt-in, admin-approved alternative train transfer.
   // This simulation checks real seat availability; it does not promise transfer.
@@ -1448,7 +1447,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!['GN','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
       if(data.discordUsername!==s.user.username)fail(400,'Use your signed-in Discord username.');
-      const vikalpOpted = data.vikalpOpted === true;
+      const requestedVikalp = data.vikalpOpted === true;
       const foodPreference = data.foodPreference == null ? 'Not specified' : String(data.foodPreference);
       if(foodPreference!=='Not specified' && !storedFoodOptions().includes(foodPreference))
         fail(400,'Choose a valid food preference.');
@@ -1494,8 +1493,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           }else if(queueCount(t,data.date,selectedLeg,null,'Waitlisted')<queues.waitlistSlots){
             assignedStatus='Waitlisted';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'Waitlisted');
             waitlistType='WL';
-          }else fail(409,'REGRET/WL: All confirmed seats, RAC places and waiting-list slots are occupied. No new booking is permitted for this train and class.');
+          }else fail(409,'REGRET: All confirmed reservations, RAC places and waiting-list slots are full. No ticket or PNR was issued. Choose another train.');
         }
+        // VIKALP is a passenger opt-in ONLY when the live assignment is RAC/WL.
+        // AVAILABLE bookings become Pending, not VIKALP-eligible.
+        const vikalpOpted=requestedVikalp && ['RAC','Waitlisted'].includes(assignedStatus);
         b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,boardingAt:selectedBoarding.name,boardingDeparture:selectedBoarding.departure,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
         if(data.quota==='DP'){
@@ -1808,8 +1810,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/seat-map'&&req.method==='GET'){
       await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
       const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...seatPosition(c,i+1)}))}));
+      const physicallyOpen=coaches.reduce((n,coach)=>n+coach.seats.filter(seat=>!seat.taken).length,0);
+      const confirmedUsed=count(t.id,b.date,['Confirmed']);
       return send(res,200,{pnr,className:b.coach,coaches,vikalpOpted:!!b.vikalpOpted,status:b.status,
-        seatsCurrentlyAvailable:available(t,b.date,b.coach,b.from,b.to),canConfirmOriginal:originalCanConfirm(b),
+        seatsCurrentlyAvailable:physicallyOpen,canConfirmOriginal:originalCanConfirm(b),
+        canAllotSeat:physicallyOpen>0&&confirmedUsed<limit(t.id),
+        confirmedUsed,confirmedLimit:limit(t.id),
         remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,b.date))});
     }
     if(p==='/api/admin/seat-config'&&req.method==='GET'){await auth(req,true);const t=train(url.searchParams.get('trainId'));if(!t)fail(404,'Train not found.');return send(res,200,{trainId:t.id,classes:plan(t).map(x=>({name:x.code,seats:x.seats,coaches:x.count}))});}
