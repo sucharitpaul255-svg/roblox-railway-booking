@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '14.0-trainwide-4rac-6wl-admin-controls';
+  window.SWIFT_RAIL_UI_VERSION = '15.0-admin-green-seat-rac-vikalp-regret-guard';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
@@ -1679,7 +1679,14 @@
       out.append(el('p','No free berth remains on the original train. Passenger opted for VIKALP; try a compatible alternate train.','sr-note'),
         row(btn('Find Alternate Train (VIKALP)',()=>vikalpPanel(pnr),'primary')));
     }
-    if(!data.canConfirmOriginal)out.append(el('p','No confirmed berth capacity is free on this train/segment. You can review the map but cannot confirm a seat until a berth opens. Check VIKALP if the passenger opted in.','sr-error'));
+    out.append(el('p','Confirmed berths: '+(data.confirmedUsed??'—')+' / '+(data.confirmedLimit??'—')+
+      ' • Green physical seats are available for staff allotment while confirmed capacity remains. Public Pending reservations do not lock individual green berths.','sr-note'));
+    if(!data.canAllotSeat){
+      const reason=data.seatsCurrentlyAvailable<1
+        ? 'There are no physically unoccupied seats for this class and route. Check other coaches or VIKALP if selected.'
+        : 'This train has reached its configured maximum CONFIRMED ticket count. Increase the confirmed booking limit or release a confirmed seat before allotting another.';
+      out.append(el('p',reason,'sr-error'));
+    }
     out.append(el('p','LB Lower • MB Middle • UB Upper • SL Side Lower • SU Side Upper • SM Side Middle • W Window • A Aisle','sr-seat-key'));
     const chooser=selectField('Coach Number',data.coaches.map(c=>({value:c.id,label:`${c.id} — ${c.capacity} seats`})),data.coaches[0].id);
     out.append(chooser.wrapper);
@@ -1707,7 +1714,9 @@
       await changeTab(backTab);
       showMessage($('sr-content'),'Seat confirmed for '+pnr+'. RAC/WL queue positions have been updated.',true);
     },'primary');
-    confirmSeat.disabled=!data.canConfirmOriginal;
+    // Staff allocation uses real green-seat availability plus confirmed cap,
+    // not public seat quota (which may be full due to pending requests).
+    confirmSeat.disabled=!data.canAllotSeat;
     const actions=[confirmSeat];
     if(data.status==='Pending')actions.push(btn('Reject',()=>rejectBooking(pnr),'danger'));
     actions.push(btn('Back',()=>changeTab(backTab)));
@@ -2067,6 +2076,7 @@
     let captcha = null;
     let captchaAnswer = '';
     let busy = false;
+    let bookingQueueState = 'AVAILABLE';
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
@@ -2099,6 +2109,27 @@
       if(!res.ok)throw Error(payload.error||`HTTP ${res.status}`);
       return payload;
     };
+    const queuedStatus=status=>status==='RAC'||status==='WAITLIST';
+    async function refreshQueueStatus(){
+      // Recheck the live route/class, not a stale tile or initial search.
+      const query=new URLSearchParams({from:String(train.from),to:String(train.to),date:String(train.date)});
+      const result=await request('/api/route-search?'+query.toString());
+      const item=(result.trains||[]).find(service=>service.id===train.id);
+      const state=item?.classes?.[train.coach]?.queue;
+      if(state==='REGRET'||state==='FULL')
+        throw Error('REGRET — booking closed for this train and class. Confirmed seats, RAC and Waiting List are all full. No ticket can be booked.');
+      if(!['AVAILABLE','RAC','WAITLIST'].includes(state))
+        throw Error('This train/class is no longer bookable. Refresh the train search.');
+      return state;
+    }
+    function vikalpOptionMarkup(){
+      if(!queuedStatus(bookingQueueState)||train.quota==='DP')return '';
+      return `<label class="srw-vikalp-box" for="srw-vikalp">
+          <input type="checkbox" id="srw-vikalp" ${details.vikalpOpted?'checked':''}>
+          <span><strong>VIKALP • Alternate Train Option (Optional)</strong>
+          <small>Your booking is currently ${bookingQueueState==='RAC'?'RAC':'Waiting List'}. If your original service cannot provide a confirmed berth, Swift Rail staff may transfer you to a compatible alternate train on the same date, route and class. Subject to seat availability and approval; not guaranteed.</small></span>
+        </label>`;
+    }
 
     function detailsStep() {
       writePage(1,`<form id="srw-details-form">
@@ -2114,12 +2145,8 @@
           <p class="srw-boarding-help">Booked From: <strong>${safeText(train.from)}</strong> · To: <strong>${safeText(train.to)}</strong>. You may board at the booked-from station or a later scheduled stop before your destination. Your ticket remains reserved from the booked-from station; this does not change your journey fare.</p>
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
-        <label class="srw-vikalp-box" for="srw-vikalp">
-          <input type="checkbox" id="srw-vikalp" ${details.vikalpOpted?'checked':''}>
-          <span><strong>VIKALP • Alternate Train Option (Optional)</strong>
-          <small>If your original train remains unconfirmed (Pending / RAC / Waiting List), Swift Rail staff may offer a confirmed seat in another train serving the same stations, date and class. Subject to available seats. Checking this box does NOT guarantee confirmation; an admin must approve the transfer.</small></span>
-        </label>
-        <p class="srw-notice">${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed when a real free seat exists, even while public bookings are closed.':'VIKALP is optional and requires staff approval. Unconfirmed or waitlisted tickets do not guarantee a seat.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        ${vikalpOptionMarkup()}
+        <p class="srw-notice">${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed when a real free seat exists, even while public bookings are closed.':queuedStatus(bookingQueueState)?'Current status: '+(bookingQueueState==='RAC'?'RAC':'Waiting List')+'. VIKALP may be chosen above; no confirmed berth is guaranteed.':'Current status: AVAILABLE — reservation requests are submitted for staff approval. VIKALP is not offered while confirmed booking capacity is available.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
@@ -2137,8 +2164,14 @@
         details.preference=$('srw-preference').value;
         details.foodPreference=$('srw-food').value;
         details.boardingAt=$('srw-boarding').value;
-        details.vikalpOpted=$('srw-vikalp').checked;
+        details.vikalpOpted=queuedStatus(bookingQueueState)&&!!$('srw-vikalp')?.checked;
         details.boardingNote=$('srw-note').value.trim();
+        const updated=await refreshQueueStatus();
+        if(updated!==bookingQueueState){
+          bookingQueueState=updated;details.vikalpOpted=false;detailsStep();
+          message(Error('Seat availability changed during booking. Review the updated booking status and VIKALP choice before continuing.'));
+          return;
+        }
         await captchaStep(true);
       });
     }
@@ -2243,6 +2276,13 @@
         busy=true;
         $('srw-submit').disabled=true;
         try{
+          // REGRET cannot proceed to the fictional payment or issue a PNR.
+          const updated=await refreshQueueStatus();
+          if(updated!==bookingQueueState){
+            bookingQueueState=updated;details.vikalpOpted=false;detailsStep();
+            message(Error('Booking status changed. Review the revised availability and VIKALP option before submitting again.'));
+            return;
+          }
           $('srw-progress').innerHTML='<p>Processing your fictional checkout…</p><div class="srw-track"><span></span></div>';
           const demoCardBrand=new FormData($('srw-pay-form')).get('srw-network');
           const demo=await request('/api/mock-payment','POST',{
@@ -2293,6 +2333,7 @@
       console.warn('Swift Rail boarding stations:',err.message);
       boardingStations=[train.from]; // compatibility fallback for older backend
     }
+    bookingQueueState=await refreshQueueStatus();
     detailsStep();
   }
 
@@ -2481,6 +2522,7 @@
 
         const seats=tile.querySelector('.coach-seats');
         const label=tile.querySelector('.coach-action');
+        tile.disabled=entry.queue==='REGRET'||entry.queue==='FULL';
         if(entry.queue==='RAC'){
           if(seats)seats.textContent=`RAC ${entry.nextRac||1} · Next position`;
           if(label)label.textContent='Join RAC →';
@@ -2489,7 +2531,7 @@
           if(label)label.textContent='Join Waiting List →';
         }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
           tile.disabled=true;if(seats)seats.textContent='REGRET / WL';
-          if(label)label.textContent='Booking closed — quota full';
+          if(label)label.textContent='REGRET — No ticket booking';
           tile.title='REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
         }
       }
@@ -2644,6 +2686,9 @@
       if(!train)throw Error('Train was updated. Please search again.');
       const selectedRoute=routeResultData.get(id);
       if(!selectedRoute)throw Error('Choose a route from Find a Train before booking.');
+      const status=selectedRoute.classes?.[coachButton.dataset.coach]?.queue;
+      if(status==='REGRET'||status==='FULL')
+        throw Error('REGRET — no tickets can be booked. Please choose another train.');
       await bookingWizard({
         ...train,from:selectedRoute.from,to:selectedRoute.to,
         departure:selectedRoute.departure,minutes:selectedRoute.minutes,
