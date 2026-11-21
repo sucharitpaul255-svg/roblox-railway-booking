@@ -1757,7 +1757,7 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
-    const buildNotice=el('p','SWIFT RAIL V17 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Public booking limits do not apply.','sr-note');
+    const buildNotice=el('p','SWIFT RAIL V18 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Manual REGRET never disables existing-ticket confirmations.','sr-note');
     buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
     out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
@@ -2185,7 +2185,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V17';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V18';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2222,7 +2222,9 @@
       const item=(result.trains||[]).find(service=>service.id===train.id);
       const state=item?.classes?.[train.coach]?.queue;
       if(state==='REGRET'||state==='FULL')
-        throw Error('REGRET — booking closed for this train and class. Confirmed seats, RAC and Waiting List are all full. No ticket can be booked.');
+        throw Error(item?.manualRegret
+          ?'REGRET — Swift Rail administration manually closed this train for new bookings. No ticket or PNR can be issued.'
+          :'REGRET — Confirmed capacity, RAC and Waiting List are full. No ticket can be booked.');
       if(!['AVAILABLE','RAC','WAITLIST'].includes(state))
         throw Error('This train/class is no longer bookable. Refresh the train search.');
       return state;
@@ -2635,9 +2637,12 @@
           if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
           if(label)label.textContent='Join Waiting List →';
         }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
-          tile.disabled=true;if(seats)seats.textContent='REGRET / WL';
-          if(label)label.textContent='REGRET — No ticket booking';
-          tile.title='REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
+          tile.disabled=true;
+          if(seats)seats.textContent=entry.manualRegret?'REGRET • Admin Closed':'REGRET / WL';
+          if(label)label.textContent=entry.manualRegret?'REGRET — Manual Closure':'REGRET — No ticket booking';
+          tile.title=entry.manualRegret
+            ?'Manual REGRET: Swift Rail has closed new ticket bookings for this train.'
+            :'REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
         }
       }
     }
