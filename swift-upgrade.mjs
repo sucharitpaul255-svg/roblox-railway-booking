@@ -492,7 +492,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const used=occupied(t,date,code,from,to);
     let free=0;
     for(const coach of classCoaches(t,code))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))free++;
-    return Math.max(0,Math.min(free,limit(t.id)-count(t.id,date)));
+    // Pending approvals are unassigned but still reserve a physical place
+    // in their class. Without this check a 20-seat rake could accept 30
+    // pending requests while every berth appeared free on the live map.
+    const classCapacity=classCoaches(t,code).reduce((sum,coach)=>sum+coach.seats,0);
+    const classReserved=relevantTickets(t,date,['Pending','Confirmed'],code).length;
+    return Math.max(0,Math.min(free,limit(t.id)-count(t.id,date),
+      classCapacity-classReserved));
   }
   function routeAvailability(t,date,from,to){
     const leg=routeLeg(t,from,to);
