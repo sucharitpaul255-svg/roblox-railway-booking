@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '17.0-admin-confirm-always-active-green-seat-only';
+  window.SWIFT_RAIL_UI_VERSION = '18.0-manual-regret-switchboard';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '13.0';
 
@@ -360,7 +360,7 @@
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
-    ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
+    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
   function nav() {
@@ -398,6 +398,7 @@
         case 'bookings': return await bookings(false, request);
         case 'pending': return await bookings(true, request);
         case 'queue': return await reservationQueue(request);
+        case 'regret-switchboard': return await regretSwitchboard(request);
         case 'booking-status': return await bookingStatus(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
@@ -423,6 +424,88 @@
       setTimeout(() => URL.revokeObjectURL(u),15000);
     }));
   }
+
+  // REGRET Switchboard: independent manual new-booking block per train.
+  // This UI never modifies existing PNRs, queues or seat allotments.
+  async function regretSwitchboard(request) {
+    page('REGRET Switchboard').append(el('p','Loading train controls…','sr-note'));
+    const response=await api('/api/admin/manual-regret');
+    if(request!==version)return;
+    const out=page('REGRET Switchboard');
+    out.append(el('p','Select a train and activate manual REGRET to stop all NEW passenger bookings on that train. Existing tickets, RAC / Waiting List, staff confirmation and coach seats remain unchanged.','sr-note'));
+    const trains=Array.isArray(response.trains)?response.trains:[];
+    if(!trains.length){
+      out.append(el('p','No trains found. Add a service in Trains first.','sr-note'),
+        row(btn('Manage Trains',()=>changeTab('trains'),'primary')));
+      return;
+    }
+    const choice=selectField('SELECT TRAIN',trains.map(t=>({
+      value:t.id,label:t.id+' • '+t.name+(t.journeyDate?' • '+t.journeyDate:'')
+    })),trains[0].id);
+    out.append(choice.wrapper);
+    const card=el('div',undefined,'sr-card');
+    card.style.cssText='padding:19px;margin:16px 0;border-radius:14px;border:1px solid #d5b18c;';
+    const header=el('h3',''),details=el('p','','sr-note'),status=el('strong','');
+    status.style.cssText='display:inline-block;margin:10px 0;padding:8px 14px;border-radius:20px;font-weight:800;';
+    const note=el('p','','sr-note');
+    card.append(header,details,status,note);
+    const on=btn('⛔ Activate REGRET',()=>setRegret(true),'danger');
+    const off=btn('✓ Remove REGRET',()=>setRegret(false),'primary');
+    card.append(row(on,off));
+    const summary=el('div',undefined,'sr-card');
+    summary.style.cssText='padding:14px;margin-top:16px;';
+    summary.append(el('h3','All Train REGRET Statuses'));
+    const lines=el('div');
+    summary.append(lines);
+    out.append(card,summary);
+    let saving=false;
+    function render(){
+      const selected=trains.find(t=>t.id===choice.input.value);
+      if(!selected)return;
+      header.textContent=selected.name+' ('+selected.id+')';
+      details.textContent=selected.from+' → '+selected.to+
+        ' • Date: '+(selected.journeyDate||'Not scheduled')+
+        ' • Public limit: '+selected.bookingLimit;
+      const locked=!!selected.manualRegret;
+      status.textContent=locked?'⛔ MANUAL REGRET ACTIVE':'✓ NORMAL BOOKING RULES';
+      status.style.background=locked?'#ffdfdc':'#dff6e6';
+      status.style.color=locked?'#94221f':'#11633d';
+      note.textContent=locked
+        ?'New passenger bookings, including new Duty Pass tickets, are blocked. Existing tickets and manual staff confirmation still work.'
+        :'New bookings follow regular train capacity, 4 RAC, 6 Waiting List and automatic REGRET. Removing a manual override cannot bypass an automatically full queue.';
+      on.disabled=saving||locked;
+      off.disabled=saving||!locked;
+      choice.input.disabled=saving;
+      lines.replaceChildren();
+      for(const t of trains){
+        const entry=el('div',undefined,'sr-note');
+        entry.style.cssText='display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid #ecd8ca;';
+        const label=el('span',t.id+' • '+t.name);
+        label.style.overflowWrap='anywhere';
+        const condition=el('strong',t.manualRegret?'REGRET ON':'Normal');
+        condition.style.color=t.manualRegret?'#b52121':'#14643d';
+        entry.append(label,condition);lines.append(entry);
+      }
+    }
+    async function setRegret(enabled){
+      const selected=trains.find(t=>t.id===choice.input.value);
+      if(!selected||saving||!!selected.manualRegret===enabled)return;
+      const promptText=enabled
+        ?'Activate manual REGRET for '+selected.name+' ('+selected.id+')?\n\nNO NEW tickets/PNRs can be booked. Existing tickets, RAC/WL and staff allotment remain intact.'
+        :'Remove manual REGRET from '+selected.name+' ('+selected.id+')?\n\nAutomatic availability/RAC/WL/REGRET will resume. No existing tickets will be changed.';
+      if(!confirm(promptText))return;
+      saving=true;render();
+      try{
+        const result=await api('/api/admin/manual-regret','PUT',{trainId:selected.id,enabled});
+        selected.manualRegret=!!result.enabled;
+        showMessage(out,result.message||'REGRET setting saved.',true);
+      }finally{saving=false;render();}
+    }
+    choice.input.addEventListener('change',render);
+    render();
+    out.append(el('p','This control changes NEW booking admissions only. It does not delete, cancel, reject, or overwrite any existing ticket or VIKALP/seat assignment.','sr-note'));
+  }
+
   function collection(kind) {
     const out = page(`Manage ${kind}`);
     const items = catalog[kind] || [];
@@ -1674,7 +1757,7 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
-    const buildNotice=el('p','SWIFT RAIL V17 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Public booking limits do not apply.','sr-note');
+    const buildNotice=el('p','SWIFT RAIL V18 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Manual REGRET never disables existing-ticket confirmations.','sr-note');
     buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
     out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
@@ -2102,7 +2185,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V17';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V18';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2139,7 +2222,9 @@
       const item=(result.trains||[]).find(service=>service.id===train.id);
       const state=item?.classes?.[train.coach]?.queue;
       if(state==='REGRET'||state==='FULL')
-        throw Error('REGRET — booking closed for this train and class. Confirmed seats, RAC and Waiting List are all full. No ticket can be booked.');
+        throw Error(item?.manualRegret
+          ?'REGRET — Swift Rail administration manually closed this train for new bookings. No ticket or PNR can be issued.'
+          :'REGRET — Confirmed capacity, RAC and Waiting List are full. No ticket can be booked.');
       if(!['AVAILABLE','RAC','WAITLIST'].includes(state))
         throw Error('This train/class is no longer bookable. Refresh the train search.');
       return state;
@@ -2552,9 +2637,12 @@
           if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
           if(label)label.textContent='Join Waiting List →';
         }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
-          tile.disabled=true;if(seats)seats.textContent='REGRET / WL';
-          if(label)label.textContent='REGRET — No ticket booking';
-          tile.title='REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
+          tile.disabled=true;
+          if(seats)seats.textContent=entry.manualRegret?'REGRET • Admin Closed':'REGRET / WL';
+          if(label)label.textContent=entry.manualRegret?'REGRET — Manual Closure':'REGRET — No ticket booking';
+          tile.title=entry.manualRegret
+            ?'Manual REGRET: Swift Rail has closed new ticket bookings for this train.'
+            :'REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
         }
       }
     }
