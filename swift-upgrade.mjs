@@ -1741,8 +1741,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!ticket.vikalpOpted)fail(409,'This passenger did not opt into VIKALP at booking.');
       if(!['Pending','RAC','Waitlisted'].includes(ticket.status))
         fail(409,'VIKALP is only available for pending, RAC or waitlisted bookings.');
-      return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),from:ticket.from,to:ticket.to,
-        date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
+      const originalTrain=train(ticket.trainId);
+      const canStaffAllotOriginal=!!originalTrain && !!choose(ticket);
+      return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),canStaffAllotOriginal,
+        from:ticket.from,to:ticket.to,date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
     }
     const vikalpTransfer=p.match(/^\/api\/admin\/tickets\/(SR[A-F0-9]{8})\/vikalp-transfer$/);
     if(vikalpTransfer && req.method==='POST'){
