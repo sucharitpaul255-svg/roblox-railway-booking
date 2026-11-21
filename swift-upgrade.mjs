@@ -138,6 +138,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_train_coach_plans(train_id TEXT PRIMARY KEY,plan_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_train_stops(train_id TEXT PRIMARY KEY,stops_json TEXT NOT NULL DEFAULT '[]');
     CREATE TABLE IF NOT EXISTS swift_train_schedules(train_id TEXT PRIMARY KEY,journey_date TEXT NOT NULL);
+    -- V18: An override row forces all NEW tickets on this train to REGRET.
+    CREATE TABLE IF NOT EXISTS swift_manual_regret(train_id TEXT PRIMARY KEY,activated_at TEXT NOT NULL,activated_by TEXT NOT NULL);
     INSERT OR IGNORE INTO swift_settings(key,value) VALUES('announce_channel_id','');
     INSERT OR IGNORE INTO swift_settings(key,value) VALUES('announce_role_id','');
     CREATE TABLE IF NOT EXISTS swift_train_queues(train_id TEXT PRIMARY KEY,rac_slots INTEGER NOT NULL DEFAULT 6, waitlist_slots INTEGER NOT NULL DEFAULT 50);
@@ -317,6 +319,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     });
   }
   const limit=id=>db.prepare('SELECT max_bookings FROM swift_train_limits WHERE train_id=?').get(id)?.max_bookings??10;
+  const manualRegret=id=>!!db.prepare('SELECT 1 AS enabled FROM swift_manual_regret WHERE train_id=?').get(id);
   const stationKey=x=>String(x??'').trim().toLocaleLowerCase('en').replace(/\s+/g,' ');
   function stationFor(value) {
     const query=stationKey(value);
@@ -514,7 +517,17 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       classes[code]={seats,queue:seats>0?'AVAILABLE':racRemaining>0?'RAC':waitRemaining>0?'WAITLIST':'REGRET',
         racRemaining,waitRemaining,nextRac:racUsed+1,nextWl:waitUsed+1};
     }
-    return {...leg,classes,remaining:Math.max(0,limit(t.id)-count(t.id,date))};
+    const isRegretManual=manualRegret(t.id);
+    if(isRegretManual){
+      // Keep confirmed physical berth occupancy intact for existing staff ops.
+      // Show REGRET to all new customers regardless of real free seats.
+      for(const item of Object.values(classes)){
+        item.seats=0;item.queue='REGRET';item.racRemaining=0;item.waitRemaining=0;
+        item.manualRegret=true;
+      }
+    }
+    return {...leg,classes,remaining:isRegretManual?0:Math.max(0,limit(t.id)-count(t.id,date)),
+      manualRegret:isRegretManual};
   }
   function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
   function assign(b, coachId, seatNumber) {
@@ -1313,6 +1326,41 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         limits:Object.fromEntries(getCatalog().trains.map(t=>
           [t.id,Object.fromEntries(plan(t).map(item=>[item.code,queueLimits(t,item.code)]))]))});
     }
+    if(p==='/api/admin/manual-regret'&&req.method==='GET'){
+      await auth(req,true);
+      const trains=getCatalog().trains.map(t=>{
+        const row=db.prepare('SELECT activated_at,activated_by FROM swift_manual_regret WHERE train_id=?').get(t.id);
+        return {id:t.id,name:t.name,from:t.from,to:t.to,journeyDate:journeyDate(t),
+          active:!!t.active,manualRegret:!!row,activatedAt:row?.activated_at||null,
+          bookingLimit:limit(t.id)};
+      });
+      return send(res,200,{trains});
+    }
+    if(p==='/api/admin/manual-regret'&&req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const trainId=String(input.trainId||'').trim();
+      if(!trainId||trainId.length>50||typeof input.enabled!=='boolean')
+        fail(400,'Select a valid train and choose Activate REGRET or Remove REGRET.');
+      const selected=train(trainId);
+      if(!selected)fail(404,'Train not found. Refresh the list.');
+      const previous=manualRegret(trainId);
+      if(previous!==input.enabled){
+        db.exec('BEGIN IMMEDIATE');
+        try{
+          if(input.enabled){
+            db.prepare('INSERT INTO swift_manual_regret(train_id,activated_at,activated_by) VALUES(?,?,?) ON CONFLICT(train_id) DO UPDATE SET activated_at=excluded.activated_at,activated_by=excluded.activated_by')
+              .run(trainId,new Date().toISOString(),String(admin.user?.id||'admin'));
+          }else db.prepare('DELETE FROM swift_manual_regret WHERE train_id=?').run(trainId);
+          db.exec('COMMIT');
+        }catch(err){db.exec('ROLLBACK');throw err;}
+        audit(admin,(input.enabled?'MANUAL REGRET ON':'MANUAL REGRET REMOVED')+' • '+selected.name+' ('+trainId+')');
+      }
+      return send(res,200,{ok:true,id:trainId,enabled:manualRegret(trainId),changed:previous!==input.enabled,
+        message:input.enabled
+          ?'Manual REGRET is ON. No new tickets can be booked for this train; existing bookings remain untouched.'
+          :'Manual REGRET removed. The train is back to automatic availability, RAC, WL and REGRET quotas.'});
+    }
     if(p==='/api/route-search'&&req.method==='GET'){
       const from=String(url.searchParams.get('from')||''),to=String(url.searchParams.get('to')||'');
       const date=String(url.searchParams.get('date')||'');
@@ -1322,7 +1370,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         id:t.id,name:t.name,trainFrom:t.from,trainTo:t.to,
         from:leg.from,to:leg.to,departure:leg.departure,arrival:leg.arrival,minutes:leg.minutes,
         stops:leg.stops,route:leg.route,classes:leg.classes,capacityRemaining:leg.remaining,
-        journeyDate:date,active:t.active
+        journeyDate:date,active:t.active,manualRegret:leg.manualRegret
       }))});
     }
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
@@ -1386,10 +1434,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'17.0-admin-green-berth-confirm',
+        backendVersion:'18.0-regret-switchboard',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
-        publicVikalp:'RAC-and-Waitlist-only'
+        publicVikalp:'RAC-and-Waitlist-only',
+        manualRegret:'per-train, new-bookings-only'
       });
     }
 
@@ -1442,7 +1491,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!stops.length)fail(400,'No valid boarding stations on this route.');
       return send(res,200,{trainId:t.id,from,to,stops});
     }
-    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,available(t,date,x.code)])),remainingTrainBookings:Math.max(0,limit(t.id)-count(t.id,date))}))});}
+    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,manualRegret(t.id)?0:available(t,date,x.code)])),remainingTrainBookings:manualRegret(t.id)?0:Math.max(0,limit(t.id)-count(t.id,date)),manualRegret:manualRegret(t.id)}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
       if(!isOpen() && data.quota!=='DP')fail(423,'Bookings are closed. Only verified Duty Pass staff may book for testing.');
