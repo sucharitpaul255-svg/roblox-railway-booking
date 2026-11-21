@@ -5,9 +5,9 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '18.0-manual-regret-switchboard';
+  window.SWIFT_RAIL_UI_VERSION = '19.0-public-regret-only-dark-form-contrast';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
-  document.documentElement.dataset.swiftRailUiVersion = '13.0';
+  document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
   const $ = id => document.getElementById(id);
   const el = (tag, text, cls = '') => {
@@ -225,6 +225,69 @@
       .destination-grid .destination.sr-rich-card .destination-bottom>strong {font-size:23px!important}
     }
   `;
+
+  // Explicit native form-control color schemes avoid white-on-white selected
+  // rows in Firefox/Chromium on dark Windows themes. Cover admin, search,
+  // booking wizard, seat map and all future standard select elements.
+  // Keep light mode independently legible instead of relying on OS colors.
+  css.textContent += `
+    :root[data-theme="dark"] select {
+      color-scheme:dark!important;
+      background-color:#182d49!important;
+      color:#f5f9ff!important;
+      border-color:#6a89b3!important;
+    }
+    :root[data-theme="dark"] select option,
+    :root[data-theme="dark"] select optgroup {
+      background-color:#182b46!important;
+      color:#f5f9ff!important;
+      color-scheme:dark!important;
+    }
+    :root[data-theme="dark"] select option:checked,
+    :root[data-theme="dark"] select option:focus,
+    :root[data-theme="dark"] select option:hover {
+      background-color:#3777b9!important;
+      color:#ffffff!important;
+      box-shadow:inset 0 0 0 100vmax #3777b9;
+    }
+    :root[data-theme="dark"] select:focus-visible {
+      outline:2px solid #83c6fc!important;
+      outline-offset:2px;
+    }
+    :root[data-theme="dark"] #sr-panel .sr-field input:not([type=checkbox]),
+    :root[data-theme="dark"] #sr-panel .sr-field textarea,
+    :root[data-theme="dark"] #sr-panel .sr-field select,
+    :root[data-theme="dark"] #sr-booking-wizard .srw-field input,
+    :root[data-theme="dark"] #sr-booking-wizard .srw-field select {
+      background-color:#182d49!important;
+      color:#f5f9ff!important;
+      border-color:#6a89b3!important;
+      caret-color:#f5f9ff;
+    }
+    :root[data-theme="dark"] #sr-panel .sr-field input::placeholder,
+    :root[data-theme="dark"] #sr-panel .sr-field textarea::placeholder,
+    :root[data-theme="dark"] #sr-booking-wizard .srw-field input::placeholder {
+      color:#b3c8de!important;
+      opacity:1;
+    }
+    :root[data-theme="dark"] input::selection,
+    :root[data-theme="dark"] textarea::selection {
+      background:#3d7fc0!important;
+      color:#ffffff!important;
+    }
+    :root[data-theme="light"] select {color-scheme:light!important;}
+    :root[data-theme="light"] select option,
+    :root[data-theme="light"] select optgroup {
+      background-color:#fff7ef!important;
+      color:#1b3154!important;
+      color-scheme:light!important;
+    }
+    :root[data-theme="light"] select option:checked {
+      background-color:#275c98!important;
+      color:#ffffff!important;
+    }
+  `;
+
   document.head.append(css);
 
   let session = null;
@@ -1757,7 +1820,7 @@
     const data=await api(`/api/admin/seat-map?pnr=${encodeURIComponent(pnr)}`);
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
-    const buildNotice=el('p','SWIFT RAIL V18 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Manual REGRET never disables existing-ticket confirmations.','sr-note');
+    const buildNotice=el('p','SWIFT RAIL V19 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Public REGRET never disables existing-ticket confirmations.','sr-note');
     buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
     out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
@@ -2185,7 +2248,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V18';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V19';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2222,9 +2285,7 @@
       const item=(result.trains||[]).find(service=>service.id===train.id);
       const state=item?.classes?.[train.coach]?.queue;
       if(state==='REGRET'||state==='FULL')
-        throw Error(item?.manualRegret
-          ?'REGRET — Swift Rail administration manually closed this train for new bookings. No ticket or PNR can be issued.'
-          :'REGRET — Confirmed capacity, RAC and Waiting List are full. No ticket can be booked.');
+        throw Error('REGRET — No new ticket booking is available for this train. Please choose another service.');
       if(!['AVAILABLE','RAC','WAITLIST'].includes(state))
         throw Error('This train/class is no longer bookable. Refresh the train search.');
       return state;
@@ -2638,11 +2699,9 @@
           if(label)label.textContent='Join Waiting List →';
         }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
           tile.disabled=true;
-          if(seats)seats.textContent=entry.manualRegret?'REGRET • Admin Closed':'REGRET / WL';
-          if(label)label.textContent=entry.manualRegret?'REGRET — Manual Closure':'REGRET — No ticket booking';
-          tile.title=entry.manualRegret
-            ?'Manual REGRET: Swift Rail has closed new ticket bookings for this train.'
-            :'REGRET / WL: all confirmed, RAC and waiting-list positions are occupied.';
+          if(seats)seats.textContent='REGRET';
+          if(label)label.textContent='';
+          tile.title='REGRET — No new ticket booking is available for this train and class.';
         }
       }
     }
