@@ -553,10 +553,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(!t)return false;
     const leg=ticketLeg(t,b);
     if(!leg || !choose(b))return false;
-    // The staff seat-allotment UI must reflect *confirmed* capacity plus
-    // actual occupied berths, not pending public-booking reservations.
-    // VIKALP is only considered when staff cannot confirm on the original.
-    return count(t.id,b.date,['Confirmed'])<limit(t.id);
+    if(b.status==='Pending')return count(t.id,b.date,['Confirmed'])<limit(t.id);
+    // This is the NORMAL booking-capacity test used for VIKALP eligibility.
+    // When the train's public quota is full (perhaps due to Pending tickets),
+    // opted RAC/WL passengers should still get alternate-train choices.
+    // Staff can independently allot a green seat on the original via the
+    // canAllotSeat field, which uses confirmed capacity + physical vacancy.
+    return available(t,b.date,b.coach,b.from,b.to)>0;
   }
   // Swift Rail's VIKALP is an opt-in, admin-approved alternative train transfer.
   // This simulation checks real seat availability; it does not promise transfer.
