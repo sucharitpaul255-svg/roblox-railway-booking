@@ -389,8 +389,33 @@ function checkXlsx(bytes){
     pos+=46+b.readUInt16LE(pos+28)+b.readUInt16LE(pos+30)+b.readUInt16LE(pos+32);
   }
 }
+// Normalize only tags belonging to the SpreadsheetML namespace. Some
+// standards-compliant exporters emit prefixed workbook/worksheet tags.
+function normalizeSpreadsheetXml(xml){
+  const ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const root=xml.match(/<([A-Za-z_][\w.-]*):(?:workbook|worksheet|styleSheet|sst|table)(?=[\s/>])[^>]*>/);
+  if(!root)return xml;
+  const prefix=root[1],safe=prefix.replace(/\./g,'\\.');
+  const decl=new RegExp('\\bxmlns:'+safe+'\\s*=\\s*(["\\x27])([^"\\x27]+)\\1');
+  if(root[0].match(decl)?.[2]!==ns||/\sxmlns\s*=/.test(root[0]))return xml;
+  const tag=root[0].replace(new RegExp('^<'+safe+':'),'<').replace(/(\s*\/?>)$/,' xmlns="'+ns+'"$1');
+  return xml.replace(root[0],()=>tag).replace(new RegExp('(<\\/?\\s*)'+safe+':(?=[A-Za-z_][\\w.-]*(?:\\s|/?>))','g'),'$1');
+}
+async function normalizeWorkbookBytes(bytes){
+  const {createRequire}=await import('node:module');
+  const require=createRequire(import.meta.url),excelRequire=createRequire(require.resolve('exceljs'));
+  const JSZip=excelRequire('jszip'),zip=await JSZip.loadAsync(Buffer.from(bytes));
+  let changed=false;
+  for(const [name,entry] of Object.entries(zip.files)){
+    if(entry.dir||!/^xl\/(?:workbook\.xml|styles\.xml|sharedStrings\.xml|worksheets\/[^/]+\.xml|tables\/[^/]+\.xml)$/.test(name))continue;
+    const xml=await entry.async('string'),next=normalizeSpreadsheetXml(xml);
+    if(next!==xml){zip.file(name,next);changed=true;}
+  }
+  return changed?await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'}):Buffer.from(bytes);
+}
 async function readWorkbook(bytes){
   checkXlsx(bytes);
+  bytes=await normalizeWorkbookBytes(bytes);
   const {default:ExcelJS}=await import('exceljs');
   const workbook=new ExcelJS.Workbook();
   // The importer only needs cell data. ExcelJS can crash while reconciling
