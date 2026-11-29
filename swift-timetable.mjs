@@ -198,8 +198,34 @@ function buildCandidate(train,events,route,trip,source,resolve){
   if(stops.length>60)throw Error('Maximum 60 passenger stops');
   return {trainId:String(train.id),trainName:train.name,trip:text(trip).slice(0,70),source:text(source).slice(0,120),from:origin.station.name,to:terminal.station.name,departure:origin.dep.clock,arrival:terminal.arr.clock,originDay:origin.dep.day??0,minutes:total,stops,pass};
 }
-export function parseScheduleSheets(sheets,stations,trains){
+export function parseScheduleSheets(sheets,stations,trains,options={}){
   const resolve=stationResolver(stations),warnings=[],out=[];
+  const terminals=(options.terminalCodes||[]).map(code=>stations.find(s=>s.code===code)).filter(Boolean);
+  function terminalRoute(train,route,direction){
+    if(text(route)||terminals.length!==2)return route;
+    const dir=normalize(direction);
+    if(/^(up|u)$/.test(dir))return terminals[0].name+' → '+terminals[1].name;
+    if(/^(dn|down|d)$/.test(dir))return terminals[1].name+' → '+terminals[0].name;
+    const from=resolve(train.from),to=resolve(train.to);
+    if(from&&to&&from.code!==to.code&&terminals.some(s=>s.code===from.code)&&terminals.some(s=>s.code===to.code))return from.name+' → '+to.name;
+    return route;
+  }
+  function endpointEvents(events,route){
+    if(terminals.length!==2)return;
+    const parts=text(route).split(/\s*(?:→|->|⇒| to )\s*/i);
+    if(parts.length!==2)return;
+    const from=resolve(parts[0]),to=resolve(parts[1]);
+    if(!from||!to||from.code===to.code||!terminals.some(s=>s.code===from.code)||!terminals.some(s=>s.code===to.code))return;
+    const a=events.get(from.code),b=events.get(to.code);
+    if(a&&!a.pass&&!a.passOnly){
+      if(a.single&&!a.dep){mergeEvent(a,'dep',a.single);delete a.single;}
+      if(a.dep)delete a.arr;
+    }
+    if(b&&!b.pass&&!b.passOnly){
+      if(b.single&&!b.arr){mergeEvent(b,'arr',b.single);delete b.single;}
+      if(b.arr)delete b.dep;
+    }
+  }
   // A single stop clock is not enough to invent a departure. Use the
   // workbook's explicit halt setting and explicit arrival/departure convention.
   const halts=new Set(),clockKinds=new Set();
@@ -243,8 +269,8 @@ export function parseScheduleSheets(sheets,stations,trains){
     const flush=()=>{
       for(const [key,g] of groups){
         if(invalidGroups.has(key))continue;
-        try{out.push(buildCandidate(g.train,g.events,g.route,g.trip,g.source,resolve));}
-        catch(error){warnings.push(g.source+': '+error.message);}
+        try{endpointEvents(g.events,g.route);out.push(buildCandidate(g.train,g.events,g.route,g.trip,g.source,resolve));}
+        catch(error){warnings.push(g.source+': '+error.message);rejected.push({trainId:g.train.id,source:g.source,reason:error.message});}
       }
       groups=new Map();invalidGroups=new Set();
     };
@@ -252,7 +278,7 @@ export function parseScheduleSheets(sheets,stations,trains){
       if(++rowsSeen>MAX_ROWS)throw Error('Timetable exceeds '+MAX_ROWS+' rows');
       const row=sheet.rows[ri];
       const detected=headerInfo(row,resolve);
-      if(detected){flush();info=detected;continue;}
+      if(detected){flush();info={...detected,direction:row.findIndex(x=>/^(dir|direction)$/.test(normalize(x)))};continue;}
       if(!info)continue;
       const raw=text(row[info.train]),source=sheet.name+' row '+(ri+1);
       if(!raw||!/[a-z0-9]/i.test(raw)||!/[0-9]/.test(raw))continue;
@@ -260,7 +286,7 @@ export function parseScheduleSheets(sheets,stations,trains){
       const train=findTrain(trains,raw);
       if(!train){const reason='unknown or ambiguous train number '+raw.slice(0,30);warnings.push(source+': '+reason);rejected.push({trainId:raw,source,reason});continue;}
       try{
-        const trip=info.trip<0?'':row[info.trip],route=info.route<0?'':row[info.route];
+        const trip=info.trip<0?'':row[info.trip],route=terminalRoute(train,info.route<0?'':row[info.route],info.direction<0?'':row[info.direction]);
         if(info.kind==='compact'){
           const events=new Map();
           const origin=resolve(row[info.origin]),terminal=resolve(row[info.dest]);
@@ -291,7 +317,7 @@ export function parseScheduleSheets(sheets,stations,trains){
               inferred++;
             }
           }
-          out.push(buildCandidate(train,events,route,trip,source,resolve));
+          out.push(buildCandidate(train,events,info.route<0?'':row[info.route],trip,source,resolve));
           if(inferred)warnings.push(source+': '+inferred+' stop departure/arrival time(s) derived using the workbook halt setting ('+halt+' min). Verify before applying.');
         }else if(info.kind==='matrix'){
           const events=new Map();
@@ -300,6 +326,7 @@ export function parseScheduleSheets(sheets,stations,trains){
             if(readTimes(value).length&&(/\b(?:arr(?:ival)?|dep(?:arture)?|pass(?:ing)?)\b/i.test(value)||/[\s/_-]+(?:arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i.test(x.name)))throw Error('Unrecognised station timing column: '+x.name.slice(0,80));
           }
           for(const col of info.columns)ingestCell(eventFor(events,col.station),col.kind,row[col.index]);
+          endpointEvents(events,route);
           out.push(buildCandidate(train,events,route,trip,source,resolve));
         }else{
           const key=train.id+'|'+text(trip);
@@ -448,12 +475,12 @@ async function readPDF(bytes,stations){
     return pdfLayoutSheets(stdout,stations);
   }finally{await rm(dir,{recursive:true,force:true});}
 }
-export async function extractTimetable({name,bytes,stations,trains}){
+export async function extractTimetable({name,bytes,stations,trains,options={}}){
   if(!bytes?.length||bytes.length>MAX_BYTES)throw Error('Maximum file size is 2 MB');
   const ext=text(name).toLowerCase().split('.').pop();
   if(ext!=='xlsx'&&ext!=='pdf')throw Error('Upload .xlsx or text-based .pdf only');
   return await new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL(import.meta.url),{workerData:{swiftTimetable:true,ext,bytes,stations,trains},resourceLimits:{maxOldGenerationSizeMb:96,maxYoungGenerationSizeMb:16,stackSizeMb:4}});
+    const worker=new Worker(new URL(import.meta.url),{workerData:{swiftTimetable:true,ext,bytes,stations,trains,options},resourceLimits:{maxOldGenerationSizeMb:96,maxYoungGenerationSizeMb:16,stackSizeMb:4}});
     let done=false;
     const finish=(error,result)=>{
       if(done)return;done=true;clearTimeout(timer);void worker.terminate();
@@ -467,9 +494,9 @@ export async function extractTimetable({name,bytes,stations,trains}){
 }
 if(!isMainThread&&workerData?.swiftTimetable){
   try{
-    const {ext,bytes,stations,trains}=workerData;
+    const {ext,bytes,stations,trains,options}=workerData;
     const sheets=ext==='xlsx'?await readWorkbook(bytes):await readPDF(bytes,stations);
-    const result=parseScheduleSheets(sheets,stations,trains);
+    const result=parseScheduleSheets(sheets,stations,trains,options);
     parentPort.postMessage({ok:true,result});
   }catch(error){parentPort.postMessage({ok:false,error:String(error.message||'Cannot read timetable').slice(0,220)});}
 }
