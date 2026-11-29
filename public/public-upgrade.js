@@ -2076,6 +2076,7 @@
           resultArea.append(warnings);
         }
         if(preview.changed)resultArea.append(el('p',preview.station+' • '+preview.minutes+' min halt • '+preview.changed+' journeys adjusted. All later timings recalculated.','sr-good'));
+        if(preview.coverage){const c=preview.coverage;resultArea.append(el('p',c.terminals.length===2?'Detected: '+c.up+' UP • '+c.down+' DOWN • '+c.other+' other routes'+(c.expected?' • Expected '+c.expected+' each':''):'Detected '+c.total+' distinct train numbers','sr-note'));}
         const groups=new Map(),selectors=[];
         for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
         for(const [id,choices] of groups){
@@ -2093,21 +2094,27 @@
           }
           resultArea.append(card);
         }
+        const selectionStatus=el('p','','sr-note'),partial=field('Allow partial import — explicitly skip unresolved or unselected trains',false,'checkbox');
+        if(preview.fullImport)resultArea.append(selectionStatus,partial.wrapper);
         const apply=btn(preview.mode==='library'?'Save timetable to history':'Apply selected timetable atomically',async()=>{
           const ids=selectors.map(x=>x.input.value).filter(Boolean);
           if(!ids.length)throw Error('Select at least one valid journey.');
+          if(preview.fullImport&&!partial.input.checked&&(ids.length!==groups.size||preview.rejected?.length))throw Error('Incomplete timetable. Resolve the missing trains or explicitly allow partial import.');
           if(!confirm((preview.mode==='library'?'Save ':'Apply ')+ids.length+' selected train schedules?'+(preview.mode==='calendar'?' Existing unbooked dated services in this range may be replaced.':'')+' Existing bookings and coach configurations will be protected.'))return;
           apply.disabled=true;
           if(scanButton)scanButton.disabled=true;
           const editControls=[...resultArea.querySelectorAll('[data-halt-edit]')];editControls.forEach(x=>x.disabled=true);
           try{
-            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids,allowPartial:partial.input.checked});
             await refreshCatalog();
             if(request!==version)return;
             const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
             resultArea.replaceChildren(el('p',r.mode==='library'?r.updated+' train schedules saved to history.':r.mode==='calendar'?r.updated+' trains • '+r.services+' dated services saved.':r.updated+' train timetables successfully updated.','sr-good'),row(btn('View timetable history',()=>changeTab('timetable')),btn('Manage trains',()=>changeTab('trains'))));
-          }finally{apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
+            for(const day of r.published||[])resultArea.append(el('p',day.date+' — '+day.total+' published services verified'+(day.terminals.length===2?' ('+day.up+' UP / '+day.down+' DOWN / '+day.other+' other)':''),'sr-good'));
+          }finally{if(preview.fullImport)updateCoverage();else apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
         },'primary');
+        function updateCoverage(){const n=selectors.filter(s=>s.input.value).length;selectionStatus.textContent=n+' of '+groups.size+' detected trains selected • '+(groups.size-n)+' not selected • '+(preview.rejected?.length||0)+' rejected rows';apply.disabled=!n||(preview.fullImport&&!partial.input.checked&&(n!==groups.size||!!preview.rejected?.length));}
+        if(preview.fullImport){for(const s of selectors)s.input.addEventListener('change',updateCoverage);partial.input.addEventListener('change',updateCoverage);updateCoverage();}
         if(groups.size)resultArea.append(apply);
         if(allowEdits&&groups.size){
           const editor=makeHaltEditor('Edit halt time in this preview',async(code,minutes)=>{
@@ -2136,6 +2143,30 @@
     function modeChanged(){dateFields.hidden=mode.input.value==='library';endDate.wrapper.hidden=mode.input.value!=='calendar';}
     mode.input.addEventListener('change',modeChanged);modeChanged();
     panel.append(file.wrapper,mode.wrapper,dateFields,el('p','Dates are inclusive, up to 366 days. For a single day select the start date only. Calendar mode saves independent dated services; Train Editor mode updates the legacy base schedule. Save-only profiles can be used in weekly rotation.','sr-note'));
+    const terminals=el('div',undefined,'sr-card'),terminalCodes=[];
+    terminals.append(el('h3','Choose terminal stations'),el('p','Select two stations in UP direction order: UP origin first, UP destination second. DOWN reverses them. A terminal needs arrival only at the destination and departure only at the origin. Leave both unselected for automatic detection.','sr-note'));
+    const terminalStatus=el('p','Automatic terminal detection','sr-note');
+    const boxes=[];
+    for(const st of catalog.stations||[]){
+      const choice=field(st.name+' ('+st.code+')',false,'checkbox');
+      boxes.push(choice.input);
+      choice.input.addEventListener('change',()=>{
+        if(choice.input.checked){
+          if(terminalCodes.length===2){choice.input.checked=false;return;}
+          terminalCodes.push(st.code);
+        }else{const index=terminalCodes.indexOf(st.code);if(index>=0)terminalCodes.splice(index,1);}
+        terminalStatus.textContent=terminalCodes.length?terminalCodes.map(code=>catalog.stations.find(s=>s.code===code)?.name||code).join(' → ')+' (UP order)':'Automatic terminal detection';
+      });
+      terminals.append(choice.wrapper);
+    }
+    terminals.append(terminalStatus,btn('OK — confirm terminals',()=>{
+      if(terminalCodes.length===1)throw Error('Select two terminal stations or clear the selection.');
+      terminalStatus.textContent=terminalCodes.length===2?'Confirmed UP: '+terminalCodes.map(code=>catalog.stations.find(s=>s.code===code)?.name||code).join(' → ')+'; DOWN reversed.':'Automatic terminal detection confirmed.';
+    }));
+    const expected=field('Expected trains per direction (optional)','','number');
+    expected.input.min='1';expected.input.max='150';expected.input.step='1';expected.input.placeholder='e.g. 12';
+    const activate=field('Activate inactive trains included in this import (optional)',false,'checkbox');
+    panel.append(terminals,expected.wrapper,activate.wrapper,el('p','Complete import is enforced by default. Inactive trains are listed explicitly; activation changes their global active flag only after you approve the import.','sr-note'));
     const resultArea=el('div');
     const scan=btn('Detect trains & preview timetable',async()=>{
       const selected=file.input.files?.[0];if(!selected)throw Error('Choose a timetable file.');
@@ -2145,7 +2176,9 @@
         const b=new Uint8Array(await selected.arrayBuffer());let binary='';
         for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
         if(mode.input.value==='calendar'&&!eventDate.input.value)throw Error('Choose a start date.');
-        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),mode:mode.input.value,eventDate:mode.input.value==='library'?'':eventDate.input.value,endDate:mode.input.value==='calendar'?(endDate.input.value||eventDate.input.value):''});
+        if(terminalCodes.length===1)throw Error('Choose two terminals or clear the selection.');
+        const expectedPerDirection=expected.input.value.trim()===''?null:Number(expected.input.value);
+        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],expectedPerDirection,activateInactive:activate.input.checked,mode:mode.input.value,eventDate:mode.input.value==='library'?'':eventDate.input.value,endDate:mode.input.value==='calendar'?(endDate.input.value||eventDate.input.value):''});
         if(request!==version)return;
         renderTimetablePreview(resultArea,preview,request,true,new Map(),scan);
       }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
