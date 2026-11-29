@@ -100,7 +100,10 @@ function cellText(cell){
   return text(value==null?'':typeof value==='object'?(value.text||''):value);
 }
 function readTimes(value){
-  return [...text(value).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*\(\+([0-9])\))?/g)].map(m=>({minute:Number(m[1])*60+Number(m[2]),day:m[3]==null?null:Number(m[3]),clock:String(m[1]).padStart(2,'0')+':'+m[2]}));
+  return [...text(value).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*([ap])\.?m\.?)?(?:\s*\(\+([0-9])\))?/gi)].map(m=>{
+    let h=Number(m[1]);if(m[3]){if(h<1||h>12)throw Error('Invalid AM/PM clock');h=h%12+(m[3].toLowerCase()==='p'?12:0);}
+    return {minute:h*60+Number(m[2]),day:m[4]==null?null:Number(m[4]),clock:String(h).padStart(2,'0')+':'+m[2]};
+  });
 }
 function mergeEvent(event,kind,time){
   if(event[kind] && (event[kind].minute!==time.minute||event[kind].day!==time.day))throw Error('Conflicting '+kind+' at '+event.station.name);
