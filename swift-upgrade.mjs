@@ -2188,6 +2188,42 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         dates:Object.fromEntries(current.trains.map(t=>[t.id,journeyDate(t)]))
       });
     }
+    // Set the configured initial booking quota for all catalog trains in one
+    // transaction. Physical coach capacity, PNRs, RAC/WL and durable seals stay intact.
+    if(p==='/api/admin/bulk-train-limits'&&req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),cap=input.maxBookings;
+      if(!Number.isInteger(cap)||cap<1||cap>10000)fail(400,'Enter a whole booking limit from 1 to 10,000.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const current=getCatalog();
+        if(input.revision!==current.revision)fail(409,'Train list changed. Reload Manage Trains and try again.');
+        if(!current.trains.length)fail(400,'No trains to update.');
+        const changed=current.trains.filter(t=>limit(t.id)!==cap);
+        const conflicts=[];
+        const usage=db.prepare("SELECT MAX(n) AS n FROM (SELECT COUNT(*) AS n FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted') GROUP BY date)");
+        for(const t of changed){
+          const maxUsed=Number(usage.get(t.id)?.n||0);
+          if(maxUsed>cap+RAC_SLOTS_PER_TRAIN+WAITING_SLOTS_PER_TRAIN)conflicts.push(t.id+' ('+maxUsed+' active reservations)');
+        }
+        if(conflicts.length)fail(409,'New limit plus RAC/WL cannot accommodate: '+conflicts.slice(0,15).join(', ')+(conflicts.length>15?' and '+(conflicts.length-15)+' more':'')+'. No train limits changed.');
+        if(changed.length){
+          const save=db.prepare('INSERT INTO swift_train_limits(train_id,max_bookings) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET max_bookings=excluded.max_bookings');
+          for(const t of changed)save.run(t.id,cap);
+          const written=db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);
+          if(written.changes!==1)fail(409,'Catalog changed while saving. No train limits changed.');
+          // A lowered limit can newly fill the admission pool. Seal it now,
+          // preserving the existing irreversible REGRET/chart rules.
+          for(const t of changed){
+            const date=journeyDate(t),now=Date.now();
+            if(t.active&&validDay(date)&&now<departureEpoch(t,date)&&admittedCount(t,date)>=admissionCap(t))sealJourney(t,date,'CAPACITY_REACHED',now);
+          }
+          audit(admin,'Bulk booking limit '+cap+' • '+changed.length+' of '+current.trains.length+' trains updated');
+        }
+        db.exec('COMMIT');
+        return send(res,200,{ok:true,total:current.trains.length,changed:changed.length,unchanged:current.trains.length-changed.length,maxBookings:cap,revision:getCatalog().revision});
+      }catch(error){db.exec('ROLLBACK');throw error;}
+    }
     if(p==='/api/admin/train-limits'&&req.method==='GET'){
       await auth(req,true);
       const current=getCatalog();
