@@ -1,0 +1,355 @@
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_ROWS = 2500;
+const normalize = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const text = value => String(value ?? '').trim();
+const numberKey = value => /^\d+$/.test(text(value)) ? text(value).replace(/^0+(?=\d)/,'') : normalize(value);
+const trainHeader = h => /^(train(no|number|num|id|code|numbercode)|train|servicenumber)$/.test(normalize(h));
+const tripHeader = h => /^(trip(id|number|no)?|serviceid|run(id|number|no)?|leg)$/.test(normalize(h));
+const routeHeader = h => /^(route|origindestination|fromto|journeyroute)$/.test(normalize(h));
+const stationHeader = h => /^(station|stationcode|stationname|stop|stopname)$/.test(normalize(h));
+const arrHeader = h => /^(arr|arrival|arrivaltime)$/.test(normalize(h));
+const depHeader = h => /^(dep|departure|departuretime)$/.test(normalize(h));
+
+function stationResolver(stations) {
+  const variants = st => [st.code, st.name, st.fullName].filter(Boolean).map(normalize);
+  return value => {
+    const key = normalize(value);
+    if(!key) return null;
+    const exact = stations.filter(st => variants(st).includes(key));
+    if(exact.length === 1) return exact[0];
+    // Resolve WLT/WLTN-style short code variations only if uniquely matched.
+    if(key.length >= 3 && key.length <= 5){
+      const matches = stations.filter(st => {
+        const code=normalize(st.code);
+        return code.length >= 3 && (code.startsWith(key)||key.startsWith(code));
+      });
+      if(matches.length === 1) return matches[0];
+    }
+    const bracket = /\(([A-Za-z0-9-]{2,8})\)\s*$/.exec(text(value));
+    if(bracket && normalize(bracket[1])!==key) {
+      const code=normalize(bracket[1]);
+      const matches=stations.filter(st=>normalize(st.code)===code || (code.length>=3 && normalize(st.code).length>=3 && (normalize(st.code).startsWith(code)||code.startsWith(normalize(st.code)))));
+      if(matches.length===1)return matches[0];
+    }
+    const near = stations.filter(st=>variants(st).some(v=>v.length>=6&&(key.startsWith(v)||v.startsWith(key))&&Math.min(v.length,key.length)>=6));
+    return near.length===1?near[0]:null;
+  };
+}
+function stationColumn(h,resolve){
+  const raw=text(h);
+  const suffix=raw.match(/[\s/_-]+(arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i);
+  const station=resolve(suffix?raw.slice(0,suffix.index):raw);
+  if(!station)return null;
+  return {station,kind:suffix?(/^arr/i.test(suffix[1])?'arr':'dep'):'cell'};
+}
+function headerInfo(row,resolve){
+  const h=row.map(text), train=h.findIndex(trainHeader);
+  if(train<0)return null;
+  const trip=h.findIndex(tripHeader),route=h.findIndex(routeHeader);
+  const columns=h.map((value,index)=>({index,col:stationColumn(value,resolve)})).filter(x=>x.col).map(x=>({index:x.index,...x.col}));
+  if(new Set(columns.map(x=>x.station.code)).size>=2){
+    const known=new Set(columns.map(x=>x.index));
+    const other=h.map((name,index)=>({name,index})).filter(x=>!known.has(x.index)&&x.index!==train&&x.index!==trip&&x.index!==route&&!/^(?:departure|depart|dep|arrival|arr|arrivaltime|departuretime|terminalarrival|terminaldeparture|platformarrival|platformdeparture|scheduledarrival|scheduleddeparture|originarrival|origindeparture|destinationarrival|destinationdeparture|nextdeparture.*|nextarrival.*)$/.test(normalize(x.name)));
+    return {kind:'matrix',train,trip,route,columns,other};
+  }
+  const station=h.findIndex(stationHeader),arr=h.findIndex(arrHeader),dep=h.findIndex(depHeader);
+  if(station>=0 && arr>=0 && dep>=0)return {kind:'long',train,trip,route,station,arr,dep};
+  return null;
+}
+function cellText(cell){
+  let value=cell.value;
+  if(value&&typeof value==='object'&&'result' in value)value=value.result;
+  if(value instanceof Date){
+    if(!Number.isFinite(value.getTime()))return '';
+    return String(value.getUTCHours()).padStart(2,'0')+':'+String(value.getUTCMinutes()).padStart(2,'0');
+  }
+  if(typeof value==='number'&&value>0&&value<1){
+    const m=Math.round(value*1440)%1440;
+    return String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+  }
+  if(value&&typeof value==='object'&&Array.isArray(value.richText))return value.richText.map(x=>x.text||'').join('');
+  return text(value==null?'':typeof value==='object'?(value.text||''):value);
+}
+function readTimes(value){
+  return [...text(value).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*\(\+([0-9])\))?/g)].map(m=>({minute:Number(m[1])*60+Number(m[2]),day:m[3]==null?null:Number(m[3]),clock:String(m[1]).padStart(2,'0')+':'+m[2]}));
+}
+function mergeEvent(event,kind,time){
+  if(event[kind] && (event[kind].minute!==time.minute||event[kind].day!==time.day))throw Error('Conflicting '+kind+' at '+event.station.name);
+  event[kind]=time;
+}
+function ingestCell(event,kind,value){
+  const v=text(value);
+  if(!v||/^(?:—|–|-|n\/a|nil)$/i.test(v))return;
+  const chunks=v.split(/\r?\n|;|\s+\/\s+/);
+  for(const chunk of chunks){
+    const times=readTimes(chunk);
+    if(!times.length){
+      if(/\bpass(?:ing)?\b/i.test(chunk))event.passOnly=true;
+      continue;
+    }
+    if(/\bpass(?:ing)?\b/i.test(chunk)){
+      if(times.length!==1)throw Error('Ambiguous passing time at '+event.station.name);
+      mergeEvent(event,'pass',times[0]);continue;
+    }
+    if(kind==='arr'||kind==='dep'){
+      if(times.length!==1)throw Error('Ambiguous '+kind+' time at '+event.station.name);
+      mergeEvent(event,kind,times[0]);continue;
+    }
+    const hasArr=/\barr(?:ival)?\b/i.test(chunk),hasDep=/\bdep(?:arture)?\b/i.test(chunk);
+    if(times.length===2){
+      if(hasArr!==hasDep)throw Error('Ambiguous arrival/departure at '+event.station.name);
+      mergeEvent(event,'arr',times[0]);mergeEvent(event,'dep',times[1]);continue;
+    }
+    if(times.length!==1||hasArr&&hasDep)throw Error('Ambiguous timetable cell at '+event.station.name);
+    mergeEvent(event,hasArr?'arr':hasDep?'dep':'single',times[0]);
+  }
+}
+function findTrain(trains,value){
+  const raw=text(value),exact=trains.filter(t=>String(t.id)===raw);
+  if(exact.length===1)return exact[0];
+  const similar=trains.filter(t=>numberKey(t.id)===numberKey(raw));
+  return similar.length===1?similar[0]:null;
+}
+function eventFor(map,station){
+  if(!map.has(station.code))map.set(station.code,{station});
+  return map.get(station.code);
+}
+function buildCandidate(train,events,route,trip,source,resolve){
+  const routeParts=text(route).split(/\s*(?:→|->|⇒| to )\s*/i);
+  let routeFrom=routeParts.length===2?resolve(routeParts[0]):null;
+  let routeTo=routeParts.length===2?resolve(routeParts[1]):null;
+  for(const event of events.values()){
+    if(event.single){
+      if(event.station.code===routeFrom?.code)mergeEvent(event,'dep',event.single);
+      else if(event.station.code===routeTo?.code)mergeEvent(event,'arr',event.single);
+      else throw Error('Unlabelled time at '+event.station.name+'; use ARR/DEP or paired columns');
+      delete event.single;
+    }
+    if((event.pass||event.passOnly)&&(event.arr||event.dep))throw Error('Station is both PASS and STOP: '+event.station.name);
+  }
+  const starts=[...events.values()].filter(x=>x.dep&&!x.arr&&!x.pass&&!x.passOnly);
+  const ends=[...events.values()].filter(x=>x.arr&&!x.dep&&!x.pass&&!x.passOnly);
+  if(starts.length!==1||ends.length!==1)throw Error('Need one origin DEP-only cell and one terminal ARR-only cell');
+  const origin=starts[0],terminal=ends[0];
+  if(origin.station.code===terminal.station.code)throw Error('Origin equals destination');
+  if(routeFrom&&routeFrom.code!==origin.station.code||routeTo&&routeTo.code!==terminal.station.code)throw Error('Route labels disagree with station timings');
+  const offset=t=>{
+    if(t.day!==null){
+      const originDay=origin.dep.day??0;
+      return (t.day-originDay)*1440+t.minute-origin.dep.minute;
+    }
+    return (t.minute-origin.dep.minute+1440)%1440;
+  };
+  const total=offset(terminal.arr);
+  if(total<=0||total>=1440)throw Error('Journey must be shorter than 24 hours and arrive after departure');
+  const stops=[],pass=[];
+  for(const event of events.values()){
+    if(event===origin||event===terminal)continue;
+    if(event.pass||event.passOnly){
+      if(event.pass){
+        const at=offset(event.pass);
+        if(at<=0||at>=total)throw Error('Passing time outside route: '+event.station.name);
+        pass.push({station:event.station.name,at:event.pass.clock});
+      }
+      continue;
+    }
+    if(!event.arr&&!event.dep)continue;
+    if(!event.arr||!event.dep)throw Error('Incomplete stop time at '+event.station.name);
+    const arrivalOffset=offset(event.arr),departureOffset=offset(event.dep);
+    if(arrivalOffset<=0||departureOffset<arrivalOffset||departureOffset>=total)throw Error('Invalid stop timing at '+event.station.name);
+    stops.push({code:event.station.code,station:event.station.name,arrival:event.arr.clock,departure:event.dep.clock,arrivalOffset,departureOffset});
+  }
+  stops.sort((a,b)=>a.arrivalOffset-b.arrivalOffset);
+  let previous=0;
+  for(const s of stops){if(s.arrivalOffset<=previous)throw Error('Overlapping stops at '+s.station);previous=s.departureOffset;}
+  if(stops.length>60)throw Error('Maximum 60 passenger stops');
+  return {trainId:String(train.id),trainName:train.name,trip:text(trip).slice(0,70),source:text(source).slice(0,120),from:origin.station.name,to:terminal.station.name,departure:origin.dep.clock,arrival:terminal.arr.clock,originDay:origin.dep.day??0,minutes:total,stops,pass};
+}
+export function parseScheduleSheets(sheets,stations,trains){
+  const resolve=stationResolver(stations),warnings=[],out=[];
+  let rowsSeen=0;
+  const master=sheets.filter(s=>/master|all journeys|all runs|all trains|all dispatches/i.test(s.name));
+  const chosen=master.some(s=>s.rows.some(r=>headerInfo(r,resolve)))?master:sheets;
+  for(const sheet of chosen){
+    let info=null,groups=new Map(),invalidGroups=new Set();
+    const flush=()=>{
+      for(const [key,g] of groups){
+        if(invalidGroups.has(key))continue;
+        try{out.push(buildCandidate(g.train,g.events,g.route,g.trip,g.source,resolve));}
+        catch(error){warnings.push(g.source+': '+error.message);}
+      }
+      groups=new Map();invalidGroups=new Set();
+    };
+    for(let ri=0;ri<sheet.rows.length;ri++){
+      if(++rowsSeen>MAX_ROWS)throw Error('Timetable exceeds '+MAX_ROWS+' rows');
+      const row=sheet.rows[ri];
+      const detected=headerInfo(row,resolve);
+      if(detected){flush();info=detected;continue;}
+      if(!info)continue;
+      const raw=text(row[info.train]),source=sheet.name+' row '+(ri+1);
+      if(!raw||!/[a-z0-9]/i.test(raw)||!/[0-9]/.test(raw))continue;
+      const train=findTrain(trains,raw);
+      if(!train){warnings.push(source+': unknown or ambiguous train number '+raw.slice(0,30));continue;}
+      try{
+        const trip=info.trip<0?'':row[info.trip],route=info.route<0?'':row[info.route];
+        if(info.kind==='matrix'){
+          const events=new Map();
+          for(const x of info.other||[]){
+            const value=text(row[x.index]);
+            if(readTimes(value).length&&(/\b(?:arr(?:ival)?|dep(?:arture)?|pass(?:ing)?)\b/i.test(value)||/[\s/_-]+(?:arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i.test(x.name)))throw Error('Unrecognised station timing column: '+x.name.slice(0,80));
+          }
+          for(const col of info.columns)ingestCell(eventFor(events,col.station),col.kind,row[col.index]);
+          out.push(buildCandidate(train,events,route,trip,source,resolve));
+        }else{
+          const key=train.id+'|'+text(trip);
+          if(invalidGroups.has(key))continue;
+          const station=resolve(row[info.station]);
+          if(!station){invalidGroups.add(key);groups.delete(key);throw Error('Unknown station '+text(row[info.station]).slice(0,80));}
+          if(!groups.has(key))groups.set(key,{train,events:new Map(),route,trip,source});
+          const g=groups.get(key);
+          try{
+            const event=eventFor(g.events,station);
+            ingestCell(event,'arr',row[info.arr]);ingestCell(event,'dep',row[info.dep]);
+          }catch(error){invalidGroups.add(key);groups.delete(key);throw error;}
+        }
+      }catch(error){warnings.push(source+': '+error.message);}
+    }
+    flush();
+  }
+  const seen=new Set(),candidates=[];
+  for(const c of out){
+    const key=JSON.stringify([c.trainId,c.from,c.to,c.departure,c.arrival,c.originDay,c.stops.map(s=>[s.code,s.arrival,s.departure])]);
+    if(seen.has(key))continue;seen.add(key);
+    candidates.push({...c,candidateId:String(candidates.length+1)});
+  }
+  if(candidates.length>300)throw Error('Maximum 300 detected journeys per upload');
+  if(!candidates.length)warnings.unshift('No complete timetable found. Use a supported train/station table with explicit arrival and departure times.');
+  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length};
+}
+// Text-based PDF tables exported from a spreadsheet: infer column positions from
+// the visible header and append wrapped station cells to their preceding row.
+export function pdfLayoutSheets(layout,stations){
+  const resolve=stationResolver(stations),sheets=[];
+  for(const [pi,page] of String(layout).split('\f').entries()){
+    const rows=[];let cols=null,info=null,current=null;
+    for(const line of page.split(/\r?\n/)){
+      if(!line.trim())continue;
+      const segments=[...line.matchAll(/\S(?:.*?\S)?(?=\s{2,}|$)/g)];
+      const words=segments.map(m=>m[0].trim());
+      const detected=headerInfo(words,resolve);
+      if(detected){
+        if(current)rows.push(current);
+        cols=segments.map(m=>({start:m.index,end:m.index+m[0].length}));
+        info=detected;rows.push(words);current=null;continue;
+      }
+      if(!cols||!info)continue;
+      const values=Array(cols.length).fill('');
+      for(const seg of segments){
+        const start=seg.index,center=start+seg[0].length/2;
+        // Choose a column by its header span or nearest center. Preview is
+        // mandatory; rejected/ambiguous rows are never written.
+        let best=0,distance=Infinity;
+        for(let i=0;i<cols.length;i++){
+          const c=cols[i],middle=(c.start+c.end)/2;
+          const dist=Math.abs(center-middle);
+          if(dist<distance){distance=dist;best=i;}
+        }
+        values[best]+=(values[best]?' ':'')+seg[0];
+      }
+      const id=values[info.train];
+      if(id&&/\d/.test(id)&&/^[A-Za-z0-9-]{2,20}$/.test(id.trim())){
+        if(current)rows.push(current);
+        current=values;
+      }else if(current){
+        for(let k=0;k<values.length;k++)if(values[k]&&k!==info.train)current[k]+='\n'+values[k];
+      }
+    }
+    if(current)rows.push(current);
+    if(rows.length)sheets.push({name:'PDF page '+(pi+1),rows});
+  }
+  return sheets;
+}
+// Preflight the ZIP central directory before ExcelJS decompresses anything.
+function checkXlsx(bytes){
+  const b=Buffer.from(bytes);
+  if(b.length<22||b.readUInt32LE(0)!==0x04034b50)throw Error('Upload a real .xlsx workbook');
+  let end=-1;
+  for(let i=b.length-22;i>=Math.max(0,b.length-65557);i--)if(b.readUInt32LE(i)===0x06054b50){end=i;break;}
+  if(end<0)throw Error('Invalid workbook ZIP');
+  const entries=b.readUInt16LE(end+10),offset=b.readUInt32LE(end+16);
+  if(!entries||entries>256||offset>=end||b.readUInt16LE(end+4)||b.readUInt16LE(end+6))throw Error('Workbook is too complex or unsupported');
+  let pos=offset,total=0;
+  for(let n=0;n<entries;n++){
+    if(pos+46>end||b.readUInt32LE(pos)!==0x02014b50)throw Error('Invalid workbook directory');
+    if(b.readUInt16LE(pos+8)&1)throw Error('Encrypted workbooks are unsupported');
+    const size=b.readUInt32LE(pos+24);
+    total+=size;
+    if(total>24*1024*1024||size>12*1024*1024)throw Error('Workbook expands beyond the safe size limit');
+    pos+=46+b.readUInt16LE(pos+28)+b.readUInt16LE(pos+30)+b.readUInt16LE(pos+32);
+  }
+}
+async function readWorkbook(bytes){
+  checkXlsx(bytes);
+  const {default:ExcelJS}=await import('exceljs');
+  const workbook=new ExcelJS.Workbook();
+  await workbook.xlsx.load(Buffer.from(bytes));
+  let count=0;
+  const sheets=[];
+  for(const ws of workbook.worksheets){
+    if(ws.state==='hidden'||ws.state==='veryHidden')continue;
+    const rows=[];
+    ws.eachRow({includeEmpty:false},row=>{
+      if(++count>MAX_ROWS)throw Error('Too many spreadsheet rows');
+      if(row.cellCount>100)throw Error('Too many timetable columns');
+      rows.push(Array.from({length:row.cellCount},(_,i)=>cellText(row.getCell(i+1))));
+    });
+    sheets.push({name:ws.name,rows});
+  }
+  return sheets;
+}
+async function readPDF(bytes,stations){
+  if(!Buffer.from(bytes).subarray(0,5).equals(Buffer.from('%PDF-')))throw Error('Upload a real PDF');
+  const dir=await mkdtemp(join(tmpdir(),'swift-schedule-'));
+  try{
+    const file=join(dir,'timetable.pdf');await writeFile(file,bytes,{mode:0o600});
+    const {stdout:meta}=await exec('pdfinfo',[file],{timeout:6000,maxBuffer:128*1024});
+    const pages=Number(meta.match(/^Pages:\s+(\d+)/m)?.[1]);
+    if(!pages||pages>30)throw Error('PDF must contain 1–30 readable pages');
+    const {stdout}=await exec('pdftotext',['-layout','-enc','UTF-8',file,'-'],{timeout:10000,maxBuffer:2*1024*1024});
+    if(!stdout.trim())throw Error('Scanned/image-only PDFs are not supported. Upload Excel or a text-based PDF.');
+    return pdfLayoutSheets(stdout,stations);
+  }finally{await rm(dir,{recursive:true,force:true});}
+}
+export async function extractTimetable({name,bytes,stations,trains}){
+  if(!bytes?.length||bytes.length>MAX_BYTES)throw Error('Maximum file size is 2 MB');
+  const ext=text(name).toLowerCase().split('.').pop();
+  if(ext!=='xlsx'&&ext!=='pdf')throw Error('Upload .xlsx or text-based .pdf only');
+  return await new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{workerData:{swiftTimetable:true,ext,bytes,stations,trains},resourceLimits:{maxOldGenerationSizeMb:96,maxYoungGenerationSizeMb:16,stackSizeMb:4}});
+    let done=false;
+    const finish=(error,result)=>{
+      if(done)return;done=true;clearTimeout(timer);void worker.terminate();
+      if(error)reject(error);else resolve(result);
+    };
+    const timer=setTimeout(()=>finish(Error('Timetable parsing timed out. Use a smaller file.')),25000);
+    worker.once('message',m=>m.ok?finish(null,m.result):finish(Error(m.error)));
+    worker.once('error',()=>finish(Error('Timetable parser exceeded its resources or could not read the file.')));
+    worker.once('exit',code=>{if(!done)finish(Error('Timetable parser stopped ('+code+').'));});
+  });
+}
+if(!isMainThread&&workerData?.swiftTimetable){
+  try{
+    const {ext,bytes,stations,trains}=workerData;
+    const sheets=ext==='xlsx'?await readWorkbook(bytes):await readPDF(bytes,stations);
+    const result=parseScheduleSheets(sheets,stations,trains);
+    parentPort.postMessage({ok:true,result});
+  }catch(error){parentPort.postMessage({ok:false,error:String(error.message||'Cannot read timetable').slice(0,220)});}
+}
