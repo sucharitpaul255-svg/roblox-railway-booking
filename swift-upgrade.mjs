@@ -671,7 +671,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const colour=cancelled?0xe15b59:reminder?0x4e9de5:transfer||confirmed&&dp?0xa786e8:confirmed?0x35b978:b.status==='RAC'?0xe89a36:b.status==='Waitlisted'?0xd8b43f:0x438fe1;
     const title=event.lookup?'🎫 YOUR LIVE RESERVATION':reminder?'⏰ JOURNEY REMINDER • '+timeLabel:transfer?'🔄 VIKALP TRANSFER CONFIRMED':titles[b.status]||'🎫 TICKET STATUS UPDATED';
     const intro=reminder?'Your scheduled boarding time is approaching.':cancelled?'Your reservation is no longer valid for travel.':transfer?'Your reservation has been transferred to an alternate service.':confirmed?'Your coach and berth have been allotted successfully.':b.status==='Pending'?'Your request is awaiting staff approval.':'Your current reservation status is shown below. A confirmed berth is not guaranteed.';
-    const section=(name,lines)=>({name,value:('\u200b\n'+lines.filter(Boolean).join('\n\n')).slice(0,1019)+'\n\u200b',inline:false});
+    const section=(name,lines)=>({name,value:lines.filter(Boolean).join('\n').slice(0,1022)+'\n\u200b',inline:false});
     const line=(label,v)=>'**'+label+':** '+dmSafe(v);
     const fields=[
       section('👤 PASSENGER INFORMATION',[line('Passenger name',b.passenger),line('Roblox username',b.robloxUsername),line('Discord username',b.discordUsername)]),
