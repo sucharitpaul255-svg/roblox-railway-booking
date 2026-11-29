@@ -11,7 +11,7 @@ const MAX_ROWS = 2500;
 const normalize = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const text = value => String(value ?? '').trim();
 const numberKey = value => /^\d+$/.test(text(value)) ? text(value).replace(/^0+(?=\d)/,'') : normalize(value);
-const trainHeader = h => /^(train(no|number|num|id|code|numbercode)|train|servicenumber)$/.test(normalize(h));
+const trainHeader = h => /^(train(no|number|num|id|code|numbercode)|train|servicenumber|train#|trnno|trnnumber|trainnoid|service(no|id))$/.test(normalize(h));
 const tripHeader = h => /^(trip(id|number|no)?|serviceid|run(id|number|no)?|leg)$/.test(normalize(h));
 const routeHeader = h => /^(route|origindestination|fromto|journeyroute)$/.test(normalize(h));
 const stationHeader = h => /^(station|stationcode|stationname|stop|stopname)$/.test(normalize(h));
@@ -19,7 +19,17 @@ const arrHeader = h => /^(arr|arrival|arrivaltime)$/.test(normalize(h));
 const depHeader = h => /^(dep|departure|departuretime)$/.test(normalize(h));
 
 function stationResolver(stations) {
-  const variants = st => [st.code, st.name, st.fullName].filter(Boolean).map(normalize);
+  const aliasGroups = [
+    ['wal','wlt','wltn','waltan','walton'],
+    ['mil','mld','milindagar','milindnagar'],
+    ['sul','sulivar','suliver'],
+    ['lub','lubypass','ludhianabypass','ludhianabyp']
+  ];
+  const variants = st => {
+    const keys=[st.code,st.name,st.fullName].filter(Boolean).map(normalize);
+    for(const group of aliasGroups)if(group.some(k=>keys.includes(k)))keys.push(...group);
+    return [...new Set(keys)];
+  };
   return value => {
     const key = normalize(value);
     if(!key) return null;
@@ -45,16 +55,27 @@ function stationResolver(stations) {
 }
 function stationColumn(h,resolve){
   const raw=text(h);
-  const suffix=raw.match(/[\s/_-]+(arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i);
-  const station=resolve(suffix?raw.slice(0,suffix.index):raw);
+  const suffix=raw.match(/(?:[\s/_-]+|\s*\()(arr(?:ival)?|dep(?:arture)?)(?:\s+time)?\)?$/i);
+  const prefix=raw.match(/^(arr(?:ival)?|dep(?:arture)?)(?:\s+time)?[\s/_-]+/i);
+  const station=resolve(suffix?raw.slice(0,suffix.index):prefix?raw.slice(prefix[0].length):raw);
   if(!station)return null;
-  return {station,kind:suffix?(/^arr/i.test(suffix[1])?'arr':'dep'):'cell'};
+  const label=suffix?.[1]||prefix?.[1];
+  return {station,kind:label?(/^arr/i.test(label)?'arr':'dep'):'cell'};
 }
 function headerInfo(row,resolve){
   const h=row.map(text), train=h.findIndex(trainHeader);
   if(train<0)return null;
   const trip=h.findIndex(tripHeader),route=h.findIndex(routeHeader);
   const columns=h.map((value,index)=>({index,col:stationColumn(value,resolve)})).filter(x=>x.col).map(x=>({index:x.index,...x.col}));
+  const origin=h.findIndex(x=>/^(origin|from|source|start|startingstation|originstation|fromstation|boardingstation)$/.test(normalize(x)));
+  const dest=h.findIndex(x=>/^(dest|destination|to|terminal|end|terminus|destinationstation|tostation|endingstation)$/.test(normalize(x)));
+  const departure=h.findIndex(x=>/^(dep|depart|departure|deptime|departuretime|origindeparture|starttime|scheduleddeparture)$/.test(normalize(x)));
+  const arrival=h.findIndex(x=>/^(arr|arrival|arrtime|arrivaltime|destinationarrival|endtime|scheduledarrival)$/.test(normalize(x)));
+  if([origin,dest,departure,arrival].every(i=>i>=0)){
+    const known=new Set([train,trip,route,origin,dest,departure,arrival,...columns.map(c=>c.index)]);
+    const other=h.map((name,index)=>({name,index})).filter(x=>x.name&&!known.has(x.index)&&!/^(trainname|name|dir|direction|type|category|class|platform|remarks|notes|duration|traveltime|runtime|halt|haltminutes|stopduration|serialno|srno|sno|priority|speed|distance|date|journeydate|day)$/.test(normalize(x.name)));
+    return {kind:'compact',train,trip,route,origin,dest,departure,arrival,columns,other};
+  }
   if(new Set(columns.map(x=>x.station.code)).size>=2){
     const known=new Set(columns.map(x=>x.index));
     const other=h.map((name,index)=>({name,index})).filter(x=>!known.has(x.index)&&x.index!==train&&x.index!==trip&&x.index!==route&&!/^(?:departure|depart|dep|arrival|arr|arrivaltime|departuretime|terminalarrival|terminaldeparture|platformarrival|platformdeparture|scheduledarrival|scheduleddeparture|originarrival|origindeparture|destinationarrival|destinationdeparture|nextdeparture.*|nextarrival.*)$/.test(normalize(x.name)));
@@ -71,7 +92,7 @@ function cellText(cell){
     if(!Number.isFinite(value.getTime()))return '';
     return String(value.getUTCHours()).padStart(2,'0')+':'+String(value.getUTCMinutes()).padStart(2,'0');
   }
-  if(typeof value==='number'&&value>0&&value<1){
+  if(typeof value==='number'&&value>=0&&value<1&&(value!==0||/[hHsS]/.test(cell.numFmt||''))){
     const m=Math.round(value*1440)%1440;
     return String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
   }
@@ -175,6 +196,26 @@ function buildCandidate(train,events,route,trip,source,resolve){
 }
 export function parseScheduleSheets(sheets,stations,trains){
   const resolve=stationResolver(stations),warnings=[],out=[];
+  // A single stop clock is not enough to invent a departure. Use the
+  // workbook's explicit halt setting and explicit arrival/departure convention.
+  const halts=new Set(),clockKinds=new Set();
+  for(const sheet of sheets)for(const row of sheet.rows){
+    for(let i=0;i<row.length;i++){
+      const label=normalize(row[i]);
+      if(/^(haltperstopmin|haltperstop|haltminutes|defaultstopminutes|dwellminutes|dwelltime|minuteseachstop|stopdurationminutes)$/.test(label)){
+        const raw=text(row[i+1]);const n=Number(raw);
+        if(raw&&Number.isInteger(n)&&n>=0&&n<=120)halts.add(n);
+      }
+      const note=text(row[i]);
+      if(/(?:times?\s+(?:shown\s+)?at|intermediate\s+(?:station\s+)?times?|stop\s+times?).{0,100}(?:are|mean|represent)\s+arrival\s+times?/i.test(note))clockKinds.add('arr');
+      if(/(?:times?\s+(?:shown\s+)?at|intermediate\s+(?:station\s+)?times?|stop\s+times?).{0,100}(?:are|mean|represent)\s+departure\s+times?/i.test(note))clockKinds.add('dep');
+    }
+  }
+  const halt=halts.size===1?[...halts][0]:null,clockKind=clockKinds.size===1?[...clockKinds][0]:null;
+  const shifted=(t,delta)=>{
+    const minute=t.minute+delta,wrap=Math.floor(minute/1440),m=(minute%1440+1440)%1440;
+    return {minute:m,day:t.day===null?null:t.day+wrap,clock:String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
+  };
   let rowsSeen=0;
   const master=sheets.filter(s=>/master|all journeys|all runs|all trains|all dispatches/i.test(s.name));
   const chosen=master.some(s=>s.rows.some(r=>headerInfo(r,resolve)))?master:sheets;
@@ -200,7 +241,39 @@ export function parseScheduleSheets(sheets,stations,trains){
       if(!train){warnings.push(source+': unknown or ambiguous train number '+raw.slice(0,30));continue;}
       try{
         const trip=info.trip<0?'':row[info.trip],route=info.route<0?'':row[info.route];
-        if(info.kind==='matrix'){
+        if(info.kind==='compact'){
+          const events=new Map();
+          const origin=resolve(row[info.origin]),terminal=resolve(row[info.dest]);
+          if(!origin||!terminal)throw Error('Unknown origin/destination: '+text(row[info.origin])+' / '+text(row[info.dest]));
+          if(origin.code===terminal.code)throw Error('Origin equals destination');
+          const start=readTimes(row[info.departure]),end=readTimes(row[info.arrival]);
+          if(start.length!==1||end.length!==1)throw Error('Need one origin departure and destination arrival');
+          mergeEvent(eventFor(events,origin),'dep',start[0]);
+          mergeEvent(eventFor(events,terminal),'arr',end[0]);
+          for(const x of info.other||[]){
+            const value=text(row[x.index]);
+            if(readTimes(value).length||/^\s*pass(?:ing)?\s*$/i.test(value))throw Error('Unrecognised station timing column: '+x.name.slice(0,80));
+          }
+          let inferred=0;
+          for(const col of info.columns){
+            if(col.station.code===origin.code||col.station.code===terminal.code){
+              if(readTimes(row[col.index]).length)throw Error('Duplicate terminal timing at '+col.station.name);
+              continue;
+            }
+            ingestCell(eventFor(events,col.station),col.kind,row[col.index]);
+          }
+          for(const e of events.values()){
+            if(e.station.code===origin.code||e.station.code===terminal.code||e.pass||e.passOnly)continue;
+            if(e.single){if(!clockKind)throw Error('Single stop time at '+e.station.name+' needs an ARR/DEP label or workbook note');mergeEvent(e,clockKind,e.single);delete e.single;}
+            if(Boolean(e.arr)!==Boolean(e.dep)){
+              if(halt===null)throw Error('Missing stop arrival/departure at '+e.station.name+'; specify dwell minutes in workbook settings');
+              if(e.arr)mergeEvent(e,'dep',shifted(e.arr,halt));else mergeEvent(e,'arr',shifted(e.dep,-halt));
+              inferred++;
+            }
+          }
+          out.push(buildCandidate(train,events,route,trip,source,resolve));
+          if(inferred)warnings.push(source+': '+inferred+' stop departure/arrival time(s) derived using the workbook halt setting ('+halt+' min). Verify before applying.');
+        }else if(info.kind==='matrix'){
           const events=new Map();
           for(const x of info.other||[]){
             const value=text(row[x.index]);
@@ -300,7 +373,9 @@ async function readWorkbook(bytes){
   checkXlsx(bytes);
   const {default:ExcelJS}=await import('exceljs');
   const workbook=new ExcelJS.Workbook();
-  await workbook.xlsx.load(Buffer.from(bytes));
+  // The importer only needs cell data. ExcelJS can crash while reconciling
+  // table relationships using absolute OPC paths (e.g. openpyxl exports).
+  await workbook.xlsx.load(Buffer.from(bytes),{ignoreNodes:['tableParts','drawing','conditionalFormatting','extLst','dataValidations','hyperlinks','autoFilter']});
   let count=0;
   const sheets=[];
   for(const ws of workbook.worksheets){
