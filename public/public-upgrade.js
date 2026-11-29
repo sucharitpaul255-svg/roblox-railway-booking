@@ -2067,6 +2067,7 @@
             const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
             await refreshCatalog();
             if(request!==version)return;
+            const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
             resultArea.replaceChildren(el('p',r.mode==='library'?r.updated+' train schedules saved to history.':r.mode==='calendar'?r.updated+' trains • '+r.services+' dated services saved.':r.updated+' train timetables successfully updated.','sr-good'),row(btn('View timetable history',()=>changeTab('timetable')),btn('Manage trains',()=>changeTab('trains'))));
           }finally{apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
         },'primary');
@@ -2114,7 +2115,7 @@
       finally{scan.disabled=false;}
     },'primary');
     panel.append(scan);out.append(panel,resultArea);
-    const history=el('div');out.append(history);
+    const history=el('div');history.id='sr-timetable-history';out.append(history);
     try{await renderTimetableHistory(history,request);}catch(e){if(request===version)history.replaceChildren(el('p',e.message||'History unavailable.','sr-error'));}
   }
   async function renderTimetableHistory(target,request){
@@ -2156,14 +2157,15 @@
     const out=page('Edit Halt Time');
     out.append(el('p','Adjust a station across saved upcoming schedules without changing the Excel file. Review and apply the affected trains. Existing active bookings and final charts are protected.','sr-note'));
     const resultArea=el('div');
+    const serviceDate=field('Journey date (optional — choose for a dated calendar schedule)','','date');
     const editor=makeHaltEditor('Station-wide halt adjustment',async(code,minutes)=>{
       // Discard old UI before a new preview token invalidates it.
       resultArea.replaceChildren();
-      const preview=await api('/api/admin/timetable/halts','POST',{stationCode:code,minutes});
+      const preview=await api('/api/admin/timetable/halts','POST',{stationCode:code,minutes,date:serviceDate.input.value});
       if(request!==version)return;
       renderTimetablePreview(resultArea,preview,request,false,new Map(),editor.querySelector('button'));
     });
-    out.append(editor,resultArea);
+    out.append(serviceDate.wrapper,editor,resultArea);
   }
   function autoConfirm() {
     const out=page('Emergency Auto Confirm');
