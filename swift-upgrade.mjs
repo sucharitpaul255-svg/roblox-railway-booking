@@ -309,6 +309,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const byId=new Map(entries.map(x=>[x.train_id,x]));
     return getCatalog().trains.map(t=>calendarOverlay(t,date,byId.get(t.id))).filter(t=>journeyDate(t)===date);
   }
+  function calendarUsesStation(station){
+    const rows=db.prepare('SELECT body FROM swift_timetable_calendar_v1 WHERE journey_date>=?').all(istToday());
+    return rows.some(row=>{const c=JSON.parse(row.body);return c.from===station.name||c.to===station.name||c.stops.some(x=>x.code===station.code);});
+  }
   function automationTrains(now=Date.now()){
     const today=new Date(now+19800000).toISOString().slice(0,10),tomorrow=addDays(today,1);
     const base=getCatalog().trains.map(t=>train(t.id,journeyDate(t)));
@@ -1412,6 +1416,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const stations=Array.isArray(current.stations)?current.stations:[];
       if(req.method==='DELETE') {
         const code=String(payload.code||'').trim().toUpperCase();
+        const removing=stations.find(st=>String(st.code||'').toUpperCase()===code);
+        if(removing&&calendarUsesStation(removing))fail(409,'Station is used in a current or future dated timetable. Preserve the station until those services have ended.');
         if(!stations.some(st=>String(st.code||'').toUpperCase()===code))fail(404,'Station not found.');
         const next={...current,stations:stations.filter(st=>String(st.code||'').toUpperCase()!==code)};
         db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1').run(JSON.stringify(next));
@@ -1426,6 +1432,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!/^[A-Z0-9]{2,8}$/.test(code))fail(400,'Station code must be 2–8 letters or digits.');
       const old=originalCode?stations.find(st=>String(st.code||'').toUpperCase()===originalCode):null;
       if(originalCode&&!old)fail(404,'Station to edit was not found.');
+      if(old&&(String(old.code)!==code||String(old.name)!==fullName)&&calendarUsesStation(old))fail(409,'Station is used in a current or future dated timetable. Keep its existing name and code.');
       if(stations.some(st=>String(st.code||'').toUpperCase()===code && st!==old))fail(409,'That station code is already in use.');
       if(stations.some(st=>String(st.name||st.fullName||'').toLowerCase()===fullName.toLowerCase() && st!==old))fail(409,'That station name is already in use.');
       // Legacy app.js uses .name as the station selector value. Do not ask the
@@ -2190,15 +2197,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }else{
           // A standalone edit uses persisted passenger stops, never PASS,
           // and does not require an Excel upload.
-          const candidates=[];
-          for(const t of current.trains){
+          const candidates=[],selectedDate=String(input.date||'');
+          if(selectedDate)calendarRange(selectedDate,selectedDate);
+          for(const t of selectedDate?trainsForDate(selectedDate):current.trains){
             const date=journeyDate(t);
             if(!validDay(date)||date<istToday())continue;
             const stops=stopPlan(t);
             if(!stops.some(s=>s.code===code))continue;
             candidates.push({candidateId:String(candidates.length+1),trainId:String(t.id),trainName:t.name,trip:'',source:'Saved timetable',from:t.from,to:t.to,departure:t.departure,arrival:timeAt(t.departure,Number(t.minutes)),originDay:0,minutes:Number(t.minutes),stops:stops.map(s=>({...s,station:current.stations.find(x=>x.code===s.code)?.name||s.code})),pass:[],date});
           }
-          preview={baseDate:'',revision:current.revision,signatures,candidates};
+          preview={baseDate:selectedDate,endDate:selectedDate,mode:selectedDate?'calendar':'legacy',name:'Station halt adjustment',revision:current.revision,signatures,candidates};
         }
         let matched=0,changed=0;
         const changes=[];
