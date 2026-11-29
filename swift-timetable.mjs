@@ -369,8 +369,39 @@ function checkXlsx(bytes){
     pos+=46+b.readUInt16LE(pos+28)+b.readUInt16LE(pos+30)+b.readUInt16LE(pos+32);
   }
 }
+// Some valid spreadsheet exporters use prefixed SpreadsheetML tags.
+// ExcelJS 4.x expects unprefixed names in these workbook parts.
+function normalizeSpreadsheetXml(xml){
+  const root=xml.match(/<(?:([A-Za-z_][\w.-]*):)?(?:workbook|worksheet|styleSheet|sst|table)(?=[\s/>])[^>]*>/);
+  if(!root||!root[1])return xml;
+  const prefix=root[1],ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const escaped=prefix.replace(/[.*+?^$(){ }|[\]\\]/g,'\\async function readWorkbook(bytes){
+  checkXlsx(bytes);');
+  const decl=new RegExp('\\bxmlns:'+escaped+'\\s*=\\s*["\\x27]'+ns.replace(/\./g,'\\.')+'["\\x27]');
+  if(!decl.test(root[0]))return xml;
+  if(/\sxmlns\s*=/.test(root[0]))return xml;
+  const normalizedRoot=root[0].replace(new RegExp('^<'+escaped+':'),'<').replace(/(\s*\/?>)$/,' xmlns="'+ns+'"$1');
+  return xml.replace(root[0],normalizedRoot).replace(new RegExp('(<\\/?\\s*)'+escaped+':(?=[A-Za-z_][\\w.-]*(?:\\s|/?>))','g'),'$1');
+}
+async function normalizeWorkbookBytes(bytes){
+  // Resolve the ZIP library from ExcelJS itself, which already depends on
+  // JSZip. This also works when npm installs it under ExcelJS's node_modules.
+  const {createRequire}=await import('node:module');
+  const require=createRequire(import.meta.url);
+  const excelRequire=createRequire(require.resolve('exceljs'));
+  const JSZip=excelRequire('jszip');
+  const zip=await JSZip.loadAsync(Buffer.from(bytes));
+  let changed=false;
+  for(const [name,entry] of Object.entries(zip.files)){
+    if(entry.dir||!/^xl\/(?:workbook\.xml|styles\.xml|sharedStrings\.xml|worksheets\/[^/]+\.xml|tables\/[^/]+\.xml)$/.test(name))continue;
+    const xml=await entry.async('string'),next=normalizeSpreadsheetXml(xml);
+    if(next!==xml){zip.file(name,next);changed=true;}
+  }
+  return changed?await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'}):Buffer.from(bytes);
+}
 async function readWorkbook(bytes){
   checkXlsx(bytes);
+  bytes=await normalizeWorkbookBytes(bytes);
   const {default:ExcelJS}=await import('exceljs');
   const workbook=new ExcelJS.Workbook();
   // The importer only needs cell data. ExcelJS can crash while reconciling
