@@ -2006,6 +2006,40 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         return send(res,200,{ok:true,changed:changed.length,conflicts,revision:getCatalog().revision});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
+    // Change dwell only; preserve every original running-time interval.
+    // Offsets, not wall-clock strings, are authoritative across midnight.
+    function adjustStationHalt(candidate,code,minutes){
+      const c={...candidate,stops:candidate.stops.map(s=>({...s})),pass:(candidate.pass||[]).map(p=>({...p}))};
+      const stop=c.stops.find(s=>s.code===code);
+      if(!stop)return {candidate:c,matched:false,delta:0};
+      const old=stop.departureOffset-stop.arrivalOffset,delta=minutes-old;
+      if(!Number.isInteger(old)||old<0)throw Error('Invalid original halt at '+stop.station);
+      if(!delta)return {candidate:c,matched:true,delta:0};
+      const boundary=stop.departureOffset;
+      stop.departureOffset+=delta;
+      for(const s of c.stops){
+        if(s===stop)continue;
+        if(s.arrivalOffset>=boundary){s.arrivalOffset+=delta;s.departureOffset+=delta;}
+      }
+      c.minutes+=delta;
+      if(!Number.isInteger(c.minutes)||c.minutes<=0||c.minutes>=1440)throw Error('Adjusted journey must be shorter than 24 hours.');
+      let prior=0;
+      for(const s of c.stops){
+        if(!Number.isInteger(s.arrivalOffset)||!Number.isInteger(s.departureOffset)||s.arrivalOffset<=prior||s.departureOffset<s.arrivalOffset||s.departureOffset>=c.minutes)throw Error('Adjusted stops overlap or lie outside the journey.');
+        s.arrival=timeAt(c.departure,s.arrivalOffset);s.departure=timeAt(c.departure,s.departureOffset);
+        prior=s.departureOffset;
+      }
+      for(const p of c.pass){
+        if(!clock(p.at))continue;
+        let off=(timeMinutes(p.at)-timeMinutes(c.departure)+1440)%1440;
+        if(off>=boundary)off+=delta;
+        if(off<=0||off>=c.minutes)throw Error('Adjusted passing time outside journey.');
+        p.at=timeAt(c.departure,off);
+      }
+      c.arrival=timeAt(c.departure,c.minutes);
+      c.haltEdited=true;
+      return {candidate:c,matched:true,delta};
+    }
     function importDate(candidate,baseDate,t){
       if(baseDate)return addDays(baseDate,candidate.originDay||0);
       return candidate.originDay?null:journeyDate(t);
@@ -2014,6 +2048,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!t)return 'Train no longer exists';
       const date=importDate(candidate,baseDate,t);
       if(!validDay(date)||date<istToday())return 'Set an event date or valid future journey date';
+      if(candidate.haltEdited&&Date.parse(date+'T'+candidate.departure+':00+05:30')<=Date.now())return 'Train has already departed';
       const countActive=db.prepare("SELECT COUNT(*) AS n FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").get(t.id).n;
       const existingStops=stopPlan(t).map(x=>[x.code,x.arrivalOffset,x.departureOffset]);
       const nextStops=candidate.stops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]);
@@ -2049,6 +2084,57 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true,token,candidates,warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
+    }
+    if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),oldToken=String(input.token||''),code=String(input.stationCode||''),minutes=input.minutes;
+      if(!Number.isInteger(minutes)||minutes<0||minutes>120)fail(400,'Enter a whole halt duration from 0 to 120 minutes.');
+      const current=getCatalog(),station=current.stations.find(s=>s.code===code);
+      if(!station)fail(400,'Choose an existing station.');
+      const owner=String(admin.user.id),token=crypto.randomBytes(24).toString('hex');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const signatures=Object.fromEntries(current.trains.map(t=>[t.id,trainSignature(t)]));
+        let preview;
+        if(oldToken){
+          if(!/^[a-f0-9]{48}$/.test(oldToken))fail(400,'Invalid timetable preview.');
+          const saved=db.prepare('SELECT body FROM swift_timetable_previews WHERE token=? AND owner=? AND expires>?').get(oldToken,owner,Date.now());
+          if(!saved)fail(409,'Preview expired or belongs to another administrator. Upload again.');
+          preview=JSON.parse(saved.body);
+          if(preview.revision!==current.revision||current.trains.some(t=>preview.signatures[t.id]!==signatures[t.id]))fail(409,'Train details changed. Start a fresh preview.');
+        }else{
+          // A standalone edit uses persisted passenger stops, never PASS,
+          // and does not require an Excel upload.
+          const candidates=[];
+          for(const t of current.trains){
+            const date=journeyDate(t);
+            if(!validDay(date)||date<istToday())continue;
+            const stops=stopPlan(t);
+            if(!stops.some(s=>s.code===code))continue;
+            candidates.push({candidateId:String(candidates.length+1),trainId:String(t.id),trainName:t.name,trip:'',source:'Saved timetable',from:t.from,to:t.to,departure:t.departure,arrival:timeAt(t.departure,Number(t.minutes)),originDay:0,minutes:Number(t.minutes),stops:stops.map(s=>({...s,station:current.stations.find(x=>x.code===s.code)?.name||s.code})),pass:[],date});
+          }
+          preview={baseDate:'',revision:current.revision,signatures,candidates};
+        }
+        let matched=0,changed=0;
+        const changes=[];
+        const candidates=preview.candidates.map(original=>{
+          let result;
+          try{result=adjustStationHalt(original,code,minutes);}
+          catch(error){fail(400,'Train '+original.trainId+': '+error.message+' No schedules changed.');}
+          if(result.matched)matched++;
+          if(result.delta){changed++;changes.push({trainId:original.trainId,oldHalt:minutes-result.delta,newHalt:minutes,delta:result.delta});}
+          const c=result.candidate,t=current.trains.find(t=>String(t.id)===c.trainId);
+          return {...c,date:importDate(c,preview.baseDate,t),blocked:importConflict(c,preview.baseDate,t)};
+        });
+        if(!matched)fail(400,'No passenger halts at '+station.name+' in this timetable. Passing trains and terminal stations are not changed.');
+        if(!changed)fail(400,'All matching halts already have this duration.');
+        // Replace the previous preview token so a stale browser cannot apply
+        // pre-edit timings. Apply still checks all live booking protections.
+        db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
+        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
+        db.exec('COMMIT');
+        return send(res,200,{ok:true,token,candidates,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+      }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
