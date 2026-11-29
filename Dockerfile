@@ -1,4 +1,3 @@
-
 FROM node:24-bookworm-slim
 
 WORKDIR /app
@@ -9,6 +8,9 @@ COPY package*.json ./
 # Install dependencies
 RUN npm install --omit=dev --no-audit
 
+# Local text-PDF timetable extraction; no external AI API.
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils && rm -rf /var/lib/apt/lists/*
+
 # Copy backend files
 COPY server.mjs ./
 COPY domain.mjs ./
@@ -16,6 +18,7 @@ COPY bot.mjs ./
 COPY register-commands.mjs ./
 COPY register-extra-commands.mjs ./
 COPY swift-upgrade.mjs ./
+COPY swift-timetable.mjs ./
 
 # Copy website files
 COPY public ./public
