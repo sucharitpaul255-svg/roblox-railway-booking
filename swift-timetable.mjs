@@ -55,7 +55,11 @@ function headerInfo(row,resolve){
   if(train<0)return null;
   const trip=h.findIndex(tripHeader),route=h.findIndex(routeHeader);
   const columns=h.map((value,index)=>({index,col:stationColumn(value,resolve)})).filter(x=>x.col).map(x=>({index:x.index,...x.col}));
-  if(new Set(columns.map(x=>x.station.code)).size>=2)return {kind:'matrix',train,trip,route,columns};
+  if(new Set(columns.map(x=>x.station.code)).size>=2){
+    const known=new Set(columns.map(x=>x.index));
+    const other=h.map((name,index)=>({name,index})).filter(x=>!known.has(x.index)&&x.index!==train&&x.index!==trip&&x.index!==route&&!/^(?:departure|depart|dep|arrival|arr|arrivaltime|departuretime|terminalarrival|terminaldeparture|platformarrival|platformdeparture|scheduledarrival|scheduleddeparture|originarrival|origindeparture|destinationarrival|destinationdeparture|nextdeparture.*|nextarrival.*)$/.test(normalize(x.name)));
+    return {kind:'matrix',train,trip,route,columns,other};
+  }
   const station=h.findIndex(stationHeader),arr=h.findIndex(arrHeader),dep=h.findIndex(depHeader);
   if(station>=0 && arr>=0 && dep>=0)return {kind:'long',train,trip,route,station,arr,dep};
   return null;
@@ -175,13 +179,14 @@ export function parseScheduleSheets(sheets,stations,trains){
   const master=sheets.filter(s=>/master|all journeys|all runs|all trains|all dispatches/i.test(s.name));
   const chosen=master.some(s=>s.rows.some(r=>headerInfo(r,resolve)))?master:sheets;
   for(const sheet of chosen){
-    let info=null,groups=new Map();
+    let info=null,groups=new Map(),invalidGroups=new Set();
     const flush=()=>{
-      for(const g of groups.values()){
+      for(const [key,g] of groups){
+        if(invalidGroups.has(key))continue;
         try{out.push(buildCandidate(g.train,g.events,g.route,g.trip,g.source,resolve));}
         catch(error){warnings.push(g.source+': '+error.message);}
       }
-      groups=new Map();
+      groups=new Map();invalidGroups=new Set();
     };
     for(let ri=0;ri<sheet.rows.length;ri++){
       if(++rowsSeen>MAX_ROWS)throw Error('Timetable exceeds '+MAX_ROWS+' rows');
@@ -197,18 +202,23 @@ export function parseScheduleSheets(sheets,stations,trains){
         const trip=info.trip<0?'':row[info.trip],route=info.route<0?'':row[info.route];
         if(info.kind==='matrix'){
           const events=new Map();
+          for(const x of info.other||[]){
+            const value=text(row[x.index]);
+            if(readTimes(value).length&&(/\b(?:arr(?:ival)?|dep(?:arture)?|pass(?:ing)?)\b/i.test(value)||/[\s/_-]+(?:arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i.test(x.name)))throw Error('Unrecognised station timing column: '+x.name.slice(0,80));
+          }
           for(const col of info.columns)ingestCell(eventFor(events,col.station),col.kind,row[col.index]);
           out.push(buildCandidate(train,events,route,trip,source,resolve));
         }else{
-          const station=resolve(row[info.station]);
-          if(!station)throw Error('Unknown station '+text(row[info.station]).slice(0,80));
           const key=train.id+'|'+text(trip);
+          if(invalidGroups.has(key))continue;
+          const station=resolve(row[info.station]);
+          if(!station){invalidGroups.add(key);groups.delete(key);throw Error('Unknown station '+text(row[info.station]).slice(0,80));}
           if(!groups.has(key))groups.set(key,{train,events:new Map(),route,trip,source});
           const g=groups.get(key);
           try{
             const event=eventFor(g.events,station);
             ingestCell(event,'arr',row[info.arr]);ingestCell(event,'dep',row[info.dep]);
-          }catch(error){groups.delete(key);throw error;}
+          }catch(error){invalidGroups.add(key);groups.delete(key);throw error;}
         }
       }catch(error){warnings.push(source+': '+error.message);}
     }
