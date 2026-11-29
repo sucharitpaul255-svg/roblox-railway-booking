@@ -138,6 +138,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_journey_automation(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,locked_at TEXT NOT NULL,lock_reason TEXT NOT NULL,chart_at TEXT,chart_result TEXT,PRIMARY KEY(train_id,journey_date));
     CREATE TABLE IF NOT EXISTS swift_timetable_previews(token TEXT PRIMARY KEY,owner TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS swift_timetable_previews_expiry ON swift_timetable_previews(expires);
+    CREATE TABLE IF NOT EXISTS swift_timetable_history_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,start_date TEXT,end_date TEXT,body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS swift_timetable_calendar_v1(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,profile_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(train_id,journey_date));
+    CREATE INDEX IF NOT EXISTS swift_timetable_calendar_date_v1 ON swift_timetable_calendar_v1(journey_date);
 
     CREATE TABLE IF NOT EXISTS swift_coaches(train_id TEXT NOT NULL,class_name TEXT NOT NULL,seats INTEGER NOT NULL,coaches INTEGER NOT NULL,PRIMARY KEY(train_id,class_name));
     CREATE TABLE IF NOT EXISTS swift_train_limits(train_id TEXT PRIMARY KEY,max_bookings INTEGER NOT NULL CHECK(max_bookings BETWEEN 1 AND 10000));
@@ -290,10 +293,32 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const istToday=()=>new Date(Date.now()+19800000).toISOString().slice(0,10);
   const addDays=(date,days)=>new Date(Date.parse(date+'T00:00:00Z')+days*86400000).toISOString().slice(0,10);
 
-  const train=id=>getCatalog().trains.find(t=>t.id===id);
+  function calendarOverlay(t,date,row){
+    if(!t||!row)return t;
+    const c=JSON.parse(row.body);
+    return {...t,from:c.from,to:c.to,departure:c.departure,minutes:c.minutes,_calendarDate:date,_calendarStops:c.stops,_calendarProfile:row.profile_id};
+  }
+  const train=(id,date)=>{
+    const t=getCatalog().trains.find(t=>t.id===id);
+    if(!t||!date)return t;
+    const row=db.prepare('SELECT body,profile_id FROM swift_timetable_calendar_v1 WHERE train_id=? AND journey_date=?').get(id,date);
+    return calendarOverlay(t,date,row);
+  };
+  function trainsForDate(date){
+    const entries=db.prepare('SELECT train_id,body,profile_id FROM swift_timetable_calendar_v1 WHERE journey_date=?').all(date);
+    const byId=new Map(entries.map(x=>[x.train_id,x]));
+    return getCatalog().trains.map(t=>calendarOverlay(t,date,byId.get(t.id))).filter(t=>journeyDate(t)===date);
+  }
+  function automationTrains(now=Date.now()){
+    const today=new Date(now+19800000).toISOString().slice(0,10),tomorrow=addDays(today,1);
+    const base=getCatalog().trains.map(t=>train(t.id,journeyDate(t)));
+    const seen=new Map();
+    for(const t of [...base,...trainsForDate(today),...trainsForDate(tomorrow)])if(t)seen.set(t.id+'|'+journeyDate(t),t);
+    return [...seen.values()];
+  }
   // An unscheduled legacy train is intentionally not bookable until an admin
   // selects its journey date in the Train Editor. Historical tickets remain.
-  const journeyDate=t=>t ? (db.prepare('SELECT journey_date FROM swift_train_schedules WHERE train_id=?').get(t.id)?.journey_date || '') : '';
+  const journeyDate=t=>t?._calendarDate || (t ? (db.prepare('SELECT journey_date FROM swift_train_schedules WHERE train_id=?').get(t.id)?.journey_date || '') : '');
   const validDay=value=>{
     if(!/^\d{4}-\d{2}-\d{2}$/.test(String(value||'')))return false;
     const day=Date.parse(`${value}T00:00:00Z`);
@@ -348,6 +373,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const timeMinutes=value=>{const m=/^(\d{2}):(\d{2})$/.exec(String(value));return m?Number(m[1])*60+Number(m[2]):NaN;};
   const timeAt=(origin,offset)=>{const n=timeMinutes(origin)+offset;return `${String(Math.floor(n/60)%24).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;};
   function stopPlan(t) {
+    if(Array.isArray(t?._calendarStops))return t._calendarStops;
     const row=db.prepare('SELECT stops_json FROM swift_train_stops WHERE train_id=?').get(t.id);
     if(!row)return [];
     try {const stops=JSON.parse(row.stops_json);return Array.isArray(stops)?stops:[];}catch{return [];}
@@ -593,7 +619,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }catch(error){db.exec('ROLLBACK');throw error;}
   }
   function runJourneyCharts(now=Date.now()){
-    for(const t of getCatalog().trains){
+    for(const t of automationTrains(now)){
       const date=journeyDate(t),dep=departureEpoch(t,date);
       if(!t.active||!Number.isFinite(dep)||now>=dep)continue;
       try{
@@ -660,7 +686,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
   function assign(b, coachId, seatNumber) {
-    const t=train(b.trainId);if(!t)fail(409,'This train was removed.');
+    const t=train(b.trainId,b.date);if(!t)fail(409,'This train was removed.');
     const coaches=classCoaches(t,b.coach);
     const coach=coaches.find(x=>x.id===coachId);
     if(!coach||!integer(seatNumber,1,coach.seats))fail(400,'Choose a valid coach and berth.');
@@ -679,7 +705,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // another coach, then spread those groups across the eligible class.
   // Never change the admission cap, manual staff allocation or issued tickets.
   function choose(b){
-    const t=train(b.trainId);if(!t)return null;
+    const t=train(b.trainId,b.date);if(!t)return null;
     const used=occupied(t,b.date,b.coach,b.from,b.to);
     const pref=String(b.preference||'').toLowerCase();
     const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
@@ -730,7 +756,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // Pending reservations can consume a virtual booking cap; using available()
   // alone would incorrectly suggest a transfer despite free physical berths.
   function originalCanConfirm(b) {
-    const t=train(b.trainId);
+    const t=train(b.trainId,b.date);
     if(!t)return false;
     const leg=ticketLeg(t,b);
     if(!leg || !choose(b))return false;
@@ -746,7 +772,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // This simulation checks real seat availability; it does not promise transfer.
   function vikalpChoices(b) {
     if(!b || !b.vikalpOpted || !['Pending','RAC','Waitlisted'].includes(b.status) || originalCanConfirm(b))return [];
-    const original=train(b.trainId);
+    const original=train(b.trainId,b.date);
     const legOriginal=original?routeLeg(original,b.from,b.to):null;
     const requestTime=legOriginal?timeMinutes(legOriginal.departure):0;
     const pref=String(b.preference||'No preference').toLowerCase();
@@ -755,7 +781,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':
       pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':
       pref.includes('aisle')?'Aisle':'';
-    return getCatalog().trains.filter(candidate=>candidate.id!==b.trainId&&candidate.active&&
+    return trainsForDate(b.date).filter(candidate=>candidate.id!==b.trainId&&candidate.active&&
       journeyDate(candidate)===b.date&&plan(candidate).some(c=>c.code===b.coach))
       .map(candidate=>{
         const leg=routeLeg(candidate,b.from,b.to);
@@ -789,7 +815,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // Fix historical RAC/WL numbers from older releases, retaining every PNR.
   try {
     const groups=db.prepare("SELECT DISTINCT train_id,date FROM bookings WHERE status IN ('RAC','Waitlisted')").all();
-    for(const g of groups)renumberQueues(train(g.train_id),g.date);
+    for(const g of groups)renumberQueues(train(g.train_id,g.date),g.date);
   } catch(error) { console.warn('Swift Rail queue numbering migration skipped:',error.message); }
   // V20: private Discord notifications; no network I/O in booking transactions.
   // Legacy calls are retained for compatibility. SQL triggers capture every
@@ -810,7 +836,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const dmSafe=v=>String(v??'—').replace(/[\x00-\x1f\x7f]/g,' ').replace(/([\\*_~|\x60<>\[\]])/g,'\\$1').slice(0,140)||'—';
   const dmStatus=(status,n)=>status==='RAC'?'RAC '+(n||1):status==='Waitlisted'?'WL '+(n||1):String(status||'Unknown').toUpperCase();
   function dmSchedule(b){
-    const t=train(b.trainId);
+    const t=train(b.trainId,b.date);
     if(!t||!t.active||journeyDate(t)!==b.date||!validDay(b.date)||!clock(t.departure))return null;
     const leg=routeLeg(t,b.boardingAt||b.from,b.to),booked=routeLeg(t,b.from,b.to);
     if(!leg||!booked||leg.start<booked.start)return null;
@@ -998,7 +1024,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       {name:'Train', value: clean(`${b.trainId || '—'} • ${b.trainName || '—'}`), inline:true},
       {name:'Route', value: clean(`${b.from || '—'} → ${b.to || '—'}`), inline:false},
       {name:'Journey', value: clean(`${b.date || '—'} • ${b.departure || '—'} • ${b.coach || '—'}`), inline:true},
-      {name:'Status', value: clean(queueLabel(b,train(b.trainId))), inline:true},
+      {name:'Status', value: clean(queueLabel(b,train(b.trainId,b.date))), inline:true},
       {name:'Quota', value: clean(quotaName), inline:true},
       {name:'Seat / Berth', value: clean(seatText), inline:false}
     ];
@@ -1698,7 +1724,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const from=String(url.searchParams.get('from')||''),to=String(url.searchParams.get('to')||'');
       const date=String(url.searchParams.get('date')||'');
       if(!/^\d{4}-\d{2}-\d{2}$/.test(date))fail(400,'Select a valid journey date.');
-      const matches=getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({train:t,leg:routeAvailability(t,date,from,to)})).filter(x=>x.leg);
+      const matches=trainsForDate(date).filter(t=>t.active).map(t=>({train:t,leg:routeAvailability(t,date,from,to)})).filter(x=>x.leg);
       return send(res,200,{trains:matches.map(({train:t,leg})=>({
         id:t.id,name:t.name,trainFrom:t.from,trainTo:t.to,
         from:leg.from,to:leg.to,departure:leg.departure,arrival:leg.arrival,minutes:leg.minutes,
@@ -1742,7 +1768,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/booking-status'&&req.method==='GET')return send(res,200,{open:isOpen(),scheduled:!!bookingSchedule()});
     if(p==='/api/admin/automation'&&req.method==='GET'){
       await auth(req,true);
-      return send(res,200,{open:isOpen(),schedule:bookingSchedule(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:getCatalog().trains.map(journeyAutomationState)});
+      return send(res,200,{open:isOpen(),schedule:bookingSchedule(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:automationTrains().map(journeyAutomationState)});
     }
     if(p==='/api/admin/booking-schedule'&&req.method==='PUT'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -1814,7 +1840,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'23.0-automatic-reservations-chart-timetable',
+        backendVersion:'24.0-timetable-calendar-history',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -1831,7 +1857,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const to=String(url.searchParams.get('to')||'').trim();
       if(!id||id.length>50||!/^\d{4}-\d{2}-\d{2}$/.test(date)||from.length>90||to.length>90)
         fail(400,'Choose a train, journey date and stations.');
-      const t=train(id);
+      const t=train(id,date);
       if(!t||!t.active||journeyDate(t)!==date)
         fail(404,'Train or journey date is unavailable.');
       const leg=routeLeg(t,from||t.from,to||t.to);
@@ -1865,15 +1891,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const to=String(url.searchParams.get('to')||'').trim();
       if(!id||id.length>50||from.length>90||to.length>90)
         fail(400,'Train and booked route are required.');
-      const t=train(id);
-      if(!t||!t.active)fail(404,'Train unavailable.');
+      const date=String(url.searchParams.get('date')||'');
+      const t=train(id,date);
+      if(!t||!t.active||(date&&journeyDate(t)!==date))fail(404,'Train unavailable.');
       const stops=boardableStops(t,from,to);
       if(!stops.length)fail(400,'No valid boarding stations on this route.');
       return send(res,200,{trainId:t.id,from,to,stops});
     }
-    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:getCatalog().trains.filter(t=>t.active && journeyDate(t)===date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,publicSeats(t,date,x.code)])),remainingTrainBookings:publicRegret(t,date)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
+    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:trainsForDate(date).filter(t=>t.active).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,publicSeats(t,date,x.code)])),remainingTrainBookings:publicRegret(t,date)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
-      const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId);
+      const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId,data.date);
       if(!isOpen() && (data.quota!=='DP'||bookingSchedule()))fail(423,'Bookings are closed. Please wait for the next booking window.');
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       if(manualRegret(t.id)||(validDay(data.date)&&journeyLocked(t,data.date)))
@@ -1909,7 +1936,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if (!demoPayment) fail(409,'Demo payment verification expired or already used. Restart the booking flow.');
         // Under BEGIN IMMEDIATE, re-check admin override against concurrent
         // changes; a newly locked train must never issue a new PNR.
-        const currentTrain=train(t.id);
+        const currentTrain=train(t.id,data.date);
         if(!currentTrain||!currentTrain.active||trainSignature(currentTrain)!==initialTrainSignature)fail(409,'Train details changed. Search again before booking.');
         if(!isOpen()&&(data.quota!=='DP'||bookingSchedule()))fail(423,'Bookings are closed. Please wait for the next booking window.');
         if(publicRegret(t,data.date))
@@ -2040,6 +2067,61 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       c.haltEdited=true;
       return {candidate:c,matched:true,delta};
     }
+    function calendarRange(start,end){
+      if(!validDay(start)||!validDay(end)||start<istToday()||end<start)fail(400,'Choose a valid date range starting today or later (IST).');
+      const days=Math.round((Date.parse(end+'T00:00:00Z')-Date.parse(start+'T00:00:00Z'))/86400000)+1;
+      if(days>366)fail(400,'Maximum 366 days per schedule.');
+      return Array.from({length:days},(_,i)=>addDays(start,i));
+    }
+    function calendarSnapshot(c){
+      return {trainId:c.trainId,trainName:c.trainName,from:c.from,to:c.to,departure:c.departure,arrival:c.arrival,minutes:c.minutes,originDay:c.originDay||0,stops:c.stops.map(x=>({...x})),pass:c.pass||[]};
+    }
+    function sameSchedule(t,c){
+      return !!t&&t.from===c.from&&t.to===c.to&&t.departure===c.departure&&Number(t.minutes)===c.minutes&&JSON.stringify(stopPlan(t).map(x=>[x.code,x.arrivalOffset,x.departureOffset]))===JSON.stringify(c.stops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]));
+    }
+    function calendarConflict(c,date){
+      const base=train(c.trainId);
+      if(!base)return 'Train no longer exists';
+      if(!stationFor(c.from)||!stationFor(c.to)||c.stops.some(x=>!stationFor(x.code)))return 'A station in this schedule no longer exists';
+      if(!validDay(date)||date<istToday()||Date.parse(date+'T'+c.departure+':00+05:30')<=Date.now())return 'Journey has already departed';
+      const actual=train(c.trainId,date);
+      if(journeyDate(actual)===date&&sameSchedule(actual,c))return null;
+      if(count(c.trainId,date,liveStatuses))return 'Existing active reservations on '+date;
+      if(journeyControl(base,date)?.chart_at)return 'Final chart already prepared on '+date;
+      if(journeyControl(base,date))return 'Journey already sealed on '+date;
+      return null;
+    }
+    function saveCalendarAssignments(days,select,profileId){
+      const pending=new Map();
+      for(let i=0;i<days.length;i++){
+        for(const candidate of select(i)){
+          const date=addDays(days[i],candidate.originDay||0),c=calendarSnapshot(candidate);
+          const key=c.trainId+'|'+date;
+          if(pending.has(key))fail(409,'Multiple runs for train '+c.trainId+' on '+date+'. No schedules changed.');
+          const conflict=calendarConflict(c,date);
+          if(conflict)fail(409,'Train '+c.trainId+' • '+date+': '+conflict+'. No schedules changed.');
+          pending.set(key,{date,c});
+        }
+      }
+      const insert=db.prepare('INSERT INTO swift_timetable_calendar_v1(train_id,journey_date,profile_id,body) VALUES(?,?,?,?) ON CONFLICT(train_id,journey_date) DO UPDATE SET profile_id=excluded.profile_id,body=excluded.body');
+      for(const {date,c} of pending.values())insert.run(c.trainId,date,profileId,JSON.stringify(c));
+      return pending.size;
+    }
+    function recordTimetable(admin,id,name,kind,start,end,payload){
+      db.prepare('INSERT INTO swift_timetable_history_v1(id,created_at,owner,name,kind,start_date,end_date,body) VALUES(?,?,?,?,?,?,?,?)').run(id,new Date().toISOString(),String(admin.user.id),String(name||'Timetable').slice(0,180),kind,start||null,end||null,JSON.stringify(payload));
+    }
+    function previewConflict(c,preview,t){
+      if(preview.mode==='library')return t?null:'Train no longer exists';
+      if(preview.mode==='calendar'){
+        if(!t)return 'Train no longer exists';
+        for(const day of calendarRange(preview.baseDate,preview.endDate)){
+          const conflict=calendarConflict(c,addDays(day,c.originDay||0));
+          if(conflict)return day+': '+conflict;
+        }
+        return null;
+      }
+      return importConflict(c,preview.baseDate,t);
+    }
     function importDate(candidate,baseDate,t){
       if(baseDate)return addDays(baseDate,candidate.originDay||0);
       return candidate.originDay?null:journeyDate(t);
@@ -2060,7 +2142,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/timetable/preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req),baseDate=String(input.eventDate||'').trim(),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
-      if(baseDate&&(!validDay(baseDate)||baseDate<istToday()))fail(400,'Choose an event date today or later (IST).');
+      const mode=input.mode==='library'?'library':input.mode==='calendar'?'calendar':'legacy';
+      const endDate=String(input.endDate||baseDate).trim();
+      if(mode==='calendar')calendarRange(baseDate,endDate);
+      else if(baseDate&&(!validDay(baseDate)||baseDate<istToday()))fail(400,'Choose an event date today or later (IST).');
       if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a valid .xlsx or .pdf file up to 2 MB.');
       const bytes=Buffer.from(encoded,'base64');
       if(!bytes.length||bytes.length>2*1024*1024)fail(400,'Maximum upload size is 2 MB.');
@@ -2074,16 +2159,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(after.revision!==current.revision||after.trains.some(t=>signatures[t.id]!==trainSignature(t)))fail(409,'Train details changed during upload. Parse the timetable again.');
       const candidates=parsed.candidates.map(c=>{
         const t=train(c.trainId);
-        return {...c,date:importDate(c,baseDate,t),blocked:importConflict(c,baseDate,t)};
+        return {...c,date:importDate(c,baseDate,t),blocked:previewConflict(c,{mode,baseDate,endDate},t)};
       });
       const token=crypto.randomBytes(24).toString('hex'),owner=String(admin.user.id);
       db.exec('BEGIN IMMEDIATE');
       try{
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
-        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,revision:current.revision,signatures,candidates}));
+        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates}));
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,token,candidates,warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
+      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
     }
     if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -2124,7 +2209,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           if(result.matched)matched++;
           if(result.delta){changed++;changes.push({trainId:original.trainId,oldHalt:minutes-result.delta,newHalt:minutes,delta:result.delta});}
           const c=result.candidate,t=current.trains.find(t=>String(t.id)===c.trainId);
-          return {...c,date:importDate(c,preview.baseDate,t),blocked:importConflict(c,preview.baseDate,t)};
+          return {...c,date:importDate(c,preview.baseDate,t),blocked:previewConflict(c,preview,t)};
         });
         if(!matched)fail(400,'No passenger halts at '+station.name+' in this timetable. Passing trains and terminal stations are not changed.');
         if(!changed)fail(400,'All matching halts already have this duration.');
@@ -2133,7 +2218,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
         db.exec('COMMIT');
-        return send(res,200,{ok:true,token,candidates,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
@@ -2152,8 +2237,19 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         for(const c of choices){
           const t=current.trains.find(x=>x.id===c.trainId);
           if(!t||preview.signatures[t.id]!==trainSignature(t))fail(409,'Train '+c.trainId+' changed after preview. Upload again.');
-          const conflict=importConflict(c,preview.baseDate,t);
+          const conflict=previewConflict(c,preview,t);
           if(conflict)fail(409,'Train '+c.trainId+': '+conflict+'. No schedules changed.');
+        }
+        const historyId=crypto.randomBytes(16).toString('hex');
+        if(preview.mode==='calendar'||preview.mode==='library'){
+          const snapshots=choices.map(calendarSnapshot);
+          let services=0;
+          if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId);
+          recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services});
+          if(preview.mode==='calendar')db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);
+          db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
+          audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services');
+          db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,revision:getCatalog().revision});
         }
         const selected=new Map(choices.map(c=>[c.trainId,c]));
         const next={...current,trains:current.trains.map(t=>{
@@ -2169,8 +2265,37 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           db.prepare('INSERT INTO swift_train_stops(train_id,stops_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET stops_json=excluded.stops_json').run(c.trainId,JSON.stringify(stops));
         }
         db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
+        recordTimetable(admin,historyId,preview.name||'Timetable / halt adjustment','legacy',preview.baseDate,preview.baseDate,{candidates:choices.map(calendarSnapshot),services:choices.length});
         audit(admin,'Imported timetable • '+choices.length+' trains updated • '+choices.map(c=>c.trainId).join(', ').slice(0,240));
         db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,revision:getCatalog().revision});
+      }catch(error){db.exec('ROLLBACK');throw error;}
+    }
+    if(p==='/api/admin/timetable/history'&&req.method==='GET'){
+      await auth(req,true);
+      const rows=db.prepare('SELECT id,created_at,owner,name,kind,start_date,end_date,body FROM swift_timetable_history_v1 ORDER BY created_at DESC LIMIT 200').all();
+      return send(res,200,{history:rows.map(x=>{
+        const data=JSON.parse(x.body);
+        return {id:x.id,createdAt:x.created_at,owner:x.owner,name:x.name,kind:x.kind,startDate:x.start_date,endDate:x.end_date,trainCount:data.candidates?.length||0,services:data.services||0,profileIds:data.profileIds||[],activeDays:db.prepare('SELECT COUNT(DISTINCT journey_date) AS n FROM swift_timetable_calendar_v1 WHERE profile_id=? AND journey_date>=?').get(x.id,istToday()).n};
+      })});
+    }
+    if(p==='/api/admin/timetable/rotation'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),ids=Array.isArray(input.profileIds)?input.profileIds.map(String):[];
+      if(ids.length!==2||ids[0]===ids[1]||ids.some(id=>!/^[a-f0-9]{32}$/.test(id)))fail(400,'Choose two different saved timetable profiles.');
+      const days=calendarRange(String(input.startDate||''),String(input.endDate||''));
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const rows=ids.map(id=>db.prepare("SELECT id,name,body FROM swift_timetable_history_v1 WHERE id=? AND kind IN ('saved','calendar','legacy')").get(id));
+        if(rows.some(x=>!x))fail(404,'A saved timetable no longer exists.');
+        const profiles=rows.map(x=>JSON.parse(x.body).candidates||[]);
+        const keys=profile=>profile.map(c=>c.trainId+'|'+(c.originDay||0)).sort().join(',');
+        if(!profiles[0].length||keys(profiles[0])!==keys(profiles[1]))fail(409,'Both schedules must cover the same train numbers and departure-day offsets. Import the missing trains first.');
+        const id=crypto.randomBytes(16).toString('hex');
+        const services=saveCalendarAssignments(days,i=>profiles[Math.floor(i/7)%2],id);
+        recordTimetable(admin,id,rows[0].name+' / '+rows[1].name,'rotation',days[0],days.at(-1),{profileIds:ids,services,blockDays:7});
+        db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1').run();
+        audit(admin,'Weekly timetable rotation '+days[0]+' to '+days.at(-1)+' • '+services+' dated services');
+        db.exec('COMMIT');return send(res,200,{ok:true,services,days:days.length,id});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/train-dates'&&req.method==='GET'){await auth(req,true);return send(res,200,{dates:Object.fromEntries(db.prepare('SELECT train_id,journey_date FROM swift_train_schedules').all().map(r=>[r.train_id,r.journey_date]))});}
@@ -2253,6 +2378,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const saved=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?')
           .run(JSON.stringify(next),current.revision);
         if(saved.changes!==1)fail(409,'Catalog changed. Refresh the train list before deleting.');
+        db.prepare('DELETE FROM swift_timetable_calendar_v1 WHERE train_id=?').run(id);
         for(const table of [
           'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
           'swift_train_stops','swift_train_queues','swift_coaches',
@@ -2352,6 +2478,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         // Train renumbering moves only its own linked records. PNR, seats and
         // booking statuses are preserved; the complete change is atomic.
         if(old && orig!==merged.id){
+          if(db.prepare('SELECT 1 FROM swift_timetable_calendar_v1 WHERE train_id=? LIMIT 1').get(orig))fail(409,'Train has dated timetable entries. Keep its existing train number.');
           const linked=[
             'swift_train_limits','swift_train_schedules','swift_train_coach_plans',
             'swift_train_stops','swift_train_queues','swift_coaches',
@@ -2392,11 +2519,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(['Cancelled','Rejected'].includes(ticket.status))fail(409,'This ticket is already closed.');
       db.exec('BEGIN IMMEDIATE');
       try{
-        const bookedTrain=train(ticket.trainId);
+        const bookedTrain=train(ticket.trainId,ticket.date);
         if(bookedTrain&&admittedCount(bookedTrain,ticket.date)>=admissionCap(bookedTrain))sealJourney(bookedTrain,ticket.date,'CAPACITY_REACHED');
         ticket.status='Cancelled';ticket.reason='Cancelled by passenger';
         ticket.cancelledAt=new Date().toISOString();update(ticket);
-        promoteQueues(train(ticket.trainId),ticket.date);
+        promoteQueues(train(ticket.trainId,ticket.date),ticket.date);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
       audit(member,`Cancelled ticket ${ticket.pnr}`);
@@ -2405,14 +2532,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/reservation-queue'&&req.method==='GET'){
       await auth(req,true);
       const items=db.prepare("SELECT body FROM bookings WHERE status IN ('RAC','Waitlisted') ORDER BY rowid ASC").all().map(r=>JSON.parse(r.body));
-      return send(res,200,items.map(b=>({...b,displayStatus:queueLabel(b,train(b.trainId))})));
+      return send(res,200,items.map(b=>({...b,displayStatus:queueLabel(b,train(b.trainId,b.date))})));
     }
     if(p==='/api/admin/process-queue'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
       const requests=db.prepare("SELECT body FROM bookings WHERE status IN ('RAC','Waitlisted') ORDER BY rowid ASC").all().map(r=>JSON.parse(r.body));
       const groups=new Map(requests.map(b=>[`${b.trainId}|${b.date}`,{trainId:b.trainId,date:b.date}]));
       db.exec('BEGIN IMMEDIATE');let changed=0;
-      try {for(const group of groups.values())changed+=promoteQueues(train(group.trainId),group.date).promoted;db.exec('COMMIT');}
+      try {for(const group of groups.values())changed+=promoteQueues(train(group.trainId,group.date),group.date).promoted;db.exec('COMMIT');}
       catch(e){db.exec('ROLLBACK');throw e;}
       audit(admin,`Processed reservation queue (${changed} upgrades)`);
       return send(res,200,{ok:true,upgraded:changed});
@@ -2429,7 +2556,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!ticket.vikalpOpted)fail(409,'This passenger did not opt into VIKALP at booking.');
       if(!['Pending','RAC','Waitlisted'].includes(ticket.status))
         fail(409,'VIKALP is only available for pending, RAC or waitlisted bookings.');
-      const originalTrain=train(ticket.trainId);
+      const originalTrain=train(ticket.trainId,ticket.date);
       const canStaffAllotOriginal=!!originalTrain && !!choose(ticket);
       return send(res,200,{ok:true,pnr,trainId:ticket.trainId,status:ticket.status,canConfirmOriginal:originalCanConfirm(ticket),canStaffAllotOriginal,
         from:ticket.from,to:ticket.to,date:ticket.date,className:ticket.coach,alternatives:vikalpChoices(ticket)});
@@ -2449,7 +2576,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           fail(409,'VIKALP requires passenger opt-in and an unconfirmed booking.');
         if(input.expectedTrainId!==old.trainId || input.expectedStatus!==old.status)
           fail(409,'Booking was updated by another admin. Refresh VIKALP options.');
-        const source=train(old.trainId),target=train(requestedTrainId);
+        const source=train(old.trainId,old.date),target=train(requestedTrainId,old.date);
         if(!source||!target||source.id===target.id)
           fail(409,'Selected alternate train is not available.');
         // When the original train has space, standard confirmation takes priority.
@@ -2499,7 +2626,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return send(res,200,{ok:true,booking:result});
     }
     if(p==='/api/admin/seat-map'&&req.method==='GET'){
-      await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId);if(!t)fail(409,'Train no longer exists.');
+      await auth(req,true);const pnr=url.searchParams.get('pnr');if(!PNR.test(pnr||''))fail(400,'Invalid PNR.');const b=getTicket(pnr);if(!b)fail(404,'Ticket not found.');const t=train(b.trainId,b.date);if(!t)fail(409,'Train no longer exists.');
       const used=occupied(t,b.date,b.coach,b.from,b.to),coaches=classCoaches(t,b.coach).map(c=>({id:c.id,number:c.number,capacity:c.seats,seats:Array.from({length:c.seats},(_,i)=>({number:i+1,taken:!!used.get(c.id)?.has(i+1),...seatPosition(c,i+1)}))}));
       const physicallyOpen=coaches.reduce((n,coach)=>n+coach.seats.filter(seat=>!seat.taken).length,0);
       const confirmedUsed=count(t.id,b.date,['Confirmed']); // informational only, not a staff seat-allotment cap
@@ -2519,7 +2646,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!['Pending','RAC','Waitlisted'].includes(b.status))
           fail(409,'Only pending, RAC or waiting-list requests can receive a seat.');
         if(action[2]==='confirm'){
-          const t=train(b.trainId);
+          const t=train(b.trainId,b.date);
           const wasQueued=['RAC','Waitlisted'].includes(b.status);
           const coachId=String(data.coachId||`${TYPES[b.coach]?.prefix||'S'}${data.coachNumber||1}`);
           // Reuse the same atomic seat/route-cap checks as ordinary confirmations.
@@ -2534,7 +2661,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }else{
           if(b.status!=='Pending')fail(409,'Only pending requests can be rejected here.');
           b.status='Rejected';b.seat=0;b.reason=String(data.reason||'Rejected by staff').slice(0,160);
-          update(b);promoteQueues(train(b.trainId),b.date);
+          update(b);promoteQueues(train(b.trainId,b.date),b.date);
         }
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
@@ -2543,7 +2670,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/auto-confirm'&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req);if(data.confirm!=='AUTO CONFIRM PENDING')fail(400,'Type AUTO CONFIRM PENDING.');
       const rows=db.prepare("SELECT body FROM bookings WHERE status='Pending' ORDER BY rowid ASC").all();const confirmed=[],skipped=[];
-      db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);const t=train(b.trainId);if(!t||count(t.id,b.date,['Confirmed'])>=limit(t.id)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
+      db.exec('BEGIN IMMEDIATE');try{for(const row of rows){const b=JSON.parse(row.body);const t=train(b.trainId,b.date);if(!t||count(t.id,b.date,['Confirmed'])>=limit(t.id)){skipped.push(b.pnr);continue;}const chosen=choose(b);if(!chosen){skipped.push(b.pnr);continue;}assign(b,chosen.coachId,chosen.seat);confirmed.push(b);}db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
       audit(s,`Auto-confirmed ${confirmed.length}`);return send(res,200,{confirmed:confirmed.length,skipped:skipped.length,skippedPnrs:skipped});
     }
     // Admin-only booking archive. These routes intentionally run before the
@@ -2608,7 +2735,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(removed!==1)fail(409,'Booking changed. No booking was deleted.');
         previousStatus=booking.status;
         // Keep the normal seat release and RAC/WL numbering rules.
-        const currentTrain=train(booking.trainId);
+        const currentTrain=train(booking.trainId,booking.date);
         if(booking.status==='Confirmed')promoteQueues(currentTrain,booking.date);
         else if(['RAC','Waitlisted'].includes(booking.status))renumberQueues(currentTrain,booking.date);
         audit(admin,'ADMIN DELETE SINGLE BOOKING: '+pnr+' ('+previousStatus+') | Reason: '+reason);
@@ -2729,6 +2856,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1')
           .run(JSON.stringify({...current,[kind]:[]}));
         if(kind==='trains'){
+          db.prepare('DELETE FROM swift_timetable_calendar_v1').run();
           db.prepare('DELETE FROM swift_train_limits').run();
           db.prepare('DELETE FROM swift_train_coach_plans').run();db.prepare('DELETE FROM swift_train_stops').run();db.prepare('DELETE FROM swift_train_queues').run();db.prepare('DELETE FROM swift_train_schedules').run();
           db.prepare('DELETE FROM swift_coaches').run();
@@ -2752,7 +2880,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const pdfMatch=p.match(/^\/api\/bookings\/(SR[A-F0-9]{8})\/pdf$/);
     if(pdfMatch&&req.method==='GET'){const s=await auth(req),b=getTicket(pdfMatch[1]);if(!b||b.userId!==s.user.id)fail(404,'Ticket not found.');if(!['Confirmed','Rejected'].includes(b.status))fail(403,'PDF is available for confirmed or rejected bookings only.');if(b.status==='Rejected')await rejectedPdf(res,b);else await pdf(res,b);return true;}
     const updateMatch=p.match(/^\/api\/admin\/ticket-update\/(SR[A-F0-9]{8})$/);
-    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);}
+    if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId,b.date),b.date);audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);}
     return false;
   }
   // Register ONLY /myticket in each scope; never bulk-replace other commands.
