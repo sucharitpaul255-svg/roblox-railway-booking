@@ -423,7 +423,7 @@
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
-    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['auto-confirm','Emergency Auto Confirm'],
+    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['halt-time','Edit Halt Time'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
   function nav() {
@@ -465,6 +465,7 @@
         case 'booking-status': return await bookingStatus(request);
         case 'automation': return await chartAutomation(request);
         case 'timetable': return await timetableImport(request);
+        case 'halt-time': return await haltTimeEditor(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
       }
@@ -1960,6 +1961,81 @@
       out.append(card);
     }
   }
+  function makeHaltEditor(title,task){
+    const box=el('div',undefined,'sr-card');
+    box.append(el('h3',title),el('p','Select any station in the live catalog. Only actual intermediate passenger halts change; passing trains, origin and destination stay unchanged. Later arrivals and departures move by the difference.','sr-note'));
+    const options=[{value:'',label:'Choose station'},...(catalog.stations||[]).map(s=>({value:s.code,label:(s.fullName||s.name)+' ('+s.code+')'}))];
+    const station=selectField('Station',options,'');
+    const duration=field('New halt duration (minutes)','5','number');
+    duration.input.min='0';duration.input.max='120';duration.input.step='1';
+    const feedback=el('div');
+    const edit=btn('Recalculate & preview',async()=>{
+      const raw=duration.input.value,minutes=Number(raw);
+      if(!station.input.value||raw.trim()===''||!Number.isInteger(minutes)||minutes<0||minutes>120){feedback.replaceChildren(el('p','Select a station and enter 0–120 whole minutes.','sr-error'));return;}
+      edit.disabled=true;station.input.disabled=true;duration.input.disabled=true;
+      feedback.replaceChildren(el('p','Recalculating station and downstream timings…','sr-note'));
+      try{await task(station.input.value,minutes);if(feedback.isConnected)feedback.replaceChildren();}
+      catch(e){feedback.replaceChildren(el('p',e.message||'Halt adjustment failed.','sr-error'));}
+      finally{edit.disabled=false;station.input.disabled=false;duration.input.disabled=false;}
+    },'primary');
+    edit.dataset.haltEdit='1';station.input.dataset.haltEdit='1';duration.input.dataset.haltEdit='1';
+    box.append(grid(station.wrapper,duration.wrapper),edit,feedback);
+    return box;
+  }
+  function renderTimetablePreview(resultArea,preview,request,allowEdits=false,priorChoices=new Map(),scanButton=null){
+        resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' import notes • preview expires after 15 minutes.','sr-note'));
+        if(preview.warnings.length){
+          const warnings=el('details');warnings.append(el('summary','Review '+preview.warningCount+' original import notes / skipped rows'));
+          for(const w of preview.warnings)warnings.append(el('p',w,'sr-note'));
+          resultArea.append(warnings);
+        }
+        if(preview.changed)resultArea.append(el('p',preview.station+' • '+preview.minutes+' min halt • '+preview.changed+' journeys adjusted. All later timings recalculated.','sr-good'));
+        const groups=new Map(),selectors=[];
+        for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
+        for(const [id,choices] of groups){
+          const card=el('div',undefined,'sr-card');card.append(el('strong',id+' • '+choices[0].trainName));
+          const safe=choices.filter(c=>!c.blocked);
+          const options=[{value:'',label:'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
+          const pick=selectField(choices.length>1?'Choose one run explicitly':'Detected journey',options,priorChoices.has(id)?(safe.some(c=>c.candidateId===priorChoices.get(id))?priorChoices.get(id):''):(choices.length===1&&safe.length===1?safe[0].candidateId:''));
+          selectors.push({id,input:pick.input});
+          card.append(pick.wrapper);
+          for(const c of choices){
+            card.append(el('p',(c.trip?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
+            card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
+            if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
+            if(c.blocked)card.append(el('p','Protected: '+c.blocked,'sr-error'));
+          }
+          resultArea.append(card);
+        }
+        const apply=btn('Apply selected timetable atomically',async()=>{
+          const ids=selectors.map(x=>x.input.value).filter(Boolean);
+          if(!ids.length)throw Error('Select at least one valid journey.');
+          if(!confirm('Apply '+ids.length+' selected train schedules? Existing bookings and coach configurations will be protected.'))return;
+          apply.disabled=true;
+          if(scanButton)scanButton.disabled=true;
+          const editControls=[...resultArea.querySelectorAll('[data-halt-edit]')];editControls.forEach(x=>x.disabled=true);
+          try{
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
+            await refreshCatalog();
+            if(request!==version)return;
+            resultArea.replaceChildren(el('p',r.updated+' train timetables successfully updated.','sr-good'),btn('Manage trains',()=>changeTab('trains')));
+          }finally{apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
+        },'primary');
+        if(groups.size)resultArea.append(apply);
+        if(allowEdits&&groups.size){
+          const editor=makeHaltEditor('Edit halt time in this preview',async(code,minutes)=>{
+            apply.disabled=true;scanButton.disabled=true;
+            try{
+              const currentChoices=new Map(selectors.map(x=>[x.id,x.input.value]));
+              const updated=await api('/api/admin/timetable/halts','POST',{token:preview.token,stationCode:code,minutes});
+              if(request!==version)return;
+              updated.warnings=preview.warnings;updated.warningCount=preview.warningCount;
+              renderTimetablePreview(resultArea,updated,request,true,currentChoices,scanButton);
+            }finally{if(apply.isConnected)apply.disabled=false;scanButton.disabled=false;}
+          });
+          resultArea.insertBefore(editor,resultArea.children[1]||null);
+        }
+  }
   async function timetableImport(request){
     const out=page('Smart Timetable Import');
     out.append(el('p','Upload .xlsx or a text-based PDF (maximum 2 MB). The importer recognises train numbers, station columns, ARR/DEP/PASS cells, paired arrival/departure columns and midnight crossings. Passing stations are not passenger stops. No paid AI API is needed.','sr-note'));
@@ -1979,46 +2055,24 @@
         for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
         const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),eventDate:eventDate.input.value});
         if(request!==version)return;
-        resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' warnings • preview expires after 15 minutes.','sr-note'));
-        if(preview.warnings.length){
-          const warnings=el('details');warnings.append(el('summary','Review '+preview.warningCount+' skipped / ambiguous rows'));
-          for(const w of preview.warnings)warnings.append(el('p',w,'sr-note'));
-          resultArea.append(warnings);
-        }
-        const groups=new Map(),selectors=[];
-        for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
-        for(const [id,choices] of groups){
-          const card=el('div',undefined,'sr-card');card.append(el('strong',id+' • '+choices[0].trainName));
-          const safe=choices.filter(c=>!c.blocked);
-          const options=[{value:'',label:'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
-          const pick=selectField(choices.length>1?'Choose one run explicitly':'Detected journey',options,choices.length===1&&safe.length===1?safe[0].candidateId:'');
-          selectors.push(pick.input);
-          card.append(pick.wrapper);
-          for(const c of choices){
-            card.append(el('p',(c.trip?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
-            card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
-            if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
-            if(c.blocked)card.append(el('p','Protected: '+c.blocked,'sr-error'));
-          }
-          resultArea.append(card);
-        }
-        const apply=btn('Apply selected timetable atomically',async()=>{
-          const ids=selectors.map(x=>x.value).filter(Boolean);
-          if(!ids.length)throw Error('Select at least one valid journey.');
-          if(!confirm('Apply '+ids.length+' selected train schedules? Existing bookings and coach configurations will be protected.'))return;
-          apply.disabled=true;
-          try{
-            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
-            await refreshCatalog();
-            if(request!==version)return;
-            resultArea.replaceChildren(el('p',r.updated+' train timetables successfully updated.','sr-good'),btn('Manage trains',()=>changeTab('trains')));
-          }finally{apply.disabled=false;}
-        },'primary');
-        if(groups.size)resultArea.append(apply);
+        renderTimetablePreview(resultArea,preview,request,true,new Map(),scan);
       }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
       finally{scan.disabled=false;}
     },'primary');
     panel.append(scan);out.append(panel,resultArea);
+  }
+  async function haltTimeEditor(request){
+    const out=page('Edit Halt Time');
+    out.append(el('p','Adjust a station across saved upcoming schedules without changing the Excel file. Review and apply the affected trains. Existing active bookings and final charts are protected.','sr-note'));
+    const resultArea=el('div');
+    const editor=makeHaltEditor('Station-wide halt adjustment',async(code,minutes)=>{
+      // Discard old UI before a new preview token invalidates it.
+      resultArea.replaceChildren();
+      const preview=await api('/api/admin/timetable/halts','POST',{stationCode:code,minutes});
+      if(request!==version)return;
+      renderTimetablePreview(resultArea,preview,request,false,new Map(),editor.querySelector('button'));
+    });
+    out.append(editor,resultArea);
   }
   function autoConfirm() {
     const out=page('Emergency Auto Confirm');
