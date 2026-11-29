@@ -2246,6 +2246,8 @@
     test.addEventListener('click',async()=>{
       test.disabled=true;result.textContent='Sending a private test message…';
       try{
+        session=await api('/api/me');
+        if(!session.user||!session.csrf)throw Error('Sign in with Discord again to verify notifications.');
         const response=await api('/api/me/dm-test','POST',{});
         result.textContent=(response.ok?'✅ ':'⚠️ ')+response.message;
       }catch(err){result.textContent='⚠️ '+(err.message||'Test unavailable. Try again later.');}
@@ -2290,7 +2292,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V19';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V21';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
