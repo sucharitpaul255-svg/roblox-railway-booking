@@ -675,14 +675,56 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     Object.assign(b,{coachId:coach.id,coachNumber:coach.number,seat:Number(seatNumber),berthType:pos.label,berthCode:pos.code,status:'Confirmed',confirmedAt:new Date().toISOString()});
     delete b.reason;update(b);
   }
+  // Swift Rail sparse-rake allocation: establish small groups before opening
+  // another coach, then spread those groups across the eligible class.
+  // Never change the admission cap, manual staff allocation or issued tickets.
   function choose(b){
     const t=train(b.trainId);if(!t)return null;
     const used=occupied(t,b.date,b.coach,b.from,b.to);
     const pref=String(b.preference||'').toLowerCase();
-    const candidates=[];
-    for(const coach of classCoaches(t,b.coach))for(let n=1;n<=coach.seats;n++)if(!used.get(coach.id)?.has(n))candidates.push({coachId:coach.id,seat:n,pos:seatPosition(coach,n)});
     const specific=pref.includes('side lower')?'Side lower':pref.includes('side upper')?'Side upper':pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':pref.includes('aisle')?'Aisle':'';
-    return (specific?candidates.find(x=>x.pos.label.startsWith(specific)):null)||candidates[0]||null;
+    const coaches=classCoaches(t,b.coach);
+    const seed=JSON.stringify([t.id,b.date,b.coach,b.pnr||'',b.from,b.to]);
+    // Stable pseudo-random ordering: repeated previews of the same ticket do
+    // not jump around, but trains/dates/PNRs do not all start in coach 1.
+    const rank=value=>{
+      let h=2166136261;
+      const key=seed+'|'+value;
+      for(let i=0;i<key.length;i++)h=Math.imul(h^key.charCodeAt(i),16777619);
+      h=Math.imul(h^(h>>>16),0x85ebca6b);
+      return (h^(h>>>13))>>>0;
+    };
+    const groups=coaches.map((coach,index)=>{
+      const taken=used.get(coach.id)||new Set();
+      const seats=[];
+      for(let n=1;n<=coach.seats;n++)if(!taken.has(n))
+        seats.push({coachId:coach.id,seat:n,pos:seatPosition(coach,n)});
+      return {coach,index,load:taken.size,seats};
+    });
+    // Preserve the existing preference-first policy; fall back only when
+    // no available seat of the requested berth type exists anywhere.
+    const matching=specific&&groups.some(g=>g.seats.some(x=>x.pos.label.startsWith(specific)));
+    const eligible=groups.map(g=>({...g,seats:matching?g.seats.filter(x=>x.pos.label.startsWith(specific)):g.seats})).filter(g=>g.seats.length);
+    if(!eligible.length)return null;
+    const occupiedGroups=groups.filter(g=>g.load>0);
+    const singles=eligible.filter(g=>g.load===1);
+    const empty=eligible.filter(g=>g.load===0);
+    let selected;
+    const randomCoach=(a,b)=>rank('coach:'+a.coach.id)-rank('coach:'+b.coach.id)||a.index-b.index;
+    if(singles.length){
+      // Pair isolated passengers before opening a new coach.
+      selected=singles.sort(randomCoach)[0];
+    }else if(empty.length){
+      // Spread groups by maximizing the gap to the nearest occupied coach.
+      const gap=g=>occupiedGroups.length?Math.min(...occupiedGroups.map(o=>Math.abs(o.index-g.index))):0;
+      selected=empty.sort((a,b)=>gap(b)-gap(a)||randomCoach(a,b))[0];
+    }else{
+      // Once eligible coaches are in use, keep the occupancy balanced.
+      selected=eligible.sort((a,b)=>a.load-b.load||randomCoach(a,b))[0];
+    }
+    // Randomize the physical berth, rather than always issuing low seat
+    // numbers. Occupied() already excludes conflicting journey segments.
+    return selected.seats.sort((a,b)=>rank('seat:'+a.coachId+':'+a.seat)-rank('seat:'+b.coachId+':'+b.seat)||a.seat-b.seat)[0];
   }
   // Check whether the admin could actually confirm the original ticket.
   // Pending reservations can consume a virtual booking cap; using available()
