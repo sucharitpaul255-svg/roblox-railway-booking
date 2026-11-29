@@ -574,6 +574,43 @@
     out.append(el('p','This control changes NEW booking admissions only. It does not delete, cancel, reject, or overwrite any existing ticket or VIKALP/seat assignment.','sr-note'));
   }
 
+  function bulkBookingLimitsPanel(){
+    const panel=el('div',undefined,'sr-card');
+    panel.hidden=true;
+    panel.append(el('h3','Bulk Edit Booking Limits'),el('p','Set the same maximum initial bookings per journey date for every existing train. Physical seats, coach plans, tickets and timetables are unchanged. Manual REGRET, already sealed journeys and final charts stay protected.','sr-note'));
+    const input=field('Maximum bookings per train','30','number');
+    input.input.min='1';input.input.max='10000';input.input.step='1';
+    const summary=el('p','','sr-note'),feedback=el('div');
+    const trains=catalog.trains||[],revision=catalog.revision,request=version;
+    const valid=()=>input.input.value.trim()!==''&&Number.isInteger(Number(input.input.value))&&Number(input.input.value)>=1&&Number(input.input.value)<=10000;
+    const save=btn('Apply to all trains',async()=>{
+      if(!valid())return;
+      const cap=Number(input.input.value);
+      if(!confirm('Set the maximum booking limit to '+cap+' for all '+trains.length+' trains? Existing tickets will not be changed.'))return;
+      save.disabled=true;input.input.disabled=true;cancel.disabled=true;toggle.disabled=true;
+      feedback.replaceChildren(el('p','Saving booking limits…','sr-note'));
+      try{
+        const result=await api('/api/admin/bulk-train-limits','PUT',{revision,maxBookings:cap});
+        await refreshCatalog();
+        if(request!==version||activeTab!=='trains')return;
+        collection('trains');
+        showMessage($('sr-content'),result.changed+' trains updated • '+result.unchanged+' already set • All '+result.total+' trains now have a configured limit of '+result.maxBookings+' bookings per date.',true);
+      }catch(e){feedback.replaceChildren(el('p',e.message||'Bulk update failed.','sr-error'));}
+      finally{input.input.disabled=false;cancel.disabled=false;toggle.disabled=false;render();}
+    },'primary');
+    const cancel=btn('Cancel',()=>{panel.hidden=true;feedback.replaceChildren();});
+    const toggle=btn('Bulk Edit Booking Limits',()=>{panel.hidden=!panel.hidden;if(!panel.hidden){render();input.input.focus();}},'primary');
+    function render(){
+      const cap=Number(input.input.value);
+      const changed=valid()?trains.filter(t=>Number(limits[t.id]??10)!==cap).length:0;
+      summary.textContent=valid()?trains.length+' trains • '+changed+' limits will change • '+(trains.length-changed)+' already set to '+cap:'Enter a whole number from 1 to 10,000.';
+      save.disabled=!valid()||!trains.length||!changed;
+    }
+    input.input.addEventListener('input',render);
+    panel.append(input.wrapper,summary,row(save,cancel),feedback);
+    render();
+    return {panel,toggle};
+  }
   function collection(kind) {
     const out = page(`Manage ${kind}`);
     const items = catalog[kind] || [];
@@ -589,7 +626,10 @@
         showMessage($('sr-content'), `All ${kind} removed successfully.`, true);
       }, 'danger')
     ));
-    if(kind==='trains')out.append(row(btn('Set all journey dates',()=>changeTab('automation'),'primary'),btn('Import Excel / PDF timetable',()=>changeTab('timetable'))));
+    if(kind==='trains'){
+      const bulk=bulkBookingLimitsPanel();
+      out.append(row(btn('Set all journey dates',()=>changeTab('automation'),'primary'),btn('Import Excel / PDF timetable',()=>changeTab('timetable')),bulk.toggle),bulk.panel);
+    }
     out.append(el('p',`${items.length} entries`,'sr-note'));
     items.forEach((item,index) => {
       const itemSignature=kind==='trains'?trainSignatures[item.id]:undefined;
