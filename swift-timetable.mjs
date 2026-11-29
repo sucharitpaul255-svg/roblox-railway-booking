@@ -68,7 +68,7 @@ function headerInfo(row,resolve){
   const trip=h.findIndex(tripHeader),route=h.findIndex(routeHeader);
   const columns=h.map((value,index)=>({index,col:stationColumn(value,resolve)})).filter(x=>x.col).map(x=>({index:x.index,...x.col}));
   const origin=h.findIndex(x=>/^(origin|from|source|start|startingstation|originstation|fromstation|boardingstation)$/.test(normalize(x)));
-  const dest=h.findIndex(x=>/^(dest|destination|to|terminal|end|terminus|destinationstation|tostation|endingstation)$/.test(normalize(x)));
+  const dest=h.findIndex(x=>/^(dest|dstn|dst|destination|to|terminal|end|terminus|destinationstation|tostation|endingstation)$/.test(normalize(x)));
   const departure=h.findIndex(x=>/^(dep|depart|departure|deptime|departuretime|origindeparture|starttime|scheduleddeparture)$/.test(normalize(x)));
   const arrival=h.findIndex(x=>/^(arr|arrival|arrtime|arrivaltime|destinationarrival|endtime|scheduledarrival)$/.test(normalize(x)));
   if([origin,dest,departure,arrival].every(i=>i>=0)){
@@ -171,6 +171,7 @@ function buildCandidate(train,events,route,trip,source,resolve){
   };
   const total=offset(terminal.arr);
   if(total<=0||total>=1440)throw Error('Journey must be shorter than 24 hours and arrive after departure');
+  if(total>720&&terminal.arr.day===null&&terminal.arr.minute<origin.dep.minute)throw Error('Arrival precedes departure; for an intentional overnight journey over 12 hours mark arrival (+1).');
   const stops=[],pass=[];
   for(const event of events.values()){
     if(event===origin||event===terminal)continue;
@@ -216,9 +217,24 @@ export function parseScheduleSheets(sheets,stations,trains){
     const minute=t.minute+delta,wrap=Math.floor(minute/1440),m=(minute%1440+1440)%1440;
     return {minute:m,day:t.day===null?null:t.day+wrap,clock:String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
   };
-  let rowsSeen=0;
-  const master=sheets.filter(s=>/master|all journeys|all runs|all trains|all dispatches/i.test(s.name));
-  const chosen=master.some(s=>s.rows.some(r=>headerInfo(r,resolve)))?master:sheets;
+  let rowsSeen=0,detectedRows=0;
+  const rejected=[];
+  // Split independent horizontally adjacent tables at repeated train headers.
+  // A vertical repeated header is still handled by the original row parser.
+  const chosen=[];
+  for(const sheet of sheets){
+    const bands=sheet.rows.map((row,i)=>({i,starts:row.flatMap((cell,j)=>trainHeader(cell)?[j]:[])})).filter(x=>x.starts.length>1);
+    if(!bands.length){chosen.push(sheet);continue;}
+    if(bands[0].i>0)chosen.push({name:sheet.name,rows:sheet.rows.slice(0,bands[0].i)});
+    for(let k=0;k<bands.length;k++){
+      const {i,starts}=bands[k],end=bands[k+1]?.i??sheet.rows.length;
+      for(let j=0;j<starts.length;j++){
+        const left=j===0?0:starts[j],right=starts[j+1];
+        const rows=sheet.rows.slice(i,end).map(r=>r.slice(left,right));
+        chosen.push({name:sheet.name+' table '+(j+1)+' (from row '+(i+1)+')',rows});
+      }
+    }
+  }
   for(const sheet of chosen){
     let info=null,groups=new Map(),invalidGroups=new Set();
     const flush=()=>{
@@ -237,8 +253,9 @@ export function parseScheduleSheets(sheets,stations,trains){
       if(!info)continue;
       const raw=text(row[info.train]),source=sheet.name+' row '+(ri+1);
       if(!raw||!/[a-z0-9]/i.test(raw)||!/[0-9]/.test(raw))continue;
+      detectedRows++;
       const train=findTrain(trains,raw);
-      if(!train){warnings.push(source+': unknown or ambiguous train number '+raw.slice(0,30));continue;}
+      if(!train){const reason='unknown or ambiguous train number '+raw.slice(0,30);warnings.push(source+': '+reason);rejected.push({trainId:raw,source,reason});continue;}
       try{
         const trip=info.trip<0?'':row[info.trip],route=info.route<0?'':row[info.route];
         if(info.kind==='compact'){
@@ -293,7 +310,7 @@ export function parseScheduleSheets(sheets,stations,trains){
             ingestCell(event,'arr',row[info.arr]);ingestCell(event,'dep',row[info.dep]);
           }catch(error){invalidGroups.add(key);groups.delete(key);throw error;}
         }
-      }catch(error){warnings.push(source+': '+error.message);}
+      }catch(error){warnings.push(source+' • '+raw+': '+error.message);rejected.push({trainId:raw,source,reason:error.message});}
     }
     flush();
   }
@@ -305,7 +322,7 @@ export function parseScheduleSheets(sheets,stations,trains){
   }
   if(candidates.length>300)throw Error('Maximum 300 detected journeys per upload');
   if(!candidates.length)warnings.unshift('No complete timetable found. Use a supported train/station table with explicit arrival and departure times.');
-  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length};
+  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length,detectedRows,rejected:rejected.slice(0,300)};
 }
 // Text-based PDF tables exported from a spreadsheet: infer column positions from
 // the visible header and append wrapped station cells to their preceding row.
