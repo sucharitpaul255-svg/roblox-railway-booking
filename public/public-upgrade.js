@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '19.0-public-regret-only-dark-form-contrast';
+  window.SWIFT_RAIL_UI_VERSION = '21.0-dm-verification-myticket';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2213,6 +2213,50 @@
 
   // This wizard supersedes the old app.js passenger form, even when the old
   // frontend is still cached. A real server-side captcha + demo token is used.
+  // Non-blocking guidance for successful reservations; never changes booking.
+  function appendDMNotice(ticket){
+    const container=$('modalContent');
+    if(!container||container.querySelector('[data-swift-dm-notice]'))return;
+    const panel=document.createElement('section');
+    panel.dataset.swiftDmNotice='1';
+    panel.style.cssText='margin-top:16px;padding:16px;border:1px solid #7395b8;border-radius:12px;background:#eaf3fd;color:#163653;line-height:1.55;';
+    const dark=document.documentElement.dataset.theme==='dark';
+    if(dark){panel.style.background='#1b3552';panel.style.color='#f3f8ff';}
+    const heading=document.createElement('h3');
+    heading.textContent='🔔 Stay connected with Swift Rail';
+    heading.style.cssText='color:inherit;margin:0 0 8px;font-size:16px;';
+    const text=document.createElement('p');
+    text.textContent='Keep Direct Messages enabled in the Swift Rail Discord server to receive live ticket status updates, PDF tickets and reminders 2 hours, 1 hour and 30 minutes before boarding. Your reservation is valid even if DMs are disabled.';
+    text.style.cssText='margin:0 0 10px;color:inherit;font-size:13px;';
+    const instructions=document.createElement('p');
+    instructions.textContent='In Discord: right-click the Swift Rail server → Privacy Settings → enable Direct Messages. Then test your connection below.';
+    instructions.style.cssText='margin:0 0 10px;color:inherit;font-size:13px;';
+    const actions=document.createElement('div');
+    actions.style.cssText='display:flex;gap:8px;flex-wrap:wrap;align-items:center;';
+    const discord=document.createElement('a');
+    discord.href='https://discord.com/channels/@me';discord.target='_blank';discord.rel='noopener noreferrer';
+    discord.className='secondary';discord.textContent='↗ Open Discord';
+    const test=document.createElement('button');test.type='button';test.className='primary';
+    test.textContent='✉ Verify DM Connectivity';
+    const result=document.createElement('p');result.setAttribute('role','status');result.setAttribute('aria-live','polite');
+    result.style.cssText='margin:10px 0 0;color:inherit;font-size:13px;font-weight:650;';
+    const backup=document.createElement('p');
+    backup.textContent='💬 No DM? Use /myticket in the Swift Rail Discord server or bot DM, or open My Tickets on this website for your latest status.';
+    backup.style.cssText='margin:10px 0 0;color:inherit;font-size:12px;';
+    test.addEventListener('click',async()=>{
+      test.disabled=true;result.textContent='Sending a private test message…';
+      try{
+        session=await api('/api/me');
+        if(!session.user||!session.csrf)throw Error('Sign in with Discord again to verify notifications.');
+        const response=await api('/api/me/dm-test','POST',{});
+        result.textContent=(response.ok?'✅ ':'⚠️ ')+response.message;
+      }catch(err){result.textContent='⚠️ '+(err.message||'Test unavailable. Try again later.');}
+      finally{test.disabled=false;}
+    });
+    actions.append(discord,test);panel.append(heading,text,instructions,actions,result,backup);
+    container.append(panel);
+  }
+
   async function bookingWizard(train) {
     const user = await fetch('/api/me',{credentials:'same-origin',cache:'no-store'}).then(r=>r.json());
     if(!user.user){ window.location.href='/auth/discord'; return; }
@@ -2248,7 +2292,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V19';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V21';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2472,6 +2516,7 @@
           }else{
             writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
           }
+          try{appendDMNotice(ticket);}catch(err){console.warn('Optional DM guidance:',err.message);}
         }catch(err){
           if(/captcha/i.test(err.message)){await captchaStep(true);message(err);}
           else message(err);
