@@ -2,6 +2,7 @@
 // Swift Rail — coach-aware ticket backend. Complete replacement.
 import crypto from 'node:crypto';
 import {deflateRawSync} from 'node:zlib';
+import {PassThrough} from 'node:stream';
 
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
@@ -632,9 +633,166 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const groups=db.prepare("SELECT DISTINCT train_id,date FROM bookings WHERE status IN ('RAC','Waitlisted')").all();
     for(const g of groups)renumberQueues(train(g.train_id),g.date);
   } catch(error) { console.warn('Swift Rail queue numbering migration skipped:',error.message); }
-  // DM delivery deliberately disabled by the owner. Old server code may still
-  // call upgrade.notify() for cancellations; keep the method as a no-op.
-  async function notify(_ticket, _event) { return false; }
+  // V20: private Discord notifications; no network I/O in booking transactions.
+  // Legacy calls are retained for compatibility. SQL triggers capture every
+  // committed reservation change, including queue promotions and VIKALP.
+  async function notify(_ticket,_event){return false;}
+  const dmEnabled=()=>!!env.DISCORD_BOT_TOKEN&&String(env.SWIFT_DM_ENABLED??'1')!=='0';
+  const dmActive=new Set(['Pending','Confirmed','RAC','Waitlisted']);
+  let dmBusy=false,dmCooldown=0;
+  function dmSetup(){
+    db.exec([
+      "CREATE TABLE IF NOT EXISTS swift_dm_outbox_v20(pnr TEXT PRIMARY KEY,user_id TEXT NOT NULL,previous_status TEXT,previous_queue INTEGER,nonce TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_try INTEGER NOT NULL DEFAULT 0);",
+      "CREATE TABLE IF NOT EXISTS swift_dm_reminders_v20(pnr TEXT NOT NULL,departure INTEGER NOT NULL,minutes INTEGER NOT NULL,nonce TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_try INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(pnr,departure,minutes));",
+      "CREATE TRIGGER IF NOT EXISTS swift_dm_insert_v20 AFTER INSERT ON bookings BEGIN INSERT INTO swift_dm_outbox_v20(pnr,user_id,nonce) VALUES(NEW.pnr,NEW.user_id,lower(hex(randomblob(10)))) ON CONFLICT(pnr) DO UPDATE SET user_id=excluded.user_id,previous_status=NULL,previous_queue=NULL,nonce=excluded.nonce,attempts=0,next_try=0; END;",
+      "CREATE TRIGGER IF NOT EXISTS swift_dm_update_v20 AFTER UPDATE ON bookings WHEN OLD.status IS NOT NEW.status OR OLD.train_id IS NOT NEW.train_id OR OLD.seat IS NOT NEW.seat OR OLD.coach IS NOT NEW.coach OR OLD.date IS NOT NEW.date OR (json_valid(OLD.body) AND json_valid(NEW.body) AND (json_extract(OLD.body,'$.queueNumber') IS NOT json_extract(NEW.body,'$.queueNumber') OR json_extract(OLD.body,'$.coachId') IS NOT json_extract(NEW.body,'$.coachId') OR json_extract(OLD.body,'$.boardingAt') IS NOT json_extract(NEW.body,'$.boardingAt') OR json_extract(OLD.body,'$.reason') IS NOT json_extract(NEW.body,'$.reason') OR json_extract(OLD.body,'$.vikalpTransferredAt') IS NOT json_extract(NEW.body,'$.vikalpTransferredAt'))) BEGIN INSERT INTO swift_dm_outbox_v20(pnr,user_id,previous_status,previous_queue,nonce) VALUES(NEW.pnr,NEW.user_id,OLD.status,CASE WHEN json_valid(OLD.body) THEN json_extract(OLD.body,'$.queueNumber') ELSE NULL END,lower(hex(randomblob(10)))) ON CONFLICT(pnr) DO UPDATE SET user_id=excluded.user_id,previous_status=swift_dm_outbox_v20.previous_status,previous_queue=swift_dm_outbox_v20.previous_queue,nonce=excluded.nonce,attempts=0,next_try=0; END;",
+      "CREATE TRIGGER IF NOT EXISTS swift_dm_delete_v20 AFTER DELETE ON bookings BEGIN DELETE FROM swift_dm_outbox_v20 WHERE pnr=OLD.pnr; DELETE FROM swift_dm_reminders_v20 WHERE pnr=OLD.pnr; END;"
+    ].join('\n'));
+  }
+  const dmSafe=v=>String(v??'—').replace(/[\x00-\x1f\x7f]/g,' ').replace(/([\\*_~|\x60<>\[\]])/g,'\\$1').slice(0,140)||'—';
+  const dmStatus=(status,n)=>status==='RAC'?'RAC '+(n||1):status==='Waitlisted'?'WL '+(n||1):String(status||'Unknown').toUpperCase();
+  function dmSchedule(b){
+    const t=train(b.trainId);
+    if(!t||!t.active||journeyDate(t)!==b.date||!validDay(b.date)||!clock(t.departure))return null;
+    const leg=routeLeg(t,b.boardingAt||b.from,b.to),booked=routeLeg(t,b.from,b.to);
+    if(!leg||!booked||leg.start<booked.start)return null;
+    const base=Date.parse(b.date+'T'+t.departure+':00+05:30'),pts=routePoints(t);
+    const departure=base+Number(pts[leg.start].offsetDeparture)*60000,arrival=base+Number(pts[leg.end].offsetArrival)*60000;
+    return Number.isFinite(departure)&&Number.isFinite(arrival)?{departure,arrival}:null;
+  }
+  function dmDate(ms){
+    return new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(ms))+' IST';
+  }
+  function dmEmbed(b,event,hasPDF,scheduled){
+    const confirmed=b.status==='Confirmed',dp=b.quota==='DP',cancelled=['Cancelled','Rejected'].includes(b.status);
+    const reminder=event.minutes!=null,transfer=!reminder&&confirmed&&!!b.vikalpTransferredAt&&event.previous_status!=='Confirmed';
+    const titles={Pending:'📩 RESERVATION REQUEST RECEIVED',Confirmed:dp?'🎖️ DUTY PASS TICKET CONFIRMED':'✅ YOUR TICKET IS CONFIRMED',RAC:'🟠 RAC RESERVATION UPDATE',Waitlisted:'🟡 WAITING LIST UPDATE',Cancelled:'❌ RESERVATION CANCELLED',Rejected:'❌ RESERVATION REJECTED'};
+    const timeLabel=event.minutes===120?'2 HOURS':event.minutes===60?'1 HOUR':'30 MINUTES';
+    const colour=cancelled?0xe15b59:reminder?0x4e9de5:transfer||confirmed&&dp?0xa786e8:confirmed?0x35b978:b.status==='RAC'?0xe89a36:b.status==='Waitlisted'?0xd8b43f:0x438fe1;
+    const title=reminder?'⏰ JOURNEY REMINDER • '+timeLabel:transfer?'🔄 VIKALP TRANSFER CONFIRMED':titles[b.status]||'🎫 TICKET STATUS UPDATED';
+    const intro=reminder?'Your scheduled boarding time is approaching.':cancelled?'Your reservation is no longer valid for travel.':transfer?'Your reservation has been transferred to an alternate service.':confirmed?'Your coach and berth have been allotted successfully.':b.status==='Pending'?'Your request is awaiting staff approval.':'Your current reservation status is shown below. A confirmed berth is not guaranteed.';
+    const section=(name,lines)=>({name,value:lines.filter(Boolean).join('\n').slice(0,1024)||'—',inline:false});
+    const line=(label,v)=>'**'+label+':** '+dmSafe(v);
+    const fields=[
+      section('👤 PASSENGER INFORMATION',[line('Passenger name',b.passenger),line('Roblox username',b.robloxUsername),line('Discord username',b.discordUsername)]),
+      section('🎟️ RESERVATION INFORMATION',[line('PNR',b.pnr),line('Status',dmStatus(b.status,b.queueNumber)),event.previous_status?line('Previous status',dmStatus(event.previous_status,event.previous_queue)):null,line('Quota',dp?'Duty Pass (DP)':b.quota==='TQ'?'Tatkal (legacy)':'General (GN)'),line('Train',b.trainId+' • '+b.trainName),transfer?line('Original train',b.vikalpOriginalTrainId||b.vikalpOriginalTrainName):null]),
+      section('🚉 JOURNEY & BOARDING',[line('Journey date',b.date),line('Booked from',b.from),line('Boarding at',b.boardingAt||b.from),line('Destination',b.to),line('Boarding departure',scheduled?dmDate(scheduled.departure):(b.boardingDeparture||b.departure||'—')+' IST'),line('Scheduled arrival',scheduled?dmDate(scheduled.arrival):'See ticket schedule')]),
+      section('💺 COACH & BERTH',[line('Travel class',b.coach),line('Coach',confirmed?b.coachId||b.coachNumber:'Not allotted'),line('Seat',confirmed?b.seat:'Not allotted'),line('Berth type',confirmed?b.berthType:'Awaiting confirmation'),line('Berth preference',b.preference),line('Meal preference',b.foodPreference),line('VIKALP',b.vikalpOpted?'Opted in':'Not opted in')]),
+      section('💳 VIRTUAL PAYMENT',[line('Total fare','₹0.00'),'*No real payment is required.*'])
+    ];
+    if(cancelled&&b.reason)fields.push(section('📋 BOOKING DECISION',[line('Reason',b.reason)]));
+    if(confirmed)fields.push(section('📄 YOUR E-TICKET',[hasPDF?'*Your latest Swift Rail PDF ticket is attached below.*':'*Attachment unavailable. Sign in to My Tickets to download your latest PDF.*','[Open Swift Rail]('+publicBase+')','*Keep your ticket private. Older attachments may become invalid after a status change.*']));
+    if(reminder&&!confirmed)fields.push(section('⚠️ IMPORTANT',['*Your berth is not confirmed. Check your latest status before travelling.*']));
+    return {title,description:'*Dear* **'+dmSafe(b.passenger)+'**,\n\n'+intro,color:colour,fields,footer:{text:'Swift Rail • '+(dp?'Staff Travel Services':'Reservation Services')+' • Roblox virtual journeys only'},timestamp:new Date().toISOString()};
+  }
+  async function dmPDF(b){
+    const stream=new PassThrough(),chunks=[];let bytes=0;
+    stream.writeHead=()=>stream;
+    const result=new Promise((resolve,reject)=>{
+      stream.on('data',chunk=>{bytes+=chunk.length;if(bytes>8*1024*1024)stream.destroy(Error('PDF exceeds attachment limit'));else chunks.push(chunk);});
+      stream.once('end',()=>resolve(Buffer.concat(chunks)));stream.once('error',reject);
+    });
+    const [,file]=await Promise.all([Promise.resolve().then(()=>pdf(stream,b)).catch(e=>{stream.destroy(e);throw e;}),result]);
+    if(file.subarray(0,5).toString()!=='%PDF-')throw Error('Invalid PDF output');
+    return file;
+  }
+  async function dmRequest(route,options){
+    const res=await fetch(API+route,{...options,headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN,...options.headers},signal:AbortSignal.timeout(12000)});
+    const payload=await res.json().catch(()=>({}));
+    if(!res.ok){
+      const retry=res.status===429?Math.max(1000,Math.ceil(Number(payload.retry_after||res.headers.get('retry-after')||1)*1000)):0;
+      if(retry)dmCooldown=Math.max(dmCooldown,Date.now()+retry);
+      throw Object.assign(Error('Discord HTTP '+res.status),{status:res.status,retry});
+    }
+    return payload;
+  }
+  function dmRead(pnr){
+    const row=db.prepare('SELECT user_id,body FROM bookings WHERE pnr=?').get(pnr);
+    if(!row)return null;
+    let b;try{b=JSON.parse(row.body);}catch{return null;}
+    return b.pnr===pnr&&String(b.userId)===String(row.user_id)&&snowflake(row.user_id)?b:null;
+  }
+  function dmLog(b,kind,delivered,detail){
+    try{db.prepare('INSERT INTO swift_dm_logs(pnr,user_id,kind,delivered,detail,at) VALUES(?,?,?,?,?,?)').run(b.pnr,b.userId,kind,delivered?1:0,String(detail).slice(0,200),new Date().toISOString());}catch{}
+  }
+  async function dmSend(b,event,stillCurrent,scheduled){
+    let file=null,pdfFailed=false;
+    if(b.status==='Confirmed'){try{file=await dmPDF(b);}catch{pdfFailed=true;}}
+    if(!stillCurrent())return {stale:true};
+    const channel=await dmRequest('/users/@me/channels',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient_id:String(b.userId)})});
+    if(!snowflake(channel.id))throw Error('Invalid Discord DM channel');
+    if(!stillCurrent())return {stale:true};
+    const payload={embeds:[dmEmbed(b,event,!!file,scheduled)],allowed_mentions:{parse:[]},nonce:event.nonce,enforce_nonce:true};
+    if(file){
+      const name='SwiftRail_'+(b.quota==='DP'?'DutyPass_':'Ticket_')+b.pnr+'.pdf';
+      payload.attachments=[{id:0,filename:name}];
+      const form=new FormData();form.append('payload_json',JSON.stringify(payload));
+      form.append('files[0]',new Blob([file],{type:'application/pdf'}),name);
+      await dmRequest('/channels/'+channel.id+'/messages',{method:'POST',body:form});
+    }else await dmRequest('/channels/'+channel.id+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    return {pdfFailed};
+  }
+  function dmReminderDue(b,now){
+    if(!dmActive.has(b.status))return null;
+    const schedule=dmSchedule(b);if(!schedule||schedule.departure<=now)return null;
+    for(const minutes of [30,60,120]){
+      const due=schedule.departure-minutes*60000;
+      if(now>=due&&now<due+300000&&Date.parse(b.createdAt||'')<=due)return {minutes,schedule};
+    }
+    return null;
+  }
+  function dmReminderCandidates(now){
+    const day=offset=>new Date(now+19800000+offset*86400000).toISOString().slice(0,10);
+    const rows=db.prepare("SELECT pnr FROM bookings WHERE date BETWEEN ? AND ? AND status IN ('Pending','Confirmed','RAC','Waitlisted') ORDER BY date,rowid").all(day(-1),day(1));
+    const list=[];
+    for(const row of rows){
+      const b=dmRead(row.pnr);if(!b)continue;
+      const due=dmReminderDue(b,now);if(!due)continue;
+      const dep=due.schedule.departure;
+      db.prepare('INSERT OR IGNORE INTO swift_dm_reminders_v20(pnr,departure,minutes,nonce) VALUES(?,?,?,lower(hex(randomblob(10))))').run(b.pnr,dep,due.minutes);
+      const record=db.prepare('SELECT * FROM swift_dm_reminders_v20 WHERE pnr=? AND departure=? AND minutes=? AND done=0 AND next_try<=?').get(b.pnr,dep,due.minutes,now);
+      if(record)list.push(record);
+    }
+    return list;
+  }
+  async function dmTick(){
+    if(!dmEnabled()||dmBusy||Date.now()<dmCooldown)return;
+    dmBusy=true;
+    try{
+      const reminders=dmReminderCandidates(Date.now()).slice(0,12);
+      const events=db.prepare('SELECT * FROM swift_dm_outbox_v20 WHERE next_try<=? ORDER BY rowid LIMIT 12').all(Date.now());
+      const jobs=[];for(let i=0;i<12;i++){if(reminders[i])jobs.push(reminders[i]);if(events[i])jobs.push(events[i]);}
+      for(const event of jobs.slice(0,12)){
+        if(!dmEnabled()||Date.now()<dmCooldown)break;
+        const b=dmRead(event.pnr),reminder=event.minutes!=null;
+        const done=()=>reminder?db.prepare('UPDATE swift_dm_reminders_v20 SET done=1 WHERE pnr=? AND departure=? AND minutes=? AND nonce=?').run(event.pnr,event.departure,event.minutes,event.nonce):db.prepare('DELETE FROM swift_dm_outbox_v20 WHERE pnr=? AND nonce=?').run(event.pnr,event.nonce);
+        if(!b||(!reminder&&String(b.userId)!==String(event.user_id))){done();continue;}
+        const scheduled=dmSchedule(b),snapshot=JSON.stringify(b);
+        const stillCurrent=()=>{
+          const current=dmRead(event.pnr);if(!current||JSON.stringify(current)!==snapshot)return false;
+          if(reminder){const due=dmReminderDue(current,Date.now());return !!due&&due.minutes===event.minutes&&due.schedule.departure===event.departure;}
+          return db.prepare('SELECT nonce FROM swift_dm_outbox_v20 WHERE pnr=?').get(event.pnr)?.nonce===event.nonce;
+        };
+        if(!stillCurrent())continue;
+        const kind=reminder?'REMINDER_'+event.minutes:'STATUS_'+b.status;
+        try{
+          const sent=await dmSend(b,event,stillCurrent,scheduled);
+          if(sent.stale)continue;
+          done();dmLog(b,kind,true,sent.pdfFailed?'Sent without PDF; My Tickets fallback':'Delivered');
+        }catch(error){
+          const attempts=event.attempts+1,terminal=[400,401,403,404,413].includes(error.status)||attempts>=4;
+          const next=Date.now()+Math.max(error.retry||0,Math.min(300000,15000*2**attempts));
+          if(terminal)done();
+          else if(reminder)db.prepare('UPDATE swift_dm_reminders_v20 SET attempts=?,next_try=? WHERE pnr=? AND departure=? AND minutes=? AND nonce=?').run(attempts,next,event.pnr,event.departure,event.minutes,event.nonce);
+          else db.prepare('UPDATE swift_dm_outbox_v20 SET attempts=?,next_try=? WHERE pnr=? AND nonce=?').run(attempts,next,event.pnr,event.nonce);
+          dmLog(b,kind,false,error.status?'Discord HTTP '+error.status+(terminal?' (not retried)':' (retry scheduled)'):'DM delivery failure');
+        }
+        await new Promise(resolve=>setTimeout(resolve,500));
+      }
+    }catch(error){console.warn('Swift Rail DM worker:',error.name||'Error');}
+    finally{dmBusy=false;}
+  }
+
 
   const challengeSecret = crypto.createHash('sha256').update(
     String(env.DISCORD_CLIENT_SECRET || env.DISCORD_BOT_TOKEN || env.DISCORD_PUBLIC_KEY || crypto.randomBytes(32).toString('hex'))
@@ -1434,7 +1592,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'19.0-regret-only-dark-dropdown-contrast',
+        backendVersion:'20.0-private-ticket-dm-reminders',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2136,5 +2294,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);}
     return false;
   }
+  try{
+    dmSetup();
+    if(dmEnabled()){
+      const timer=setInterval(()=>{void dmTick();},5000);timer.unref?.();
+      const initial=setTimeout(()=>{void dmTick();},2000);initial.unref?.();
+      console.info('Swift Rail V20: private ticket DM worker enabled.');
+    }
+  }catch(error){console.warn('Swift Rail DM worker unavailable:',error.name||'Error');}
   return {isOpen,handle,interaction,notify};
 }
