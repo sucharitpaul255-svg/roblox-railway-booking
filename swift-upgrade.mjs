@@ -671,14 +671,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const colour=cancelled?0xe15b59:reminder?0x4e9de5:transfer||confirmed&&dp?0xa786e8:confirmed?0x35b978:b.status==='RAC'?0xe89a36:b.status==='Waitlisted'?0xd8b43f:0x438fe1;
     const title=event.lookup?'🎫 YOUR LIVE RESERVATION':reminder?'⏰ JOURNEY REMINDER • '+timeLabel:transfer?'🔄 VIKALP TRANSFER CONFIRMED':titles[b.status]||'🎫 TICKET STATUS UPDATED';
     const intro=reminder?'Your scheduled boarding time is approaching.':cancelled?'Your reservation is no longer valid for travel.':transfer?'Your reservation has been transferred to an alternate service.':confirmed?'Your coach and berth have been allotted successfully.':b.status==='Pending'?'Your request is awaiting staff approval.':'Your current reservation status is shown below. A confirmed berth is not guaranteed.';
-    const section=(name,lines)=>({name,value:lines.filter(Boolean).join('\n').slice(0,1024)||'—',inline:false});
+    const section=(name,lines)=>({name,value:('\u200b\n'+lines.filter(Boolean).join('\n\n')).slice(0,1019)+'\n\u200b',inline:false});
     const line=(label,v)=>'**'+label+':** '+dmSafe(v);
     const fields=[
       section('👤 PASSENGER INFORMATION',[line('Passenger name',b.passenger),line('Roblox username',b.robloxUsername),line('Discord username',b.discordUsername)]),
-      section('🎟️ RESERVATION INFORMATION',[line('PNR',b.pnr),line('📌 Status',({Confirmed:'🟢',Pending:'🔵',RAC:'🟠',Waitlisted:'🟡',Cancelled:'🔴',Rejected:'🔴'})[b.status]+' '+dmStatus(b.status,b.queueNumber)),event.previous_status?line('Previous status',dmStatus(event.previous_status,event.previous_queue)):null,line('🎖️ Quota',dp?'Duty Pass (DP)':b.quota==='TQ'?'Tatkal (legacy)':'General (GN)'),line('🚆 Train',b.trainId+' • '+b.trainName),transfer?line('Original train',b.vikalpOriginalTrainId||b.vikalpOriginalTrainName):null]),
+      section('🎟️ RESERVATION INFORMATION',[line('PNR',b.pnr),line('📌 Status',({Confirmed:'🟢',Pending:'🔵',RAC:'🟠',Waitlisted:'🟡',Cancelled:'🔴',Rejected:'🔴'})[b.status]+' '+dmStatus(b.status,b.queueNumber)),event.previous_status?line('Previous status',dmStatus(event.previous_status,event.previous_queue)):null,line('🎖️ Quota',dp?'Duty Pass (DP)':b.quota==='TQ'?'Tatkal (legacy)':'General (GN)'),line('🚆 Train number',b.trainId),transfer?line('Original train',b.vikalpOriginalTrainId||b.vikalpOriginalTrainName):null]),
       section('🚉 JOURNEY & BOARDING',[line('Journey date',b.date),line('Booked from',b.from),line('📍 Boarding at',b.boardingAt||b.from),line('Destination',b.to),line('🕒 Boarding departure',scheduled?dmDate(scheduled.departure):(b.boardingDeparture||b.departure||'—')+' IST'),line('Scheduled arrival',scheduled?dmDate(scheduled.arrival):'See ticket schedule')]),
-      section('💺 COACH & BERTH',[line('Travel class',b.coach),line('Coach',confirmed?b.coachId||b.coachNumber:'Not allotted'),line('🛏️ Seat',confirmed?b.seat:'Not allotted'),line('Berth type',confirmed?b.berthType:'Awaiting confirmation'),line('Berth preference',b.preference),line('🍽️ Meal preference',b.foodPreference),line('VIKALP',b.vikalpOpted?'Opted in':'Not opted in')]),
-      section('💳 VIRTUAL PAYMENT',[line('Total fare','₹0.00'),'*No real payment is required.*'])
+      section('💺 COACH & BERTH',[line('Travel class',b.coach),line('Coach',confirmed?b.coachId||b.coachNumber:'Not allotted'),line('🛏️ Seat / berth',confirmed?String(b.seat)+' • '+(b.berthType||'Berth type unavailable'):'Not allotted'),line('Berth preference',b.preference),line('🍽️ Meal preference',b.foodPreference),line('VIKALP',b.vikalpOpted?'Opted in':'Not opted in')]),
+      section('💳 VIRTUAL PAYMENT',[line('Total fare','₹0.00')+'\n*No real payment is required.*'])
     ];
     if(cancelled&&b.reason)fields.push(section('📋 BOOKING DECISION',[line('Reason',b.reason)]));
     if(confirmed)fields.push(section('📄 YOUR E-TICKET',[hasPDF?'*Your latest Swift Rail PDF ticket is attached to this message.*':'*Sign in with your Discord account to download your latest PDF.*','[Download current ticket]('+publicBase+'/api/bookings/'+b.pnr+'/pdf)','[Open Swift Rail]('+publicBase+')','*Keep your ticket private. Older attachments may become invalid after a status change.*']));
@@ -857,7 +857,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(name==='myticket'){
       const uid=String(i.member?.user?.id||i.user?.id||'');
       const requested=String(i.data?.options?.find(x=>x.name==='pnr')?.value||'').trim().toUpperCase();
-      const privateReply=!!i.guild_id;
+      const privateReply=!!i.guild_id||!!i.member||i.context===0;
       const notFound=()=>answer({title:'🎫 No matching ticket',description:'No matching reservation belongs to your Discord account. Check your PNR or sign in to Swift Rail.',color:0xE89A36},privateReply);
       if(!snowflake(uid)||(requested&&!PNR.test(requested)))return notFound();
       const row=requested?db.prepare('SELECT pnr FROM bookings WHERE pnr=? AND user_id=?').get(requested,uid):db.prepare('SELECT pnr FROM bookings WHERE user_id=? ORDER BY rowid DESC LIMIT 1').get(uid);
@@ -1627,7 +1627,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'21.0-dm-verification-myticket',
+        backendVersion:'22.0-readable-embeds-command-sync',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2329,12 +2329,31 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(updateMatch&&req.method==='PATCH'){const s=await auth(req,true);csrf(req,s);const d=await body(req),b=getTicket(updateMatch[1]);if(!b)fail(404,'Ticket not found.');if(!['Rejected','Cancelled'].includes(d.status))fail(400,'Use manual confirmation to assign a seat.');b.status=d.status;b.seat=0;b.reason=String(d.reason||'Updated by staff').slice(0,160);update(b);promoteQueues(train(b.trainId),b.date);audit(s,`${b.status}: ${b.pnr}${b.status==='Rejected' ? ` | Reason: ${String(b.reason||'Rejected by staff').replace(/\s+/g,' ').trim().slice(0,160)}` : ''}`);return send(res,200,b);}
     return false;
   }
+  // Register ONLY /myticket in each scope; never bulk-replace other commands.
+  async function syncMyTicketCommand(){
+    if(!env.DISCORD_BOT_TOKEN||!snowflake(env.DISCORD_CLIENT_ID))return;
+    const base='/applications/'+env.DISCORD_CLIENT_ID;
+    const def={name:'myticket',description:'View your private Swift Rail ticket and live status',type:1,options:[{type:3,name:'pnr',description:'Optional PNR; leave blank for latest ticket',required:false,min_length:10,max_length:10}]};
+    const scopes=[{label:'GLOBAL (server and bot DM)',route:base+'/commands',payload:{...def,integration_types:[0],contexts:[0,1]}}];
+    if(snowflake(env.DISCORD_GUILD_ID))scopes.push({label:'GUILD (Swift Rail server)',route:base+'/guilds/'+env.DISCORD_GUILD_ID+'/commands',payload:def});
+    for(const scope of scopes){
+      try{
+        const cmd=await dmRequest(scope.route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(scope.payload)});
+        if(!cmd.id||cmd.name!=='myticket')throw Error('Unexpected command response');
+        console.info('Swift Rail /myticket registered: '+scope.label+' • '+cmd.id);
+      }catch(error){
+        console.warn('Swift Rail /myticket sync failed: '+scope.label+' • '+(error.status?'HTTP '+error.status:'network/configuration error')+(error.discordCode?' / '+error.discordCode:''));
+      }
+    }
+  }
+  const commandSyncTimer=setTimeout(()=>{void syncMyTicketCommand();},3000);
+  commandSyncTimer.unref?.();
   try{
     dmSetup();
     if(dmEnabled()){
       const timer=setInterval(()=>{void dmTick();},5000);timer.unref?.();
       const initial=setTimeout(()=>{void dmTick();},2000);initial.unref?.();
-      console.info('Swift Rail V21: private ticket DM worker enabled.');
+      console.info('Swift Rail V22: private ticket DM worker enabled.');
     }
   }catch(error){console.warn('Swift Rail DM worker unavailable:',error.name||'Error');}
   return {isOpen,handle,interaction,notify};
