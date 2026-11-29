@@ -2307,6 +2307,40 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/train-dates'&&req.method==='GET'){await auth(req,true);return send(res,200,{dates:Object.fromEntries(db.prepare('SELECT train_id,journey_date FROM swift_train_schedules').all().map(r=>[r.train_id,r.journey_date]))});}
+    if(p==='/api/admin/train-visibility'&&req.method==='GET'){
+      await auth(req,true);
+      const date=String(url.searchParams.get('date')||'');
+      if(!validDay(date))fail(400,'Choose a valid journey date.');
+      const current=getCatalog(),dated=new Map(trainsForDate(date).map(t=>[t.id,t]));
+      return send(res,200,{date,revision:current.revision,trains:current.trains.map(base=>{
+        const t=dated.get(base.id),schedule=t||base;
+        const routeValid=!!routeLeg(schedule,schedule.from,schedule.to);
+        const visible=!!t&&!!base.active&&routeValid;
+        return {id:base.id,name:base.name,active:!!base.active,scheduled:!!t,visible,source:t?._calendarDate?'Calendar timetable':t?'Base timetable':'Not scheduled',baseDate:journeyDate(base),from:schedule.from,to:schedule.to,departure:schedule.departure,arrival:timeAt(schedule.departure,Number(schedule.minutes)),reason:!t?'No published journey for this date':!base.active?'Train is inactive':!routeValid?'Invalid station route':publicRegret(t,date)?'Visible — REGRET / booking sealed':'Visible in passenger search'};
+      })});
+    }
+    if(p==='/api/admin/train-visibility/publish'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),id=String(input.trainId||''),date=String(input.date||'');
+      calendarRange(date,date);
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const current=getCatalog();
+        if(input.revision!==current.revision)fail(409,'Train details changed. Check visibility again.');
+        const t=current.trains.find(x=>x.id===id);
+        if(!t||!t.active)fail(409,'Train missing or inactive. Use Train Editor first.');
+        if(journeyDate(train(id,date))===date)fail(409,'This train already has a journey for this date. Refresh visibility.');
+        if(!routeLeg(t,t.from,t.to))fail(409,'Invalid station route. Correct the train first.');
+        const c={trainId:t.id,trainName:t.name,from:t.from,to:t.to,departure:t.departure,arrival:timeAt(t.departure,Number(t.minutes)),minutes:Number(t.minutes),originDay:0,stops:stopPlan(t),pass:[]};
+        const profileId=crypto.randomBytes(16).toString('hex');
+        const services=saveCalendarAssignments([date],()=>[c],profileId);
+        recordTimetable(admin,profileId,'Manual date repair — '+t.id,'calendar',date,date,{candidates:[calendarSnapshot(c)],services});
+        db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1').run();
+        audit(admin,'Published missing dated service '+id+' • '+date);
+        db.exec('COMMIT');
+        return send(res,200,{ok:true,trainId:id,date});
+      }catch(error){db.exec('ROLLBACK');throw error;}
+    }
     if(p==='/api/admin/train-editor-state'&&req.method==='GET'){
       await auth(req,true);
       // Synchronous snapshot: prevents mismatched catalog revisions, train
