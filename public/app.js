@@ -192,7 +192,7 @@ function bookingForm(t) {
         try { await loadTickets(); } catch (err) { console.warn('Ticket refresh:', err); }
         try { await refreshAvailability(); } catch (err) { console.warn('Availability refresh:', err); }
         showTicket(booked, true);
-        toast('Booking request submitted. Staff approval is required.');
+        toast('Booking submitted. Available seats are confirmed automatically.');
       } catch (err) {
         progress.replaceChildren();
         if (/captcha/i.test(err.message)) {
@@ -217,7 +217,7 @@ function showTicket(t, fresh = false) {
   const confirmed = t.status === 'Confirmed';
   const pdfButton = confirmed ? '<button class="primary" id="download">Download PDF ↓</button>' : '';
   const pendingMessage = t.status === 'Pending'
-    ? '<p class="srw-note">Request received. Your ticket is Pending administrator approval. PDF download will appear after confirmation.</p>'
+    ? '<p class="srw-note">Your existing reservation is pending chart preparation or staff action. PDF download will appear after confirmation.</p>'
     : '';
   open(
     '<h2>' + (fresh && !confirmed ? 'Booking request received.' : confirmed ? 'Your confirmed Swift Rail ticket' : 'Your virtual ticket') + '</h2>' +
@@ -251,7 +251,7 @@ function showTicket(t, fresh = false) {
 function pnrForm(){if(!me.user)return signIn();open('<h2>Track your PNR</h2><p>Find tickets booked with your Discord account, across devices.</p><form id="pnrForm"><div class="modal-input"><label for="pnr">VIRTUAL PNR</label><input id="pnr" pattern="[Ss][Rr][A-Za-z0-9]{8}" maxlength="10" required placeholder="SRXXXXXXXX" style="text-transform:uppercase"></div><button class="primary full">Check status ↗</button></form>');$('pnrForm').onsubmit=safe(async e=>{e.preventDefault();showTicket(await api('/api/bookings/'+$('pnr').value.toUpperCase()))})}
 async function myTickets(){if(!me.user)return signIn();await loadTickets();open('<h2>My tickets</h2><p>Your Swift Rail bookings, linked to Discord.</p>'+tickets.map((t,i)=>'<div class="saved-ticket"><button class="secondary" data-ticket="'+i+'">View ↗</button><h3>'+esc(t.from)+' → '+esc(t.to)+'</h3><small>'+dateText(t.date)+' · '+esc(t.pnr)+' · '+esc(t.status)+'</small></div>').join('')+(tickets.length?'':'<div class="empty-state">No tickets yet. Find a train to begin.</div>'));document.querySelectorAll('[data-ticket]').forEach(b=>b.onclick=()=>showTicket(tickets[Number(b.dataset.ticket)]))}
 async function download(t){
-  if (t.status !== 'Confirmed') throw Error('PDF is available after staff confirmation only.');
+  if (t.status !== 'Confirmed') throw Error('PDF is available after confirmation only.');
   const response=await fetch('/api/bookings/'+encodeURIComponent(t.pnr)+'/pdf',{credentials:'same-origin',cache:'no-store'});
   if(!response.ok){let error={};try{error=await response.json()}catch{}throw Error(error.error||'PDF download failed (HTTP '+response.status+').')}
   const mime=(response.headers.get('Content-Type')||'').toLowerCase();

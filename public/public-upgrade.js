@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '21.0-dm-verification-myticket';
+  window.SWIFT_RAIL_UI_VERSION = '23.0-automatic-reservations-chart-timetable';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -423,7 +423,7 @@
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
-    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['auto-confirm','Emergency Auto Confirm'],
+    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
   function nav() {
@@ -463,6 +463,8 @@
         case 'queue': return await reservationQueue(request);
         case 'regret-switchboard': return await regretSwitchboard(request);
         case 'booking-status': return await bookingStatus(request);
+        case 'automation': return await chartAutomation(request);
+        case 'timetable': return await timetableImport(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
       }
@@ -474,12 +476,14 @@
       const card = el('div', undefined, 'sr-card');
       card.append(el('h3', count), el('span', name)); return card;
     })));
-    out.append(el('p','Manage website content, pending ticket approvals, train-wide booking quotas and staff seat assignment in one Admin Portal.','sr-note'));
+    out.append(el('p','Manage automatic reservations, scheduled booking windows, final charts, timetable imports and emergency staff seat assignment in one Admin Portal.','sr-note'));
     out.append(row(
       btn('Pending Approvals', () => changeTab('pending'), 'primary'),
       btn('Manage Trains', () => changeTab('trains')),
       btn('All Bookings / Exports', () => changeTab('bookings')),
-      btn('Booking Status', () => changeTab('booking-status'))
+      btn('Booking Status', () => changeTab('booking-status')),
+      btn('Chart Automation', () => changeTab('automation')),
+      btn('Import Timetable', () => changeTab('timetable'))
     ));
     out.append(btn('Export Catalog Backup', () => {
       const u = URL.createObjectURL(new Blob([JSON.stringify(catalog,null,2)],{type:'application/json'}));
@@ -584,6 +588,7 @@
         showMessage($('sr-content'), `All ${kind} removed successfully.`, true);
       }, 'danger')
     ));
+    if(kind==='trains')out.append(row(btn('Set all journey dates',()=>changeTab('automation'),'primary'),btn('Import Excel / PDF timetable',()=>changeTab('timetable'))));
     out.append(el('p',`${items.length} entries`,'sr-note'));
     items.forEach((item,index) => {
       const itemSignature=kind==='trains'?trainSignatures[item.id]:undefined;
@@ -1903,18 +1908,117 @@
   }
   async function bookingStatus(request) {
     page('Booking OPEN/CLOSED').append(el('p','Loading…','sr-note'));
-    const s=await api('/api/booking-status'); if(request!==version)return;
+    const state=await api('/api/admin/automation');if(request!==version)return;
     const out=page('Booking OPEN/CLOSED');
-    out.append(el('p',s.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',s.open?'sr-good':'sr-error'));
-    out.append(btn(s.open?'Close Bookings':'Open Bookings',async()=>{
-      const result=await api('/api/admin/booking-status','PUT',{open:!s.open});
+    out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',state.open?'sr-good':'sr-error'));
+    out.append(el('p',state.schedule?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
+    const panel=el('div',undefined,'sr-card');
+    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button disables the saved schedule. A final-chart or full-capacity train remains REGRET even when global bookings are open. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
+    const manual=async open=>{
+      if(state.schedule&&!confirm('Switch to manual mode and disable the current booking schedule?'))return;
+      const result=await api('/api/admin/booking-status','PUT',{open});
       await changeTab('booking-status');
-      if(result.announcement==='sent'){
-        showMessage($('sr-content'),'Discord channel announcement posted successfully.',true);
-      }else if(result.announcement==='failed'||result.announcement==='not_configured'){
-        showMessage($('sr-content'),result.message||'Booking status updated, but no Discord announcement was sent.');
-      }
-    },s.open?'danger':'primary'));
+      showMessage($('sr-content'),result.message||(result.announcement==='sent'?'Booking status saved and Discord announcement sent.':'Manual booking mode saved.'),true);
+    };
+    panel.append(row(btn('Open bookings now',()=>manual(true),'primary'),btn('Close bookings now',()=>manual(false),'danger')));
+    out.append(panel);
+    const scheduled=el('div',undefined,'sr-card');
+    const opens=field('Opening date & time (IST)',state.schedule?.opens||'','datetime-local');
+    const closes=field('Closing date & time (IST)',state.schedule?.closes||'','datetime-local');
+    scheduled.append(el('h3','Automatic booking window'),el('p','The website automatically opens and closes at the chosen date and time, including after a server restart. During scheduled closure, both General and Duty Pass bookings are blocked.','sr-note'),grid(opens.wrapper,closes.wrapper),btn('Save booking schedule',async()=>{
+      if(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)throw Error('Enter a closing date and time after opening.');
+      await api('/api/admin/booking-schedule','PUT',{opens:opens.input.value,closes:closes.input.value});
+      await changeTab('booking-status');showMessage($('sr-content'),'IST booking schedule saved.',true);
+    },'primary'));
+    if(state.schedule)scheduled.append(el('p','Current window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
+    out.append(scheduled);
+  }
+  async function chartAutomation(request){
+    page('Reservation & Chart Automation').append(el('p','Loading…','sr-note'));
+    const data=await api('/api/admin/automation');if(request!==version)return;
+    const out=page('Reservation & Chart Automation');
+    out.append(el('p','Available tickets are automatically confirmed. RAC and waiting list are processed two hours before the train’s originating departure. Once full or charted, the train/date stays REGRET. Physical berth availability is always checked.','sr-note'));
+    const bulk=el('div',undefined,'sr-card');
+    const date=field('Journey date for all trains (IST)','','date');
+    const skip=field('Skip trains with conflicting existing tickets',false,'checkbox');
+    bulk.append(el('h3','Bulk journey date'),el('p','Sets one date for every train. Existing reservations are never moved or deleted. By default, any conflict blocks the entire update. Individual Train Editor dates remain available.','sr-note'),date.wrapper,skip.wrapper,btn('Apply date to all trains',async()=>{
+      if(!date.input.value)throw Error('Select a journey date.');
+      if(!confirm('Set '+date.input.value+' as the journey date for all trains'+(skip.input.checked?', except trains with conflicting tickets':'')+'?'))return;
+      const r=await api('/api/admin/bulk-journey-date','PUT',{date:date.input.value,revision:data.revision,skipConflicts:skip.input.checked});
+      await refreshCatalog();await changeTab('automation');
+      showMessage($('sr-content'),r.changed+' journey dates updated. '+r.conflicts.length+' protected trains skipped.'+(r.conflicts.length?' '+r.conflicts.map(x=>x.id).join(', '):''),true);
+    },'primary'));
+    out.append(bulk,row(btn('Refresh chart status',()=>changeTab('automation')),btn('Upload timetable',()=>changeTab('timetable'),'primary')));
+    for(const t of data.trains){
+      const card=el('div',undefined,'sr-card');
+      const c=t.counts||{},admitted=['Pending','Confirmed','RAC','Waitlisted'].reduce((n,k)=>n+Number(c[k]||0),0);
+      const state=t.departed?'DEPARTED':t.chartAt?'FINAL CHART PREPARED':t.locked?'REGRET • SEALED':t.manualRegret?'MANUAL REGRET':t.active?'ADMISSION AVAILABLE':'INACTIVE';
+      card.append(el('strong',t.id+' • '+t.name),el('p',state+(t.date?' • '+t.date+' • '+t.departure+' IST':''),t.locked||t.departed?'sr-note':'sr-good'),
+        el('p','Confirmed '+(c.Confirmed||0)+' / '+t.confirmedLimit+' initial quota • RAC '+(c.RAC||0)+' / 4 • WL '+(c.Waitlisted||0)+' / 6 • Legacy pending '+(c.Pending||0),'sr-note'),
+        el('p','Admitted '+admitted+' / '+t.totalLimit+' • Chart due '+(t.chartDue?formatIST(t.chartDue):'not scheduled'),'sr-note'));
+      if(t.chartAt)card.append(el('p','Prepared '+formatIST(t.chartAt)+' • '+(t.result?.confirmed||0)+' newly confirmed • '+(t.result?.remaining||0)+' unconfirmed at chart','sr-note'));
+      out.append(card);
+    }
+  }
+  async function timetableImport(request){
+    const out=page('Smart Timetable Import');
+    out.append(el('p','Upload .xlsx or a text-based PDF (maximum 2 MB). The importer recognises train numbers, station columns, ARR/DEP/PASS cells, paired arrival/departure columns and midnight crossings. Passing stations are not passenger stops. No paid AI API is needed.','sr-note'));
+    out.append(el('p','Only existing train numbers can be updated, keeping their coach layout, booking limit and staff settings. Review detected timings before applying. Where a train appears in multiple runs, explicitly choose one; the current website supports one schedule per train number. Image-only PDFs and ambiguous rows are not guessed.','sr-note'));
+    const panel=el('div',undefined,'sr-card');
+    const file=field('Upload Excel (.xlsx) or PDF (.pdf)','','file');
+    file.input.accept='.xlsx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const eventDate=field('Event base date (IST) — optional','','date');
+    panel.append(file.wrapper,eventDate.wrapper,el('p','Set a base date if the timetable includes next-day (+1) departures. Leave blank to retain each train’s existing journey date.','sr-note'));
+    const resultArea=el('div');
+    const scan=btn('Detect trains & preview timetable',async()=>{
+      const selected=file.input.files?.[0];if(!selected)throw Error('Choose a timetable file.');
+      if(selected.size>2*1024*1024)throw Error('Maximum file size is 2 MB.');
+      scan.disabled=true;resultArea.replaceChildren(el('p','Reading timetable and validating train numbers…','sr-note'));
+      try{
+        const b=new Uint8Array(await selected.arrayBuffer());let binary='';
+        for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
+        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),eventDate:eventDate.input.value});
+        if(request!==version)return;
+        resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' warnings • preview expires after 15 minutes.','sr-note'));
+        if(preview.warnings.length){
+          const warnings=el('details');warnings.append(el('summary','Review '+preview.warningCount+' skipped / ambiguous rows'));
+          for(const w of preview.warnings)warnings.append(el('p',w,'sr-note'));
+          resultArea.append(warnings);
+        }
+        const groups=new Map(),selectors=[];
+        for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
+        for(const [id,choices] of groups){
+          const card=el('div',undefined,'sr-card');card.append(el('strong',id+' • '+choices[0].trainName));
+          const safe=choices.filter(c=>!c.blocked);
+          const options=[{value:'',label:'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
+          const pick=selectField(choices.length>1?'Choose one run explicitly':'Detected journey',options,choices.length===1&&safe.length===1?safe[0].candidateId:'');
+          selectors.push(pick.input);
+          card.append(pick.wrapper);
+          for(const c of choices){
+            card.append(el('p',(c.trip?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
+            card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
+            if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
+            if(c.blocked)card.append(el('p','Protected: '+c.blocked,'sr-error'));
+          }
+          resultArea.append(card);
+        }
+        const apply=btn('Apply selected timetable atomically',async()=>{
+          const ids=selectors.map(x=>x.value).filter(Boolean);
+          if(!ids.length)throw Error('Select at least one valid journey.');
+          if(!confirm('Apply '+ids.length+' selected train schedules? Existing bookings and coach configurations will be protected.'))return;
+          apply.disabled=true;
+          try{
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
+            await refreshCatalog();
+            if(request!==version)return;
+            resultArea.replaceChildren(el('p',r.updated+' train timetables successfully updated.','sr-good'),btn('Manage trains',()=>changeTab('trains')));
+          }finally{apply.disabled=false;}
+        },'primary');
+        if(groups.size)resultArea.append(apply);
+      }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
+      finally{scan.disabled=false;}
+    },'primary');
+    panel.append(scan);out.append(panel,resultArea);
   }
   function autoConfirm() {
     const out=page('Emergency Auto Confirm');
@@ -2292,7 +2396,7 @@
 
     const writePage = (step, html, heading) => {
       const modal=$('modal');
-      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V21';
+      $('modalEyebrow').textContent='SWIFT RAIL • BOOK NOW • V23';
       modal.classList.remove('admin-dialog');
       const root=el('div');root.id='sr-booking-wizard';
       root.innerHTML=`<h2>${safeText(heading)}</h2>
@@ -2358,7 +2462,7 @@
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         ${vikalpOptionMarkup()}
-        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: you may opt for VIKALP above. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking. Staff will assign a confirmed seat after approval.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: your reservation will be processed at final chart preparation two hours before origin departure. You may opt for VIKALP. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking for instant automatic seat allotment.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
@@ -2514,7 +2618,7 @@
           if(typeof window.showTicket==='function'){
             window.showTicket(ticket,true);
           }else{
-            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Staff confirmation is required for a full berth. PDF is available only after confirmation.</p>`,'Request Submitted');
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Available bookings are confirmed instantly. RAC and waiting list are processed during final chart preparation. PDF is available after confirmation.</p>`,'Request Submitted');
           }
           try{appendDMNotice(ticket);}catch(err){console.warn('Optional DM guidance:',err.message);}
         }catch(err){
