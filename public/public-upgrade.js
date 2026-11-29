@@ -611,6 +611,43 @@
     render();
     return {panel,toggle};
   }
+  function trainVisibilityPanel(){
+    const panel=el('div',undefined,'sr-card');
+    panel.hidden=true;
+    const date=field('Passenger search date (IST)',new Date(Date.now()+19800000).toISOString().slice(0,10),'date');
+    const resultsArea=el('div');let runId=0;
+    const check=btn('Check passenger visibility',async()=>{
+      if(!date.input.value)throw Error('Select the same date used in passenger search.');
+      const chosen=date.input.value,run=++runId;
+      check.disabled=true;resultsArea.replaceChildren(el('p','Checking published services…','sr-note'));
+      try{
+        const data=await api('/api/admin/train-visibility?'+new URLSearchParams({date:chosen}));
+        if(run!==runId||!panel.isConnected)return;
+        resultsArea.replaceChildren(el('p',data.trains.filter(t=>t.visible).length+' of '+data.trains.length+' trains visible for '+chosen,'sr-note'));
+        for(const t of data.trains){
+          const card=el('div',undefined,'sr-card');
+          card.append(el('strong',t.id+' • '+t.name),el('p',t.from+' → '+t.to+' • '+t.departure+'–'+t.arrival+' • '+t.source,'sr-note'),el('p',t.reason,t.visible?'sr-good':'sr-error'));
+          if(!t.scheduled&&t.active){
+            const publish=btn('Publish base timetable for this date',async()=>{
+              if(date.input.value!==chosen)throw Error('Date changed. Check visibility again.');
+              if(!confirm('Publish '+t.id+' for '+chosen+' with base departure '+t.departure+' and arrival '+t.arrival+'? Existing booked services will not be changed.'))return;
+              publish.disabled=true;
+              try{await api('/api/admin/train-visibility/publish','POST',{trainId:t.id,date:chosen,revision:data.revision});await refreshCatalog();check.click();}
+              finally{publish.disabled=false;}
+            },'primary');
+            card.append(publish);
+          }
+          if(!t.active)card.append(el('p','Use Train Editor to enable this service only if intended.','sr-note'));
+          resultsArea.append(card);
+        }
+      }catch(e){if(run===runId)resultsArea.replaceChildren(el('p',e.message||'Visibility check failed.','sr-error'));}
+      finally{if(run===runId)check.disabled=false;}
+    },'primary');
+    date.input.addEventListener('change',()=>{runId++;check.disabled=false;resultsArea.replaceChildren();});
+    const toggle=btn('Check Train Visibility',()=>{panel.hidden=!panel.hidden;if(!panel.hidden)date.input.focus();});
+    panel.append(el('h3','Passenger search — date-specific visibility'),el('p','Manage Trains displays the base timetable; this check shows actual dated passenger services. Missing services can be explicitly published from the base timetable.','sr-note'),date.wrapper,check,resultsArea);
+    return {panel,toggle};
+  }
   function collection(kind) {
     const out = page(`Manage ${kind}`);
     const items = catalog[kind] || [];
@@ -627,15 +664,15 @@
       }, 'danger')
     ));
     if(kind==='trains'){
-      const bulk=bulkBookingLimitsPanel();
-      out.append(row(btn('Set all journey dates',()=>changeTab('automation'),'primary'),btn('Import Excel / PDF timetable',()=>changeTab('timetable')),bulk.toggle),bulk.panel);
+      const bulk=bulkBookingLimitsPanel(),visibility=trainVisibilityPanel();
+      out.append(row(btn('Set all journey dates',()=>changeTab('automation'),'primary'),btn('Import Excel / PDF timetable',()=>changeTab('timetable')),bulk.toggle,visibility.toggle),bulk.panel,visibility.panel);
     }
     out.append(el('p',`${items.length} entries`,'sr-note'));
     items.forEach((item,index) => {
       const itemSignature=kind==='trains'?trainSignatures[item.id]:undefined;
       const card = el('div',undefined,'sr-card');
       card.append(el('strong',item.name||item.title||item.question||item.id||'Item'));
-      if (kind === 'trains') card.append(el('p',`${item.id} • ${item.from} → ${item.to} • ${item.departure}–${clock(item.departure,item.minutes)} • Max ${limits[item.id] ?? 10} bookings per date`,'sr-note'));
+      if (kind === 'trains') card.append(el('p',`${item.id} • ${item.from} → ${item.to} • ${item.departure}–${clock(item.departure,item.minutes)} • Max ${limits[item.id] ?? 10} bookings per date • Base timetable: ${trainDates[item.id]||'Not scheduled'} • ${item.active?'Active':'Inactive'}`,'sr-note'));
       if (kind === 'stations') card.append(el('p',`${item.code} • ${item.fullName}`,'sr-note'));
       card.append(row(
         btn('Edit',()=>editItem(kind,index)),
@@ -3084,14 +3121,13 @@
         const serviceList=Array.isArray(routeData.trains)?routeData.trains:[];
         const nextRouteDetails=new Map(serviceList.map(service=>[service.id,service]));
         results=serviceList.map(service=>{
-          const base=live.trains.find(train=>train.id===service.id);
-          if(!base)return null;
+          const base=live.trains.find(train=>String(train.id)===String(service.id))||{id:service.id,name:service.name};
           const availability={};
           for(const [code,details] of Object.entries(service.classes||{})){
             const open=Number(details.seats)||0;
             availability[code]=open>0?open:(details.queue==='RAC'||details.queue==='WAITLIST'?1:0);
           }
-          return {...base,from:service.from,to:service.to,
+          return {...base,id:service.id,name:service.name,classes:Object.keys(service.classes||{}),from:service.from,to:service.to,
             departure:service.departure,minutes:service.minutes,
             date:travelDate,quota,availabilityError:false,
             available:availability,routeStops:service.stops,
@@ -3158,7 +3194,7 @@
         ...train,from:selectedRoute.from,to:selectedRoute.to,
         departure:selectedRoute.departure,minutes:selectedRoute.minutes,
         coach:coachButton.dataset.coach,
-        date:$('date')?.value,quota:$('quota')?.value||'GN'
+        date:selectedRoute.journeyDate||$('date')?.value,quota:$('quota')?.value||'GN'
       });
     })().catch(err=>{
       console.error('Swift Rail Book Now:',err);
