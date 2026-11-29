@@ -551,6 +551,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(relevantTickets(t,date,['RAC','Waitlisted'],code).some(b=>{const prior=ticketLeg(t,b);return prior&&overlap(prior,leg);}))return 0;
     return available(t,date,code,from,to);
   }
+  // A staff-approved VIKALP move is an existing PNR, not a public sale.
+  // Permit it into a chart-closed service only if the target was not sold out,
+  // still has normal confirmed quota/physical vacancy, and has not departed.
+  function vikalpTransferSeats(t,date,code,from,to){
+    const control=journeyControl(t,date);
+    if(control?.lock_reason==='CAPACITY_REACHED'||manualRegret(t.id)||admittedCount(t,date)>=admissionCap(t)||Date.now()>=departureEpoch(t,date))return 0;
+    const leg=routeLeg(t,from,to);if(!leg)return 0;
+    if(relevantTickets(t,date,['RAC','Waitlisted'],code).some(b=>{const prior=ticketLeg(t,b);return prior&&overlap(prior,leg);}))return 0;
+    return available(t,date,code,from,to);
+  }
   function chartPrepare(t,date,now){
     const dep=departureEpoch(t,date),cutoff=chartEpoch(t,date);
     if(!Number.isFinite(dep)||now<cutoff||now>=dep)return null;
@@ -709,7 +719,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const leg=routeLeg(candidate,b.from,b.to);
         if(!leg)return null;
         if(!boardableStops(candidate,b.from,b.to).some(stop=>stop.name===(b.boardingAt||b.from)))return null;
-        const seats=publicSeats(candidate,b.date,b.coach,leg.from,leg.to);
+        const seats=vikalpTransferSeats(candidate,b.date,b.coach,leg.from,leg.to);
         if(seats<=0)return null;
         const selected=choose({...b,trainId:candidate.id});
         if(!selected)return null;
@@ -2152,9 +2162,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       // Station/coach/route constraints are independently enforced above.
       const checked=next;
       const priorId=old?orig:merged.id;
-      const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed')").all(priorId).map(r=>r.date);
-      const maxUsed=journeyDates.reduce((largest,date)=>Math.max(largest,peakCount(old||merged,date,routeLeg(old||merged,(old||merged).from,(old||merged).to))),0);
-      if(maxUsed>cap)fail(409,`Already ${maxUsed} simultaneous active bookings on a route section; raise the train-wide limit.`);
+      const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(priorId).map(r=>r.date);
+      const maxUsed=journeyDates.reduce((largest,date)=>Math.max(largest,count(priorId,date,['Pending','Confirmed','RAC','Waitlisted'])),0);
+      // Final chart confirmations may exceed the initial confirmed quota.
+      // The initial quota can remain unchanged after chart preparation.
+      if(cap!==limit(priorId)&&maxUsed>cap+RAC_SLOTS_PER_TRAIN+WAITING_SLOTS_PER_TRAIN)
+        fail(409,`Already ${maxUsed} active reservations; the new confirmed quota plus RAC/WL must accommodate them.`);
       const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(priorId).map(x=>JSON.parse(x.body));
       if(bookings.some(ticket=>ticket.date!==selectedDate))
         fail(409,'Active tickets exist on a different date. Resolve those bookings before changing this train’s scheduled date.');
@@ -2291,7 +2304,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const targetBoarding=boardableStops(target,old.from,old.to)
           .some(stop=>stop.name===(old.boardingAt||old.from));
         if(!targetBoarding)fail(409,'Alternative train does not stop at the selected boarding station.');
-        if(!leg || publicSeats(target,old.date,old.coach,leg.from,leg.to)<=0)
+        if(!leg || vikalpTransferSeats(target,old.date,old.coach,leg.from,leg.to)<=0)
           fail(409,'Alternate train has no eligible free seats now.');
         const selected=choose({...old,trainId:target.id});
         const chosenCoach=selected&&classCoaches(target,old.coach).find(c=>c.id===selected.coachId);
@@ -2314,6 +2327,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(updated.changes!==1)fail(409,'Booking was changed during transfer. No change was applied.');
         // A released original booking/queue slot should advance existing RAC/WL.
         promoteQueues(source,old.date);
+        if(admittedCount(target,old.date)>=admissionCap(target))sealJourney(target,old.date,'CAPACITY_REACHED');
         db.exec('COMMIT');result=moved;
       }catch(error){db.exec('ROLLBACK');throw error;}
       audit(admin,'VIKALP confirmed '+pnr+': '+result.vikalpOriginalTrainId+' -> '+result.trainId+
