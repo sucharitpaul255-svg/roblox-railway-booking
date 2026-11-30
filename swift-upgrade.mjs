@@ -1216,10 +1216,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       .text('SWIFT RAIL RESERVATION',143,103,{width:308,align:'center'});
     doc.font('Helvetica-Bold').fontSize(11).fillColor(NAVY)
       .text('Journey Booking Confirmation',142,118,{width:310,align:'center'});
-    doc.font('Helvetica-Bold').fontSize(8.8).fillColor(chart.chartPreparedAt?GREEN:ORANGE)
-      .text(chart.chartStatus,142,134,{width:310,align:'center'});
-    doc.font('Helvetica').fontSize(8.2).fillColor(GRAY)
-      .text((chart.chartPreparedAt?'Prepared: ':'As of: ')+chartStamp(chart),142,146,{width:310,align:'center'});
+    const chartLine=chart.chartStatus+' | '+(chart.chartPreparedAt?'Prepared: ':'As of: ')+chartStamp(chart);
+    doc.font('Helvetica-Bold').fontSize(8).fillColor(chart.chartPreparedAt?GREEN:ORANGE)
+      .text(chartLine,142,139,{width:310,align:'center',height:20,ellipsis:true});
     line(160);
     // IRCTC-like three-stage journey summary but with Swift Rail branding.
     const from=b.from||b.trainOrigin;
