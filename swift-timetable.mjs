@@ -77,9 +77,11 @@ function headerInfo(row,resolve){
   const departure=h.findIndex(x=>/^(dep|depart|departure|deptime|departuretime|origindeparture|starttime|scheduleddeparture)$/.test(normalize(x)));
   const arrival=h.findIndex(x=>/^(arr|arrival|arrtime|arrivaltime|destinationarrival|endtime|scheduledarrival)$/.test(normalize(x)));
   if([origin,dest,departure,arrival].every(i=>i>=0)){
-    const known=new Set([train,trip,route,origin,dest,departure,arrival,...columns.map(c=>c.index)]);
-    const other=h.map((name,index)=>({name,index})).filter(x=>x.name&&!known.has(x.index)&&!/^(trainname|name|dir|direction|type|category|class|platform|remarks|notes|duration|traveltime|runtime|halt|haltminutes|stopduration|serialno|srno|sno|priority|speed|distance|date|journeydate|day)$/.test(normalize(x.name)));
-    return {kind:'compact',train,trip,route,origin,dest,departure,arrival,columns,other};
+    const serviceType=h.findIndex(x=>/^(type|servicetype|stoptype|stoppingpattern|stoppattern)$/.test(normalize(x)));
+    const cycle=h.findIndex(x=>/^(cycle|runcycle|runphase)$/.test(normalize(x)));
+    const known=new Set([train,trip,route,origin,dest,departure,arrival,serviceType,cycle,...columns.map(c=>c.index)]);
+    const other=h.map((name,index)=>({name,index})).filter(x=>x.name&&!known.has(x.index)&&!/^(trainname|name|dir|direction|type|category|class|platform|remarks|notes|duration|traveltime|runtime(?:min|mins|minutes)?|halt|haltminutes|stopduration|serialno|srno|sno|priority|speed|distance|date|journeydate|day)$/.test(normalize(x.name)));
+    return {kind:'compact',train,trip,route,origin,dest,departure,arrival,columns,other,serviceType,cycle};
   }
   if(new Set(columns.map(x=>x.station.code)).size>=2){
     const known=new Set(columns.map(x=>x.index));
@@ -139,6 +141,28 @@ function ingestCell(event,kind,value){
     }
     if(times.length!==1||hasArr&&hasDep)throw Error('Ambiguous timetable cell at '+event.station.name);
     mergeEvent(event,hasArr?'arr':hasDep?'dep':'single',times[0]);
+  }
+}
+// Dispatch Type controls passenger stops; Cycle describes the listed run,
+// not an instruction to invent a return journey or departure time.
+function dispatchType(value){
+  const key=normalize(value);
+  if(/^(allstop|allstops|stopsall|allstations)$/.test(key))return 'All-Stop';
+  if(/^(1stop|onestop|singlestop)$/.test(key))return '1-Stop';
+  if(/^(nonstop|direct|0stop|nostop)$/.test(key))return 'Non-Stop';
+  return '';
+}
+function validateDispatchStops(candidate,events,type,resolve){
+  if(!type)return;
+  const sul=resolve('SUL'),lub=resolve('LUB');
+  const stops=new Set(candidate.stops.map(s=>s.code));
+  if(type==='Non-Stop'&&stops.size)throw Error('Non-Stop conflicts with passenger halt timings.');
+  if(type==='1-Stop'&&(!lub||stops.size!==1||!stops.has(lub.code)))throw Error('1-Stop requires exactly one passenger halt at Ludhiana Bypass.');
+  if(type==='All-Stop'){
+    if(!sul||!lub)throw Error('All-Stop requires configured Sulivar and Ludhiana Bypass stations.');
+    const endpoints=new Set([resolve(candidate.from)?.code,resolve(candidate.to)?.code]);
+    const intermediate=[...events.values()].filter(e=>!endpoints.has(e.station.code));
+    if([sul,lub].some(st=>!endpoints.has(st.code)&&!stops.has(st.code))||intermediate.some(e=>!stops.has(e.station.code)))throw Error('All-Stop requires arrival/departure at every listed intermediate station.');
   }
 }
 function findTrain(trains,value){
@@ -327,7 +351,12 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
               inferred++;
             }
           }
-          out.push(buildCandidate(train,events,info.route<0?'':row[info.route],trip,source,resolve));
+          const candidate=buildCandidate(train,events,info.route<0?'':row[info.route],trip,source,resolve);
+          const serviceType=dispatchType(info.serviceType>=0?row[info.serviceType]:'');
+          const cycleRaw=info.cycle>=0?text(row[info.cycle]):'',cycleKey=normalize(cycleRaw);
+          const cycle=cycleKey==='base'?'Base':cycleKey==='cycle'?'Cycle':'';
+          validateDispatchStops(candidate,events,serviceType,resolve);
+          out.push({...candidate,...(serviceType?{serviceType}:{}),...(cycle?{cycle}:{}),...(cycle&&!candidate.trip?{trip:cycle}:{})});
           if(inferred)warnings.push(source+': '+inferred+' stop departure/arrival time(s) derived using the workbook halt setting ('+halt+' min). Verify before applying.');
         }else if(info.kind==='matrix'){
           const events=new Map();
