@@ -2076,18 +2076,26 @@
           resultArea.append(warnings);
         }
         if(preview.changed)resultArea.append(el('p',preview.station+' • '+preview.minutes+' min halt • '+preview.changed+' journeys adjusted. All later timings recalculated.','sr-good'));
-        if(preview.coverage){const c=preview.coverage;resultArea.append(el('p',c.terminals.length===2?'Detected: '+c.up+' UP • '+c.down+' DOWN • '+c.other+' other routes':'Detected '+c.total+' distinct train numbers','sr-note'));}
+        if(preview.coverage){const c=preview.coverage;resultArea.append(el('p',c.total+' departures • '+(c.uniqueTrainCount??c.total)+' unique train numbers'+(c.terminals.length===2?' • '+c.up+' UP • '+c.down+' DOWN • '+c.other+' other routes':''),'sr-note'));}
         const groups=new Map(),selectors=[];
         for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
+        const multiRunImport=!!preview.fullImport&&[...groups.values()].some(rows=>rows.length>1);
+        if(multiRunImport){
+          const notice=el('div',undefined,'sr-card');
+          notice.append(el('h3','All departures detected — multiple runs'),el('p','This file contains multiple departures for the same train number. The current booking engine stores one journey per train number per date. Publishing is disabled to prevent losing or overwriting a departure.','sr-error'));
+          for(const [id,rows] of groups)if(rows.length>1)notice.append(el('p',id+' • '+rows.map(c=>c.departure).sort().join(' / '),'sr-note'));
+          resultArea.append(notice);
+        }
         for(const [id,choices] of groups){
           const card=el('div',undefined,'sr-card');card.append(el('strong',id+' • '+choices[0].trainName));
           const safe=choices.filter(c=>!c.blocked);
           const options=[{value:'',label:preview.fullImport?'Resolve this journey':'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
           const pick=selectField(choices.length>1?'Choose one run explicitly':'Detected journey',options,priorChoices.has(id)?(safe.some(c=>c.candidateId===priorChoices.get(id))?priorChoices.get(id):''):(choices.length===1&&safe.length===1?safe[0].candidateId:''));
           selectors.push({id,input:pick.input});
-          if(!preview.fullImport||choices.length!==1||safe.length!==1)card.append(pick.wrapper);
+          if(!multiRunImport&&(!preview.fullImport||choices.length!==1||safe.length!==1))card.append(pick.wrapper);
           for(const c of choices){
-            card.append(el('p',(c.trip?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
+            if(c.serviceType||c.cycle)card.append(el('p',[c.serviceType,c.cycle].filter(Boolean).join(' • '),'sr-note'));
+            card.append(el('p',(c.trip&&!c.cycle?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
             card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
             if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
             if(c.blocked)card.append(el('p','Cannot publish: '+c.blocked,'sr-error'));
@@ -2095,7 +2103,7 @@
           resultArea.append(card);
         }
         const selectionStatus=el('p','','sr-note');
-        if(preview.fullImport)resultArea.append(selectionStatus);
+        if(preview.fullImport&&!multiRunImport)resultArea.append(selectionStatus);
         const apply=btn(preview.fullImport?'Publish complete timetable':'Apply selected timetable',async()=>{
           const ids=selectors.map(x=>x.input.value).filter(Boolean);
           if(!ids.length)throw Error('Select at least one valid journey.');
@@ -2115,8 +2123,8 @@
         },'primary');
         function updateCoverage(){const n=selectors.filter(s=>s.input.value).length,total=preview.sourceTrainNumbers?.length||groups.size,rejected=preview.rejectedCount??preview.rejected?.length??0;selectionStatus.textContent=n+' of '+total+' source train numbers ready • '+rejected+' unresolved rows';apply.disabled=!n||(preview.fullImport&&(n!==total||!!rejected));}
         if(preview.fullImport){for(const s of selectors)s.input.addEventListener('change',updateCoverage);updateCoverage();}
-        if(groups.size)resultArea.append(apply);
-        if(allowEdits&&groups.size){
+        if(groups.size&&!multiRunImport)resultArea.append(apply);
+        if(allowEdits&&groups.size&&!multiRunImport){
           const editor=makeHaltEditor('Edit halt time in this preview',async(code,minutes)=>{
             apply.disabled=true;scanButton.disabled=true;
             try{
@@ -2133,7 +2141,7 @@
   async function timetableImport(request){
     const out=page('Smart Timetable Import');
     out.append(el('p','Upload .xlsx or a text-based PDF (maximum 2 MB). The importer recognises train numbers, station columns, ARR/DEP/PASS cells, paired arrival/departure columns and midnight crossings. Passing stations are not passenger stops. No paid AI API is needed.','sr-note'));
-    out.append(el('p','Side-by-side UP and DOWN tables, separate sheets and supported ARR/DEP formats are scanned independently. Only existing train numbers can be updated. One journey per train per date; ambiguous timings and image-only PDFs are not guessed.','sr-note'));
+    out.append(el('p','Side-by-side UP and DOWN tables, separate sheets, ARR/DEP and chronological dispatch tables with Type and Cycle are supported. All departure rows are detected. Publishing currently requires one journey per train number per date. Image-only PDFs and ambiguous timings are not guessed.','sr-note'));
     const panel=el('div',undefined,'sr-card');
     const file=field('Upload Excel (.xlsx) or PDF (.pdf)','','file');
     file.input.accept='.xlsx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
