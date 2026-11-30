@@ -350,18 +350,33 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       roles:roles.filter(role=>role.id!==env.DISCORD_GUILD_ID).map(role=>({id:role.id,name:role.name,mentionable:!!role.mentionable})).sort((a,b)=>a.name.localeCompare(b.name))
     };
   }
-  async function postBookingAnnouncement(isNowOpen,channelId,roleId){
-    const label=isNowOpen?'BOOKINGS NOW OPEN':'BOOKINGS NOW CLOSED';
+  function bookingAnnouncementDate(epoch){
+    return new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(epoch)).replace(',','')+' IST';
+  }
+  // Shared by the preview endpoint and the actual Discord sender.
+  function buildBookingAnnouncement(isNowOpen,schedule=null){
+    const window=!!schedule&&Number.isFinite(schedule.openAt)&&Number.isFinite(schedule.closeAt)&&schedule.openAt<schedule.closeAt;
     const description=isNowOpen
-      ? '**Swift Rail virtual ticket booking is now OPEN!** 🚆\n\n✨ Choose your train, travel date and coach, then complete the free demo booking process.\n✅ Available tickets receive instant seat allotment. RAC and waiting list are processed at final chart preparation.'
-      : '**Swift Rail virtual ticket booking is now CLOSED.** 🔒\n\n⏳ New booking requests are temporarily unavailable. Please follow this channel for future announcements.';
+      ? ['**Swift Rail ticket bookings are now OPEN!** 🚆',
+         '🎟️ Choose your train, journey date and coach to reserve your virtual ticket for free.',
+         window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 **Closing time:** Not scheduled. Please watch this channel for updates.',
+         '⚡ **Live Automatic Seat Allotment**\nAvailable seats are assigned instantly. No manual pending approval is required for normal reservations. When confirmed seats are full, eligible bookings enter RAC or Waiting List, subject to availability and final chart preparation.',
+         '🌐 **Booking Website:** '+publicBase,
+         '⚠️ **Booking Guidelines**\n• Use your correct Roblox username and journey details.\n• Do not spam or submit duplicate reservations.\n• Availability is live; individual trains may reach REGRET before the global window closes.',
+         '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'].join('\n\n')
+      : ['**Swift Rail ticket bookings are now CLOSED.** 🔒',
+         window?'🕒 **Scheduled closing:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
+         '🎟️ New reservations are currently unavailable. Existing tickets remain valid subject to their individual reservation status. RAC and Waiting List passengers should check their latest ticket status and final chart.',
+         '📢 The next booking window will be announced in this channel. Please check official updates before planning your journey.',
+         '🌐 **Booking Website:** '+publicBase,
+         'Thank you for travelling with Swift Rail!',
+         '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'].join('\n\n');
+    return {title:isNowOpen?'🟢 BOOKINGS NOW OPEN':'🔴 BOOKINGS NOW CLOSED',description,
+      color:isNowOpen?0x16a34a:0xdc2626,footer:{text:'Swift Rail • Booking Status Announcement'},url:publicBase};
+  }
+  async function postBookingAnnouncement(isNowOpen,channelId,roleId,schedule=null){
+    const embed={...buildBookingAnnouncement(isNowOpen,schedule),timestamp:new Date().toISOString()};
     const content=roleId?`<@&${roleId}>`:'';
-    const embed={title:`${isNowOpen?'🟢':'🔴'} ${label}`,
-      description:`${description}\n\n🌐 **Booking Website:** ${publicBase}\n\n⚠️ **Booking Rules**\n• Do not spam or submit duplicate booking requests.\n• Use genuine Roblox usernames and accurate virtual journey details.\n• Abuse or repeated spam may result in strict action by the moderation team.\n\n*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*`,
-      color:isNowOpen?0x16a34a:0xdc2626,
-      footer:{text:'Swift Rail • Booking Status Announcement'},timestamp:new Date().toISOString(),
-      url:publicBase
-    };
     const payload={content,embeds:[embed],allowed_mentions:{roles:roleId?[roleId]:[],users:[],replied_user:false}};
     return discordRequest(`/channels/${encodeURIComponent(channelId)}/messages`,{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
@@ -654,7 +669,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const channel=announceSetting('announce_channel_id'),role=announceSetting('announce_role_id');
     if(!snowflake(channel)||!snowflake(role))return;
     scheduleAnnouncing=true;
-    try{await postBookingAnnouncement(open,channel,role);}
+    try{await postBookingAnnouncement(open,channel,role,schedule);}
     catch(error){console.warn('Swift Rail scheduled booking announcement failed: '+String(error.name||'Error'));}
     finally{scheduleAnnouncing=false;}
   }
@@ -1777,18 +1792,30 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       await auth(req,true);
       return send(res,200,{open:isOpen(),schedule:bookingSchedule(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:automationTrains().map(journeyAutomationState)});
     }
+    if(p==='/api/admin/booking-announcement-preview'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);let schedule=null;
+      if(input.mode==='scheduled'){
+        const openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
+        if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt)fail(400,'Choose valid opening and closing times (IST).');
+        schedule={openAt,closeAt};
+      }else if(input.mode!=='manual')fail(400,'Choose manual or scheduled preview.');
+      return send(res,200,{opening:buildBookingAnnouncement(true,schedule),closing:buildBookingAnnouncement(false,schedule),roleId:announceSetting('announce_role_id'),channelId:announceSetting('announce_channel_id')});
+    }
     if(p==='/api/admin/booking-schedule'&&req.method==='PUT'){
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req),openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
       if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt||closeAt<=Date.now())fail(400,'Choose a valid IST opening and future closing date/time. Closing must follow opening.');
       const schedule={opens:String(input.opens),closes:String(input.closes),openAt,closeAt};
+      const wasOpen=isOpen();
       db.exec('BEGIN IMMEDIATE');
       try{
         setSetting('booking_schedule',JSON.stringify(schedule));
-        setSetting('booking_schedule_observed',openAt+':'+closeAt+':'+(isOpen()?'1':'0'));
+        setSetting('booking_schedule_observed',openAt+':'+closeAt+':'+(isOpen()&&wasOpen?'1':'0'));
         audit(admin,'Scheduled booking window (IST): '+schedule.opens+' to '+schedule.closes);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
+      if(isOpen()&&!wasOpen)void tickBookingWindow().catch(error=>console.warn('Swift Rail booking window:',String(error.name||'Error')));
       return send(res,200,{ok:true,schedule,open:isOpen()});
     }
 
