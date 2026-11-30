@@ -330,6 +330,10 @@
     background:var(--sr-ui-control);color:var(--sr-ui-ink);border:1px solid var(--sr-ui-line);
   }
   #modalContent .ticket-actions .sr-chart-refresh:hover:not(:disabled){background:var(--sr-ui-hover);border-color:var(--sr-ui-focus)}
+  #modalContent .ticket-box .sr-chart-refresh{display:inline-flex;align-items:center;justify-content:center;margin-top:12px;min-height:44px}
+  :root[data-theme="light"] #modalContent .ticket-actions button:disabled{opacity:1;background:var(--sr-ui-disabled-bg);color:var(--sr-ui-disabled);border:1px solid var(--sr-ui-line);cursor:not-allowed}
+  :root[data-theme="light"] #modalContent .ticket-actions .danger:not(:disabled){color:var(--sr-ui-error)}
+  :root[data-theme="dark"] #editError{color:var(--sr-ui-error)!important}
   #modalContent .ticket-actions .sr-chart-refresh::before{content:'↻';font-size:20px;line-height:1;font-weight:700}
   #modalContent .ticket-actions{align-items:stretch}
   .sr-chart-refresh:disabled,.sr-ui-button:disabled{cursor:not-allowed;transform:none}
@@ -367,6 +371,7 @@
   :root[data-theme="dark"] .sr-crop-v2-window button.primary:hover:not(:disabled){background:#ffc18c;color:#24170f}
   :root[data-theme="dark"] #sr-panel button.danger:hover:not(:disabled){background:#a83b47}
   :root[data-theme="dark"] #sr-panel .sr-seats button{background:var(--sr-ui-good-bg);color:var(--sr-ui-good);border-color:#548a70}
+  :root[data-theme="dark"] #sr-panel .sr-seats button:hover:not(:disabled):not([aria-pressed=true]){background:#214e41;color:var(--sr-ui-good)}
   :root[data-theme="dark"] #sr-panel .sr-seats button[aria-pressed=true]{background:#245a91;color:#fff;border-color:#9ccaff}
   :root[data-theme="dark"] #sr-panel .sr-seats button:disabled{background:var(--sr-ui-error-bg);color:var(--sr-ui-error);border-color:#b76a76;opacity:1}
   :root[data-theme="dark"] #sr-booking-wizard .srw-step{background:var(--sr-ui-card);color:var(--sr-ui-muted)}
@@ -403,7 +408,7 @@
   :root[data-theme="dark"] .coach-tile:disabled{opacity:1;cursor:not-allowed}
   :root[data-theme="dark"] .coach-tile.sr-departed .coach-seats{background:var(--sr-ui-error-bg);color:var(--sr-ui-error)}
   :root[data-theme="dark"] .coach-tile:disabled .coach-action{color:var(--sr-ui-muted)}
-  :root[data-theme="dark"] :is(#sr-panel,#sr-booking-wizard,#modalContent) button:disabled:not(.coach-tile):not([aria-pressed]):not(.sr-smv2-seat):not(.sr-map-seat){
+  :root[data-theme="dark"] :is(#sr-panel,#sr-booking-wizard,#modalContent) button:disabled:not(.coach-tile):not([aria-pressed]):not(.sr-smv2-seat):not(.sr-map-seat):not(.sr-seats button){
     opacity:1;background:var(--sr-ui-disabled-bg);color:var(--sr-ui-disabled);border-color:var(--sr-ui-line);cursor:not-allowed;box-shadow:none;
   }
   :root[data-theme="dark"] :is(#sr-panel,#sr-booking-wizard,#modalContent) :is(input,textarea):not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]){
