@@ -80,7 +80,7 @@ function headerInfo(row,resolve){
     const serviceType=h.findIndex(x=>/^(type|servicetype|stoptype|stoppingpattern|stoppattern)$/.test(normalize(x)));
     const cycle=h.findIndex(x=>/^(cycle|runcycle|runphase)$/.test(normalize(x)));
     const known=new Set([train,trip,route,origin,dest,departure,arrival,serviceType,cycle,...columns.map(c=>c.index)]);
-    const other=h.map((name,index)=>({name,index})).filter(x=>x.name&&!known.has(x.index)&&!/^(trainname|name|dir|direction|type|category|class|platform|remarks|notes|duration|traveltime|runtime(?:min|mins|minutes)?|halt|haltminutes|stopduration|serialno|srno|sno|priority|speed|distance|date|journeydate|day)$/.test(normalize(x.name)));
+    const other=h.map((name,index)=>({name,index})).filter(x=>x.name&&!known.has(x.index)&&!/^(trainname|name|dir|direction|type|category|class|platform|remarks|notes|duration|traveltime|runtime(?:min|mins|minutes)?|lp(?:linked)?|alp(?:linked)?|overtakeloopnotes|overtakenotes|loopnotes|halt|haltminutes|stopduration|serialno|srno|sno|priority|speed|distance|date|journeydate|day)$/.test(normalize(x.name)));
     return {kind:'compact',train,trip,route,origin,dest,departure,arrival,columns,other,serviceType,cycle};
   }
   if(new Set(columns.map(x=>x.station.code)).size>=2){
@@ -294,7 +294,48 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
       }
     }
   }
-  for(const sheet of chosen){
+  // A chronological dispatch master is authoritative over its mirrored
+  // UP/DOWN board, but only if every board departure is represented in it.
+  function compactRows(sheet){
+    let info=null;const result=[];
+    for(let ri=0;ri<sheet.rows.length;ri++){
+      const row=sheet.rows[ri],header=headerInfo(row,resolve);
+      if(header){info=header;continue;}
+      if(!info||info.kind!=='compact')continue;
+      const raw=text(row[info.train]);
+      if(!raw||!/\d/.test(raw))continue;
+      const t=findTrain(trains,raw),from=resolve(row[info.origin]),to=resolve(row[info.dest]);
+      let times=[];try{times=readTimes(row[info.departure]);}catch{}
+      if(!from||!to||times.length!==1)continue;
+      const time=times[0],id=t?String(t.id):numberKey(raw);
+      result.push({sheet,ri,id,from:from.code,to:to.code,when:(time.day??0)*1440+time.minute,dispatch:info.cycle>=0&&info.serviceType>=0});
+    }
+    return result;
+  }
+  const compactBySheet=new Map(chosen.map(sheet=>[sheet,compactRows(sheet)]));
+  const masters=chosen.filter(sheet=>/master.*chronological|chronological.*dispatch/i.test(sheet.name)&&compactBySheet.get(sheet).some(r=>r.dispatch));
+  const signature=r=>JSON.stringify([r.id,r.from,r.to,r.when]);
+  const masterKeys=new Set(masters.flatMap(sheet=>compactBySheet.get(sheet).map(signature)));
+  const activeSheets=chosen.filter(sheet=>{
+    const rows=compactBySheet.get(sheet);
+    return !(/^dispatch board(?: table \d+ \(from row \d+\))?$/i.test(sheet.name)&&rows.length&&masterKeys.size&&rows.every(r=>masterKeys.has(signature(r))));
+  });
+  // Keep the earliest listed service in each direction for each registered
+  // train number. The return service has its own registered number in Swift
+  // Rail; never manufacture a return number or silently combine reverse runs.
+  const dispatchRows=activeSheets.flatMap(sheet=>compactBySheet.get(sheet)).filter(r=>r.dispatch);
+  const first=new Map(),ignoredBySheet=new Map();
+  for(const row of dispatchRows.sort((a,b)=>a.when-b.when)){
+    const key=JSON.stringify([row.id,row.from,row.to]);
+    const earlier=first.get(key);
+    if(!earlier){first.set(key,row);continue;}
+    if(row.when===earlier.when)continue; // duplicate views are deduplicated later
+    if(!ignoredBySheet.has(row.sheet))ignoredBySheet.set(row.sheet,new Set());
+    ignoredBySheet.get(row.sheet).add(row.ri);
+  }
+  const ignoredRuns=[...ignoredBySheet.values()].reduce((n,rows)=>n+rows.size,0);
+  if(ignoredRuns)warnings.push(ignoredRuns+' later repeat departure(s) ignored; only the earliest listed outbound and separately numbered return services are imported.');
+  for(const sheet of activeSheets){
     let info=null,groups=new Map(),invalidGroups=new Set();
     const flush=()=>{
       for(const [key,g] of groups){
@@ -306,6 +347,7 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
     };
     for(let ri=0;ri<sheet.rows.length;ri++){
       if(++rowsSeen>MAX_ROWS)throw Error('Timetable exceeds '+MAX_ROWS+' rows');
+      if(ignoredBySheet.get(sheet)?.has(ri))continue;
       const row=sheet.rows[ri];
       const detected=headerInfo(row,resolve);
       if(detected){flush();info={...detected,direction:row.findIndex(x=>/^(dir|direction)$/.test(normalize(x)))};continue;}
@@ -391,7 +433,7 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
   }
   if(candidates.length>300)throw Error('Maximum 300 detected journeys per upload');
   if(!candidates.length)warnings.unshift('No complete timetable found. Use a supported train/station table with explicit arrival and departure times.');
-  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length,detectedRows,sourceTrainNumbers:[...sourceNumbers],rejectedCount:rejected.length,rejected:rejected.slice(0,300)};
+  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length,detectedRows,ignoredRuns,sourceTrainNumbers:[...sourceNumbers],rejectedCount:rejected.length,rejected:rejected.slice(0,300)};
 }
 // Text-based PDF tables exported from a spreadsheet: infer column positions from
 // the visible header and append wrapped station cells to their preceding row.
