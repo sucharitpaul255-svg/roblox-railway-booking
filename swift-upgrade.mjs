@@ -580,6 +580,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const journeyControl=(t,date)=>db.prepare('SELECT locked_at,lock_reason,chart_at,chart_result FROM swift_journey_automation WHERE train_id=? AND journey_date=?').get(t.id,date);
   function sealJourney(t,date,reason,now=Date.now()){
     db.prepare('INSERT OR IGNORE INTO swift_journey_automation(train_id,journey_date,locked_at,lock_reason) VALUES(?,?,?,?)').run(t.id,date,new Date(now).toISOString(),reason);
+    // A later capacity seal must remain durable even if the chart already exists.
+    if(reason==='CAPACITY_REACHED')db.prepare("UPDATE swift_journey_automation SET lock_reason='CAPACITY_REACHED' WHERE train_id=? AND journey_date=? AND lock_reason='CHART_PREPARED'").run(t.id,date);
   }
   function journeyLocked(t,date,now=Date.now()){
     if(!t||!validDay(date))return false;
@@ -699,7 +701,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const date=journeyDate(t),dep=departureEpoch(t,date);
       if(!t.active||!Number.isFinite(dep)||now>=lastBoardingEpoch(t,date))continue;
       try{
-        if(!journeyControl(t,date)&&admittedCount(t,date)>=admissionCap(t))sealJourney(t,date,'CAPACITY_REACHED',now);
+        if(journeyControl(t,date)?.lock_reason!=='CAPACITY_REACHED'&&admittedCount(t,date)>=admissionCap(t))sealJourney(t,date,'CAPACITY_REACHED',now);
         const result=chartPrepare(t,date,now);
         if(result)console.info('Swift Rail final chart prepared: '+t.id+' / '+date+' • '+result.confirmed+' confirmed, '+result.remaining+' unconfirmed');
       }catch(error){console.warn('Swift Rail final chart failed: '+t.id+' • '+String(error.name||'Error'));}
@@ -2081,6 +2083,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         // AVAILABLE bookings are atomically confirmed, not VIKALP-eligible.
         const vikalpOpted=requestedVikalp && ['RAC','Waitlisted'].includes(assignedStatus);
         b={pnr:'SR'+crypto.randomBytes(4).toString('hex').toUpperCase(),userId:s.user.id,trainId:t.id,trainName:t.name,from:selectedLeg.from,boardingAt:selectedBoarding.name,boardingDeparture:selectedBoarding.departure,to:selectedLeg.to,trainOrigin:t.from,trainDestination:t.to,departure:selectedLeg.departure,minutes:selectedLeg.minutes,stopCount:selectedLeg.stops,date:data.date,coach:data.coach,quota:data.quota,passenger:String(data.passenger).trim(),discordUsername:s.user.username,robloxUsername:data.robloxUsername,preference:String(data.preference||'No preference').slice(0,60),foodPreference,vikalpOpted,boardingNote:String(data.boardingNote||'').slice(0,50),demoCardBrand,paymentType:'DEMO',coachId:null,coachNumber:null,seat:0,status:assignedStatus,queueNumber,waitlistType,createdAt:new Date().toISOString()};
+        // A slow checkout may cross either cutoff even after acquiring the write lock.
+        if(assertPublicRoute(currentTrain,data.date,selectedLeg.from,selectedLeg.to)!==bookingState)fail(409,'Booking availability changed. Refresh the train search.');
+        if(Date.now()>=stationDepartureEpoch(currentTrain,data.date,selectedBoarding.name,selectedLeg.to))fail(409,'TRAIN DEPARTED — your boarding station has already departed.');
         if(bookingState==='AFTER_CHART')b.chartPreparedAt=journeyControl(t,data.date)?.chart_at||null;
         db.prepare('INSERT INTO bookings VALUES(?,?,?,?,?,?,?,?)').run(b.pnr,s.user.id,t.id,b.date,b.coach,0,b.status,JSON.stringify(b));
         if(assignedStatus==='Pending'){
@@ -2093,6 +2098,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('UPDATE swift_demo_payments SET used_at=? WHERE token_hash=? AND used_at IS NULL').run(Date.now(), paymentHash);
         if(['RAC','Waitlisted'].includes(b.status))renumberQueues(t,data.date);
         if(admittedCount(t,data.date)>=admissionCap(t))sealJourney(t,data.date,'CAPACITY_REACHED');
+        const finalNow=Date.now();
+        if(finalNow>=stationDepartureEpoch(currentTrain,data.date,selectedLeg.from,selectedLeg.to)||finalNow>=stationDepartureEpoch(currentTrain,data.date,selectedBoarding.name,selectedLeg.to))fail(409,'TRAIN DEPARTED — the selected station departed during checkout. No ticket or PNR was issued.');
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
       if(b.status==='Confirmed')audit(s,(b.quota==='DP'?'Duty Pass':'General')+' auto-confirmed '+b.pnr+' • '+b.trainId+' / '+b.coachId+' / '+b.seat);
@@ -2517,7 +2524,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           // preserving the existing irreversible REGRET/chart rules.
           for(const t of changed){
             const date=journeyDate(t),now=Date.now();
-            if(t.active&&validDay(date)&&now<departureEpoch(t,date)&&admittedCount(t,date)>=admissionCap(t))sealJourney(t,date,'CAPACITY_REACHED',now);
+            if(t.active&&validDay(date)&&now<lastBoardingEpoch(t,date)&&admittedCount(t,date)>=admissionCap(t))sealJourney(t,date,'CAPACITY_REACHED',now);
           }
           audit(admin,'Bulk booking limit '+cap+' • '+changed.length+' of '+current.trains.length+' trains updated');
         }
