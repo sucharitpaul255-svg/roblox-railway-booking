@@ -2010,6 +2010,49 @@
     },'primary'));
     if(state.schedule)scheduled.append(el('p','Current window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
     out.append(scheduled);
+    const preview=el('div',undefined,'sr-card');
+    preview.append(el('h3','Discord announcement preview'),el('p','Preview the exact opening and closing message templates. No Discord messages are sent from this panel. Scheduled previews update as you change the dates.','sr-note'));
+    const previewMode=selectField('Preview mode',[{value:'scheduled',label:'Automatic booking window'},{value:'manual',label:'Manual opening / closing'}],state.schedule?'scheduled':'manual');
+    const previewArea=el('div');
+    let previewRequest=0,previewTimer;
+    function embedCard(label,embed){
+      const box=el('div');
+      Object.assign(box.style,{background:'#24272e',color:'#f3f4f6',borderLeft:'4px solid #'+embed.color.toString(16).padStart(6,'0'),borderRadius:'8px',padding:'16px',marginTop:'12px',overflowWrap:'anywhere'});
+      const heading=el('strong',embed.title);heading.style.fontSize='15px';
+      box.append(el('p',label),heading);
+      const content=el('div');
+      content.style.whiteSpace='pre-wrap';content.style.lineHeight='1.55';content.style.margin='12px 0';
+      // Render only known Markdown emphasis; no raw HTML is injected.
+      for(const part of embed.description.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g)){
+        if(part.startsWith('**')&&part.endsWith('**'))content.append(el('strong',part.slice(2,-2)));
+        else if(part.startsWith('*')&&part.endsWith('*'))content.append(el('em',part.slice(1,-1)));
+        else content.append(document.createTextNode(part));
+      }
+      const footer=el('small',embed.footer.text);footer.style.color='#c5c9d2';
+      box.append(content,footer);return box;
+    }
+    async function refreshPreview(){
+      const id=++previewRequest,mode=previewMode.input.value;
+      if(mode==='scheduled'&&(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)){
+        previewArea.replaceChildren(el('p','Choose a valid opening and closing date/time to preview the scheduled messages.','sr-note'));return;
+      }
+      previewArea.replaceChildren(el('p','Loading announcement preview…','sr-note'));
+      try{
+        const data=await api('/api/admin/booking-announcement-preview','POST',{mode,opens:opens.input.value,closes:closes.input.value});
+        if(id!==previewRequest||request!==version)return;
+        previewArea.replaceChildren(el('p',data.roleId&&data.channelId?'Configured Discord announcement role: '+data.roleId+' • Channel: '+data.channelId:'Discord announcement channel or role is not configured. Set both in Settings to send messages.','sr-note'),embedCard('Opening message',data.opening),embedCard('Closing message',data.closing));
+      }catch(e){if(id===previewRequest&&request===version)previewArea.replaceChildren(el('p',e.message||'Could not load preview.','sr-error'));}
+    }
+    function schedulePreview(){
+      previewMode.input.value='scheduled';
+      ++previewRequest;clearTimeout(previewTimer);
+      previewArea.replaceChildren(el('p','Updating preview…','sr-note'));
+      previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},250);
+    }
+    for(const input of [opens.input,closes.input])input.addEventListener('input',schedulePreview);
+    previewMode.input.addEventListener('change',()=>{clearTimeout(previewTimer);void refreshPreview();});
+    preview.append(previewMode.wrapper,btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();}),previewArea);
+    out.append(preview);void refreshPreview();
   }
   async function chartAutomation(request){
     page('Reservation & Chart Automation').append(el('p','Loading…','sr-note'));
