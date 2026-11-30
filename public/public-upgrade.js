@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '24.3-station-departure-clock';
+  window.SWIFT_RAIL_UI_VERSION = '24.4-duty-pass-multiple-roles';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -1677,36 +1677,84 @@
       })));
       out.append(card);
     }
-    // Only a configured Discord guild role can use Duty Pass. The backend
-    // verifies membership against Discord for every booking request.
+    // Explicit any-of role selection, validated against the configured guild.
     const roleCard=el('div',undefined,'sr-card');
-    roleCard.append(el('h3','Duty Pass / Staff Role Security'));
-    roleCard.append(el('p','Enter the Discord staff role ID. Only users with this exact role may book through Duty Pass. Leave blank to disable Duty Pass. Administrator access alone does not grant eligibility.','sr-note'));
-    const roleInput=field('Discord Staff Role ID','');
-    roleInput.input.placeholder='Example: 1234567890123456789';
-    roleInput.input.inputMode='numeric';
-    roleInput.input.maxLength=22;
-    roleCard.append(roleInput.wrapper);
-    const roleFeedback=el('p','','sr-note');
-    roleCard.append(roleFeedback);
-    const roleSave=btn('Save Duty Pass Role',async()=>{
-      const id=roleInput.input.value.trim();
-      if(id && !/^\d{16,22}$/.test(id))throw Error('Enter a valid Discord role ID, or leave empty to disable.');
-      roleSave.disabled=true;
-      try {
-        const saved=await api('/api/admin/duty-pass-role','PUT',{roleId:id});
-        roleFeedback.textContent=saved.configured?'Staff role saved. Server-side check active.':'Duty Pass quota disabled.';
-        roleFeedback.className='sr-good';
-      } finally {roleSave.disabled=false;}
-    },'primary');
-    roleCard.append(row(roleSave));
-    out.append(roleCard);
-    api('/api/admin/duty-pass-role').then(d=>{
-      if(roleInput.input.isConnected){
-        roleInput.input.value=d.roleId||'';
-        roleFeedback.textContent=d.configured?'Current role security is enabled.':'No role selected. Duty Pass is disabled.';
+    roleCard.append(el('h3','Duty Pass / Staff Role Security'),el('p','Select every Discord role that should be allowed to book Duty Pass tickets. Holding ANY one selected role is sufficient. Administrator access alone does not grant Duty Pass.','sr-note'));
+    const roleSearch=field('Search Discord server roles','');
+    roleSearch.input.placeholder='Search by role name…';
+    const roleList=el('div'),roleCount=el('p','','sr-note'),roleFeedback=el('p','Loading Discord server roles…','sr-note'),roleTestResult=el('p','','sr-note');
+    Object.assign(roleList.style,{maxHeight:'300px',overflowY:'auto',border:'1px solid var(--line,#dfc6ad)',borderRadius:'9px',padding:'8px'});
+    let selected=new Set(),roles=[],revision=null,loaded=false,busy=false,loadSequence=0;
+    function renderRoles(){
+      const filter=roleSearch.input.value.trim().toLowerCase();
+      roleList.replaceChildren();
+      for(const role of roles){
+        if(filter&&!role.name.toLowerCase().includes(filter))continue;
+        const label=el('label');Object.assign(label.style,{display:'flex',alignItems:'center',gap:'10px',padding:'8px 6px',cursor:'pointer',textTransform:'none',letterSpacing:'normal'});
+        const box=el('input');box.type='checkbox';box.checked=selected.has(role.id);box.disabled=busy;
+        Object.assign(box.style,{width:'17px',height:'17px',margin:'0',flex:'0 0 auto',accentColor:'#153965'});
+        box.addEventListener('change',()=>{if(box.checked)selected.add(role.id);else selected.delete(role.id);updateRoleCount();});
+        label.append(box,el('span',role.name));roleList.append(label);
       }
-    }).catch(e=>{if(roleFeedback.isConnected)roleFeedback.textContent='Could not load role setting: '+e.message;});
+      if(!roleList.childElementCount)roleList.append(el('p',loaded?'No matching roles.':'Role list not loaded.','sr-note'));
+      updateRoleCount();
+    }
+    function updateRoleCount(){
+      const missing=[...selected].filter(id=>!roles.some(role=>role.id===id));
+      roleCount.textContent=selected.size+' role(s) selected'+(missing.length?' • '+missing.length+' previously saved role(s) no longer in this server list':'');
+      roleSave.disabled=!loaded||busy||missing.length>0;
+      removeMissing.hidden=!loaded||!missing.length;
+    }
+    const roleSave=btn('Save Duty Pass Roles',async()=>{
+      if(!loaded||busy)return;
+      if(!selected.size&&!confirm('Disable Duty Pass for all users? Existing tickets will remain unchanged.'))return;
+      busy=true;renderRoles();
+      try{
+        const saved=await api('/api/admin/duty-pass-role','PUT',{roleIds:[...selected],revision});
+        revision=saved.revision;selected=new Set(saved.roleIds||[]);
+        roleFeedback.textContent=saved.configured?'Saved. Any selected role now grants Duty Pass eligibility.':'Duty Pass disabled. Existing tickets unchanged.';
+        roleFeedback.className='sr-good';
+        roleTestResult.textContent='';
+      }catch(e){roleFeedback.textContent=e.message||'Could not save roles.';roleFeedback.className='sr-error';}
+      finally{busy=false;renderRoles();}
+    },'primary');
+    const removeMissing=btn('Remove unavailable saved roles',()=>{
+      selected=new Set([...selected].filter(id=>roles.some(role=>role.id===id)));renderRoles();
+    });
+    removeMissing.hidden=true;
+    const roleRefresh=btn('Refresh server roles',async()=>{
+      if(busy)return;
+      if(loaded&&revision!==JSON.stringify([...selected].sort())&&!confirm('Discard unsaved role selection and reload?'))return;
+      await loadRoles();
+    });
+    const roleTest=btn('Test my Duty Pass access',async()=>{
+      roleTest.disabled=true;roleTestResult.className='sr-note';roleTestResult.textContent='Checking your signed-in Discord account against saved roles…';
+      try{
+        const d=await api('/api/admin/duty-pass-role/test');
+        if(!roleCard.isConnected)return;
+        const names=(d.matchedRoleIds||[]).map(id=>roles.find(role=>role.id===id)?.name||id);
+        roleTestResult.className=d.eligible?'sr-good':'sr-error';
+        roleTestResult.textContent=(d.eligible?'Eligible — ':'Not eligible — ')+d.message+' Account: '+d.account+(names.length?' • Matched: '+names.join(', '):'');
+      }catch(e){roleTestResult.className='sr-error';roleTestResult.textContent=e.message||'Role verification failed.';}
+      finally{roleTest.disabled=false;}
+    });
+    async function loadRoles(){
+      const seq=++loadSequence;loaded=false;busy=true;roleRefresh.disabled=true;
+      roleFeedback.className='sr-note';roleFeedback.textContent='Loading roles from Discord…';renderRoles();
+      try{
+        const data=await api('/api/admin/duty-pass-role');
+        if(seq!==loadSequence||!roleCard.isConnected)return;
+        selected=new Set(data.roleIds||[]);roles=Array.isArray(data.roles)?data.roles:[];revision=data.revision;
+        if(data.error||typeof revision!=='string')throw Error(data.error||'Update the Swift Rail backend to enable multiple roles.');
+        loaded=true;
+        roleFeedback.className='sr-note';
+        roleFeedback.textContent='Configured Discord server ID: '+data.guildId+' • '+roles.length+' selectable roles. '+(data.configured?'Existing role selection loaded.':'Duty Pass currently disabled.');
+      }catch(e){if(seq===loadSequence){roleFeedback.className='sr-error';roleFeedback.textContent='Could not load server roles: '+e.message+'. Existing permissions are unchanged.';}}
+      finally{if(seq===loadSequence){busy=false;roleRefresh.disabled=false;renderRoles();}}
+    }
+    roleSearch.input.addEventListener('input',renderRoles);
+    roleCard.append(roleSearch.wrapper,roleList,roleCount,roleFeedback,row(roleSave,roleRefresh,removeMissing),row(roleTest),roleTestResult);
+    out.append(roleCard);void loadRoles();
   }
   async function downloadBookingArchive(format,scope) {
     const url=`/api/admin/bookings/export.${format}?scope=${encodeURIComponent(scope)}`;
@@ -2667,7 +2715,7 @@
     if(train.quota==='DP'){
       const r=await fetch('/api/duty-pass-eligibility',{credentials:'same-origin',cache:'no-store'});
       const permission=await r.json();
-      if(!r.ok || !permission.eligible)throw Error('Duty Pass is restricted to members with the configured Discord staff role. Ask an administrator to configure this role in Admin Portal → Settings.');
+      if(!r.ok || !permission.eligible)throw Error(permission.message||permission.error||'Duty Pass requires at least one selected Discord staff role. Ask an administrator to check Settings.');
     }
     if(train.quota==='TQ'){
       throw Error('Tatkal is no longer available. Please select General quota.');
