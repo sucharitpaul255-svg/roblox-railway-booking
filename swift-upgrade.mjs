@@ -1847,7 +1847,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.1-simple-timetable-import',
+        backendVersion:'24.2-dispatch-format-reader',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2081,7 +2081,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return Array.from({length:days},(_,i)=>addDays(start,i));
     }
     function calendarSnapshot(c){
-      return {trainId:c.trainId,trainName:c.trainName,from:c.from,to:c.to,departure:c.departure,arrival:c.arrival,minutes:c.minutes,originDay:c.originDay||0,stops:c.stops.map(x=>({...x})),pass:c.pass||[]};
+      return {trainId:c.trainId,trainName:c.trainName,from:c.from,to:c.to,departure:c.departure,arrival:c.arrival,minutes:c.minutes,originDay:c.originDay||0,stops:c.stops.map(x=>({...x})),pass:c.pass||[],...(c.serviceType?{serviceType:c.serviceType}:{}),...(c.cycle?{cycle:c.cycle}:{})};
     }
     function sameSchedule(t,c){
       return !!t&&t.from===c.from&&t.to===c.to&&t.departure===c.departure&&Number(t.minutes)===c.minutes&&JSON.stringify(stopPlan(t).map(x=>[x.code,x.arrivalOffset,x.departureOffset]))===JSON.stringify(c.stops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]));
@@ -2117,16 +2117,23 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     function recordTimetable(admin,id,name,kind,start,end,payload){
       db.prepare('INSERT INTO swift_timetable_history_v1(id,created_at,owner,name,kind,start_date,end_date,body) VALUES(?,?,?,?,?,?,?,?)').run(id,new Date().toISOString(),String(admin.user.id),String(name||'Timetable').slice(0,180),kind,start||null,end||null,JSON.stringify(payload));
     }
+    function repeatedDispatches(candidates){
+      const byTrain=new Map();
+      for(const c of candidates){const key=JSON.stringify([c.trainId,c.originDay||0]);if(!byTrain.has(key))byTrain.set(key,[]);byTrain.get(key).push(c);}
+      return [...byTrain.values()].filter(rows=>rows.length>1).map(rows=>({trainId:rows[0].trainId,departures:rows.map(c=>c.departure).sort()}));
+    }
     function importCoverage(candidates,terminalCodes,expected){
       const pair=(terminalCodes||[]).map(code=>stationFor(code)?.name);
       const unique=new Map(candidates.map(c=>[c.trainId,c]));
-      const values=[...unique.values()];
+      const values=candidates;
       const up=pair.length===2?values.filter(c=>c.from===pair[0]&&c.to===pair[1]).length:0;
       const down=pair.length===2?values.filter(c=>c.from===pair[1]&&c.to===pair[0]).length:0;
-      return {total:values.length,up,down,other:values.length-up-down,terminals:pair,expected:expected||null};
+      return {total:values.length,uniqueTrainCount:unique.size,up,down,other:values.length-up-down,terminals:pair,expected:expected||null};
     }
     function assertImportComplete(preview,choices){
       if(!preview.fullImport)return;
+      const repeated=repeatedDispatches(preview.candidates);
+      if(repeated.length||new Set(preview.candidates.map(c=>c.trainId)).size!==preview.candidates.length)fail(409,'All departure rows were read, but this booking engine supports only one run per train number per import. Multiple runs must not overwrite each other. No schedules changed.');
       const all=new Set(preview.sourceTrainNumbers||preview.candidates.map(c=>c.trainId));
       const chosen=new Set(choices.map(c=>c.trainId));
       const missing=[...all].filter(id=>!chosen.has(id));
@@ -2210,7 +2217,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,...policy,sourceTrainNumbers:parsed.sourceTrainNumbers||[],rejectedCount:parsed.rejectedCount??(parsed.rejected||[]).length}));
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,...policy,coverage:importCoverage(candidates,terminalCodes),sourceTrainNumbers:parsed.sourceTrainNumbers||[],rejectedCount:parsed.rejectedCount??(parsed.rejected||[]).length,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
+      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,...policy,coverage:importCoverage(candidates,terminalCodes),repeatedRuns:repeatedDispatches(candidates),sourceTrainNumbers:parsed.sourceTrainNumbers||[],rejectedCount:parsed.rejectedCount??(parsed.rejected||[]).length,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
     }
     if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -2261,7 +2268,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
         db.exec('COMMIT');
-        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:preview.fullImport,terminalCodes:preview.terminalCodes,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,activateInactive:preview.activateInactive,coverage:importCoverage(candidates,preview.terminalCodes),matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:preview.fullImport,terminalCodes:preview.terminalCodes,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,activateInactive:preview.activateInactive,coverage:importCoverage(candidates,preview.terminalCodes),repeatedRuns:repeatedDispatches(candidates),matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
