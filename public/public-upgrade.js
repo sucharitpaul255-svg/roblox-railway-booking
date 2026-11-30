@@ -2063,7 +2063,7 @@
         resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' import notes • preview expires after 15 minutes.','sr-note'));
         if(preview.detectedRows!=null)resultArea.append(el('p',preview.detectedRows+' source rows scanned • '+preview.candidates.length+' valid distinct journeys • '+(preview.rejected||[]).length+' rejected rows','sr-note'));
         if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. Next-day departures retain their offsets.','sr-note'));
-        if(preview.mode==='library')resultArea.append(el('p','Save as a reusable timetable only. No live journey dates change until you schedule a rotation or apply a range.','sr-note'));
+
         if(preview.rejected?.length){
           const rejected=el('details');rejected.open=true;
           rejected.append(el('summary','Rows needing correction ('+preview.rejected.length+')'));
@@ -2076,36 +2076,36 @@
           resultArea.append(warnings);
         }
         if(preview.changed)resultArea.append(el('p',preview.station+' • '+preview.minutes+' min halt • '+preview.changed+' journeys adjusted. All later timings recalculated.','sr-good'));
-        if(preview.coverage){const c=preview.coverage;resultArea.append(el('p',c.terminals.length===2?'Detected: '+c.up+' UP • '+c.down+' DOWN • '+c.other+' other routes'+(c.expected?' • Expected '+c.expected+' each':''):'Detected '+c.total+' distinct train numbers','sr-note'));}
+        if(preview.coverage){const c=preview.coverage;resultArea.append(el('p',c.terminals.length===2?'Detected: '+c.up+' UP • '+c.down+' DOWN • '+c.other+' other routes':'Detected '+c.total+' distinct train numbers','sr-note'));}
         const groups=new Map(),selectors=[];
         for(const c of preview.candidates){if(!groups.has(c.trainId))groups.set(c.trainId,[]);groups.get(c.trainId).push(c);}
         for(const [id,choices] of groups){
           const card=el('div',undefined,'sr-card');card.append(el('strong',id+' • '+choices[0].trainName));
           const safe=choices.filter(c=>!c.blocked);
-          const options=[{value:'',label:'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
+          const options=[{value:'',label:preview.fullImport?'Resolve this journey':'Do not update this train'},...safe.map(c=>({value:c.candidateId,label:(c.trip?c.trip+' • ':'')+c.departure+' → '+c.arrival+' • '+c.date}))];
           const pick=selectField(choices.length>1?'Choose one run explicitly':'Detected journey',options,priorChoices.has(id)?(safe.some(c=>c.candidateId===priorChoices.get(id))?priorChoices.get(id):''):(choices.length===1&&safe.length===1?safe[0].candidateId:''));
           selectors.push({id,input:pick.input});
-          card.append(pick.wrapper);
+          if(!preview.fullImport||choices.length!==1||safe.length!==1)card.append(pick.wrapper);
           for(const c of choices){
             card.append(el('p',(c.trip?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
             card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
             if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
-            if(c.blocked)card.append(el('p','Protected: '+c.blocked,'sr-error'));
+            if(c.blocked)card.append(el('p','Cannot publish: '+c.blocked,'sr-error'));
           }
           resultArea.append(card);
         }
-        const selectionStatus=el('p','','sr-note'),partial=field('Allow partial import — explicitly skip unresolved or unselected trains',false,'checkbox');
-        if(preview.fullImport)resultArea.append(selectionStatus,partial.wrapper);
-        const apply=btn(preview.mode==='library'?'Save timetable to history':'Apply selected timetable atomically',async()=>{
+        const selectionStatus=el('p','','sr-note');
+        if(preview.fullImport)resultArea.append(selectionStatus);
+        const apply=btn(preview.fullImport?'Publish complete timetable':'Apply selected timetable',async()=>{
           const ids=selectors.map(x=>x.input.value).filter(Boolean);
           if(!ids.length)throw Error('Select at least one valid journey.');
-          if(preview.fullImport&&!partial.input.checked&&(ids.length!==groups.size||preview.rejected?.length))throw Error('Incomplete timetable. Resolve the missing trains or explicitly allow partial import.');
-          if(!confirm((preview.mode==='library'?'Save ':'Apply ')+ids.length+' selected train schedules?'+(preview.mode==='calendar'?' Existing unbooked dated services in this range may be replaced.':'')+' Existing bookings and coach configurations will be protected.'))return;
+          if(preview.fullImport&&(ids.length!==(preview.sourceTrainNumbers?.length||groups.size)||(preview.rejectedCount??preview.rejected?.length??0)))throw Error('Resolve the listed timetable rows before publishing.');
+          if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated.':'')+' Existing bookings and coach configurations will remain safe.'))return;
           apply.disabled=true;
           if(scanButton)scanButton.disabled=true;
           const editControls=[...resultArea.querySelectorAll('[data-halt-edit]')];editControls.forEach(x=>x.disabled=true);
           try{
-            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids,allowPartial:partial.input.checked});
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
             await refreshCatalog();
             if(request!==version)return;
             const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
@@ -2113,8 +2113,8 @@
             for(const day of r.published||[])resultArea.append(el('p',day.date+' — '+day.total+' published services verified'+(day.terminals.length===2?' ('+day.up+' UP / '+day.down+' DOWN / '+day.other+' other)':''),'sr-good'));
           }finally{if(preview.fullImport)updateCoverage();else apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
         },'primary');
-        function updateCoverage(){const n=selectors.filter(s=>s.input.value).length;selectionStatus.textContent=n+' of '+groups.size+' detected trains selected • '+(groups.size-n)+' not selected • '+(preview.rejected?.length||0)+' rejected rows';apply.disabled=!n||(preview.fullImport&&!partial.input.checked&&(n!==groups.size||!!preview.rejected?.length));}
-        if(preview.fullImport){for(const s of selectors)s.input.addEventListener('change',updateCoverage);partial.input.addEventListener('change',updateCoverage);updateCoverage();}
+        function updateCoverage(){const n=selectors.filter(s=>s.input.value).length,total=preview.sourceTrainNumbers?.length||groups.size,rejected=preview.rejectedCount??preview.rejected?.length??0;selectionStatus.textContent=n+' of '+total+' source train numbers ready • '+rejected+' unresolved rows';apply.disabled=!n||(preview.fullImport&&(n!==total||!!rejected));}
+        if(preview.fullImport){for(const s of selectors)s.input.addEventListener('change',updateCoverage);updateCoverage();}
         if(groups.size)resultArea.append(apply);
         if(allowEdits&&groups.size){
           const editor=makeHaltEditor('Edit halt time in this preview',async(code,minutes)=>{
@@ -2123,7 +2123,7 @@
               const currentChoices=new Map(selectors.map(x=>[x.id,x.input.value]));
               const updated=await api('/api/admin/timetable/halts','POST',{token:preview.token,stationCode:code,minutes});
               if(request!==version)return;
-              updated.warnings=preview.warnings;updated.warningCount=preview.warningCount;updated.rejected=preview.rejected;updated.detectedRows=preview.detectedRows;
+              updated.warnings=preview.warnings;updated.warningCount=preview.warningCount;updated.rejected=preview.rejected;updated.rejectedCount=preview.rejectedCount;updated.sourceTrainNumbers=preview.sourceTrainNumbers;updated.detectedRows=preview.detectedRows;
               renderTimetablePreview(resultArea,updated,request,true,currentChoices,scanButton);
             }finally{if(apply.isConnected)apply.disabled=false;scanButton.disabled=false;}
           });
@@ -2137,12 +2137,18 @@
     const panel=el('div',undefined,'sr-card');
     const file=field('Upload Excel (.xlsx) or PDF (.pdf)','','file');
     file.input.accept='.xlsx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-    const mode=selectField('Schedule mode',[{value:'calendar',label:'Run on one day / date range'},{value:'library',label:'Save timetable only (for later rotation)'},{value:'legacy',label:'Update existing Train Editor timetable / single journey date'}],'calendar');
-    const eventDate=field('Start date (IST)','','date'),endDate=field('End date (IST) — blank for one day','','date');
-    const dateFields=grid(eventDate.wrapper,endDate.wrapper);
-    function modeChanged(){dateFields.hidden=mode.input.value==='library';endDate.wrapper.hidden=mode.input.value!=='calendar';}
+    const mode=selectField('Schedule mode',[{value:'today',label:'One Day — Today (IST)'},{value:'range',label:'Date Range — Start to End'}],'today');
+    const today=()=>new Date(Date.now()+19800000).toISOString().slice(0,10);
+    const eventDate=field('Start date (IST)',today(),'date'),endDate=field('End date (IST)',today(),'date');
+    const dateFields=grid(eventDate.wrapper,endDate.wrapper),dateNote=el('p','','sr-note');
+    function modeChanged(){
+      dateFields.style.display=mode.input.value==='range'?'':'none';
+      dateNote.textContent=mode.input.value==='today'?'Run this timetable today: '+today()+' (IST).':'The same timetable runs every day from start to end, inclusive (maximum 366 days).';
+    }
     mode.input.addEventListener('change',modeChanged);modeChanged();
-    panel.append(file.wrapper,mode.wrapper,dateFields,el('p','Dates are inclusive, up to 366 days. For a single day select the start date only. Calendar mode saves independent dated services; Train Editor mode updates the legacy base schedule. Save-only profiles can be used in weekly rotation.','sr-note'));
+    eventDate.input.addEventListener('change',()=>{endDate.input.min=eventDate.input.value;if(endDate.input.value<eventDate.input.value)endDate.input.value=eventDate.input.value;});
+    eventDate.input.min=today();endDate.input.min=today();
+    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote);
     const terminals=el('div',undefined,'sr-card'),terminalCodes=[];
     terminals.append(el('h3','Choose terminal stations'),el('p','Select two stations in UP direction order: UP origin first, UP destination second. DOWN reverses them. A terminal needs arrival only at the destination and departure only at the origin. Leave both unselected for automatic detection.','sr-note'));
     const terminalStatus=el('p','Automatic terminal detection','sr-note');
@@ -2163,10 +2169,7 @@
       if(terminalCodes.length===1)throw Error('Select two terminal stations or clear the selection.');
       terminalStatus.textContent=terminalCodes.length===2?'Confirmed UP: '+terminalCodes.map(code=>catalog.stations.find(s=>s.code===code)?.name||code).join(' → ')+'; DOWN reversed.':'Automatic terminal detection confirmed.';
     }));
-    const expected=field('Expected trains per direction (optional)','','number');
-    expected.input.min='1';expected.input.max='150';expected.input.step='1';expected.input.placeholder='e.g. 12';
-    const activate=field('Activate inactive trains included in this import (optional)',false,'checkbox');
-    panel.append(terminals,expected.wrapper,activate.wrapper,el('p','Complete import is enforced by default. Inactive trains are listed explicitly; activation changes their global active flag only after you approve the import.','sr-note'));
+    panel.append(terminals,el('p','All matched train numbers will be selected automatically, including previously inactive trains. Publishing activates those trains. Booking and coach limits remain unchanged.','sr-note'));
     const resultArea=el('div');
     const scan=btn('Detect trains & preview timetable',async()=>{
       const selected=file.input.files?.[0];if(!selected)throw Error('Choose a timetable file.');
@@ -2175,10 +2178,9 @@
       try{
         const b=new Uint8Array(await selected.arrayBuffer());let binary='';
         for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
-        if(mode.input.value==='calendar'&&!eventDate.input.value)throw Error('Choose a start date.');
+        if(mode.input.value==='range'&&(!eventDate.input.value||!endDate.input.value||endDate.input.value<eventDate.input.value))throw Error('Choose a valid start and end date.');
         if(terminalCodes.length===1)throw Error('Choose two terminals or clear the selection.');
-        const expectedPerDirection=expected.input.value.trim()===''?null:Number(expected.input.value);
-        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],expectedPerDirection,activateInactive:activate.input.checked,mode:mode.input.value,eventDate:mode.input.value==='library'?'':eventDate.input.value,endDate:mode.input.value==='calendar'?(endDate.input.value||eventDate.input.value):''});
+        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],mode:mode.input.value,eventDate:eventDate.input.value,endDate:endDate.input.value});
         if(request!==version)return;
         renderTimetablePreview(resultArea,preview,request,true,new Map(),scan);
       }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
@@ -2192,33 +2194,12 @@
     target.replaceChildren(el('h3','Saved timetables & import history'),el('p','Loading saved schedules…','sr-note'));
     const data=await api('/api/admin/timetable/history');if(request!==version)return;
     const history=data.history||[];
-    target.replaceChildren(el('h3','Saved timetables & import history'),el('p','Saved schedule snapshots, date ranges, weekly rotations and import timestamps persist across restarts.','sr-note'));
-    const profiles=history.filter(h=>h.kind!=='rotation'&&h.trainCount>0);
-    const opts=[{value:'',label:'Select a saved timetable'},...profiles.map(h=>({value:h.id,label:h.name+' • '+h.trainCount+' trains • '+formatIST(h.createdAt)}))];
-    const rotation=el('div',undefined,'sr-card');
-    rotation.append(el('h3','Alternate weekly schedules'),el('p','First 7 days use schedule A; next 7 days use B, then repeat through the inclusive end date. Both profiles must contain the same train numbers and day offsets. Existing booked or sealed journeys cannot be changed.','sr-note'));
-    const a=selectField('Week A',opts,''),b=selectField('Week B',opts,''),start=field('Rotation start (IST)','','date'),end=field('Rotation end (IST)','','date');
-    const result=el('div');
-    const apply=btn('Apply weekly rotation',async()=>{
-      if(!a.input.value||!b.input.value||a.input.value===b.input.value||!start.input.value||!end.input.value)throw Error('Choose two different timetables and both rotation dates.');
-      if(!confirm('Apply alternating 7-day schedules from '+start.input.value+' to '+end.input.value+'? Unbooked dated services for these trains may be replaced.'))return;
-      apply.disabled=true;
-      try{
-        const saved=await api('/api/admin/timetable/rotation','POST',{profileIds:[a.input.value,b.input.value],startDate:start.input.value,endDate:end.input.value});
-        if(request!==version)return;
-        await refreshCatalog();
-        await renderTimetableHistory(target,request);
-        if(request===version)showMessage(target,'Weekly rotation saved • '+saved.days+' days • '+saved.services+' dated services.',true);
-      }catch(e){result.replaceChildren(el('p',e.message||'Rotation failed.','sr-error'));}
-      finally{apply.disabled=false;}
-    },'primary');apply.disabled=profiles.length<2;
-    rotation.append(grid(a.wrapper,b.wrapper,start.wrapper,end.wrapper),apply,result);
-    if(profiles.length<2)rotation.append(el('p','Save two timetable profiles to enable rotation.','sr-note'));
-    target.append(rotation,btn('Refresh history',()=>renderTimetableHistory(target,request)));
+    target.replaceChildren(el('h3','Saved timetables & import history'),el('p','Saved schedule snapshots, date ranges and import timestamps persist across restarts.','sr-note'));
+    target.append(btn('Refresh history',()=>renderTimetableHistory(target,request)));
     if(!history.length)target.append(el('p','No timetables saved yet. Import a schedule above.','sr-note'));
     for(const item of history){
       const card=el('div',undefined,'sr-card');
-      const kind=item.kind==='rotation'?'Weekly rotation':item.kind==='calendar'?'Dated schedule':item.kind==='saved'?'Saved profile':'Train Editor import / adjustment';
+      const kind=item.kind==='rotation'?'Archived legacy schedule':item.kind==='calendar'?'Dated schedule':item.kind==='saved'?'Saved profile':'Train Editor import / adjustment';
       card.append(el('strong',item.name),el('p',kind+' • Saved '+formatIST(item.createdAt),'sr-note'),el('p',(item.startDate?item.startDate+' → '+(item.endDate||item.startDate):'No fixed dates')+' • '+item.trainCount+' profile trains • '+item.services+' services written • '+item.activeDays+' upcoming service dates','sr-note'));
       target.append(card);
     }
