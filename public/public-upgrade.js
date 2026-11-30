@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '24.4-duty-pass-multiple-roles';
+  window.SWIFT_RAIL_UI_VERSION = '24.5-theme-contrast';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -184,7 +184,7 @@
     #sr-panel .sr-route-section .sr-card { background:#fffaf4; }
     #sr-panel .sr-route-section .sr-add-stop { border-color:#153965; background:#153965; color:#fff; padding:12px 17px; font-size:14px; }
     #sr-panel .sr-route-version { color:#687991; font:600 11px system-ui; margin:3px 0 12px; }
-    @media(prefers-color-scheme:dark){#sr-panel .sr-route-section{background:#27334a;border-color:#f48d43;}#sr-panel .sr-route-section h3{color:#ffb874;}#sr-panel .sr-route-summary{background:#233d5d;color:#fff;}#sr-panel .sr-route-section .sr-card{background:#34435c;color:#fff}}
+
   `;
   css.textContent += `
     /* Rich destination descriptions. Expand cards so text is never clipped. */
@@ -288,6 +288,137 @@
     }
   `;
 
+  css.textContent += `
+  /* V24.5 — visual-only theme tokens. The site's selected theme, not OS
+     preference, controls every component. Keep semantic status colours paired
+     with their own background and preserve the fixed Discord/card artwork. */
+  :root {
+    --sr-ui-ink:#193456;--sr-ui-muted:#52647a;--sr-ui-card:#fff0df;
+    --sr-ui-control:#fffaf4;--sr-ui-hover:#ffe1c5;--sr-ui-line:#c8a989;
+    --sr-ui-primary:#153965;--sr-ui-primary-text:#fff;--sr-ui-focus:#a8430b;
+    --sr-ui-good:#175d3d;--sr-ui-good-bg:#e6f9ed;
+    --sr-ui-error:#961e22;--sr-ui-error-bg:#ffe9e7;
+    --sr-ui-warn:#79460e;--sr-ui-warn-bg:#fff0dc;
+    --sr-ui-info:#244b70;--sr-ui-info-bg:#eaf3fd;--sr-ui-info-line:#8ca8c4;
+    --sr-ui-violet:#4756a7;--sr-ui-violet-bg:#eef0fc;
+    --sr-ui-disabled:#6a625c;--sr-ui-disabled-bg:#eee2d7;
+  }
+  :root[data-theme="dark"] {
+    color-scheme:dark;
+    --sr-ui-ink:#f0f4fc;--sr-ui-muted:#b6c5de;--sr-ui-card:#202d46;
+    --sr-ui-control:#17243b;--sr-ui-hover:#314563;--sr-ui-line:#61799b;
+    --sr-ui-primary:#ffad69;--sr-ui-primary-text:#24170f;--sr-ui-focus:#ffbc85;
+    --sr-ui-good:#a1ebbd;--sr-ui-good-bg:#183b32;
+    --sr-ui-error:#ffc0c1;--sr-ui-error-bg:#492932;
+    --sr-ui-warn:#ffcf94;--sr-ui-warn-bg:#44321f;
+    --sr-ui-info:#c5e3ff;--sr-ui-info-bg:#203c59;--sr-ui-info-line:#7295bb;
+    --sr-ui-violet:#d2ceff;--sr-ui-violet-bg:#353453;
+    --sr-ui-disabled:#a8b5cd;--sr-ui-disabled-bg:#2b354b;
+  }
+  :root[data-theme="light"]{color-scheme:light}
+  .sr-ui-button:not(.primary):not(.danger):not(.selected) {
+    appearance:none; background:var(--sr-ui-control);color:var(--sr-ui-ink);
+    border:1px solid var(--sr-ui-line);border-radius:9px;
+    padding:10px 14px;min-height:40px;font:650 13px/1.4 var(--body,system-ui);
+    cursor:pointer;
+  }
+  .sr-ui-button:not(.primary):not(.danger):not(.selected):hover:not(:disabled){background:var(--sr-ui-hover)}
+  #modalContent .ticket-actions .sr-chart-refresh {
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    flex:0 1 auto;min-height:55px;padding:12px 16px;border-radius:10px;
+    font:650 14px/1.4 var(--body,system-ui);text-align:center;white-space:normal;
+    background:var(--sr-ui-control);color:var(--sr-ui-ink);border:1px solid var(--sr-ui-line);
+  }
+  #modalContent .ticket-actions .sr-chart-refresh:hover:not(:disabled){background:var(--sr-ui-hover);border-color:var(--sr-ui-focus)}
+  #modalContent .ticket-box .sr-chart-refresh{display:inline-flex;align-items:center;justify-content:center;margin-top:12px;min-height:44px}
+  :root[data-theme="light"] #modalContent .ticket-actions button:disabled{opacity:1;background:var(--sr-ui-disabled-bg);color:var(--sr-ui-disabled);border:1px solid var(--sr-ui-line);cursor:not-allowed}
+  :root[data-theme="light"] #modalContent .ticket-actions .danger:not(:disabled){color:var(--sr-ui-error)}
+  :root[data-theme="dark"] #editError{color:var(--sr-ui-error)!important}
+  #modalContent .ticket-actions .sr-chart-refresh::before{content:'↻';font-size:20px;line-height:1;font-weight:700}
+  #modalContent .ticket-actions{align-items:stretch}
+  .sr-chart-refresh:disabled,.sr-ui-button:disabled{cursor:not-allowed;transform:none}
+  @media(max-width:560px){#modalContent .ticket-actions .sr-chart-refresh{flex:1 1 100%;min-height:48px}}
+  #sr-panel .sr-route-section{background:var(--sr-ui-card);border-color:var(--sr-ui-line)}
+  #sr-panel .sr-route-section h3{color:var(--sr-ui-ink)}
+  #sr-panel .sr-route-section .sr-card{background:var(--sr-ui-control);color:var(--sr-ui-ink)}
+  #sr-panel .sr-route-summary{background:var(--sr-ui-info-bg);color:var(--sr-ui-info)}
+  :root[data-theme="dark"] #sr-panel,
+  :root[data-theme="dark"] #sr-booking-wizard{color:var(--sr-ui-ink)}
+  :root[data-theme="dark"] #sr-panel .sr-card{background:var(--sr-ui-card);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] #sr-panel .sr-route-section .sr-card{background:var(--sr-ui-control)}
+  :root[data-theme="dark"] #sr-panel .sr-note,
+  :root[data-theme="dark"] #sr-panel .sr-seat-key,
+  :root[data-theme="dark"] #sr-panel .sr-coach-preview,
+  :root[data-theme="dark"] #sr-panel .sr-image-status,
+  :root[data-theme="dark"] #sr-panel .sr-route-version{color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] #sr-panel .sr-error{background:var(--sr-ui-error-bg);color:var(--sr-ui-error)}
+  :root[data-theme="dark"] #sr-panel .sr-good{background:var(--sr-ui-good-bg);color:var(--sr-ui-good)}
+  :root[data-theme="dark"] #sr-panel button,
+  :root[data-theme="dark"] #sr-booking-wizard button,
+  :root[data-theme="dark"] .sr-crop-v2-window button{background:var(--sr-ui-control);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] #sr-panel button:not(:disabled):hover,
+  :root[data-theme="dark"] #sr-booking-wizard button:not(:disabled):hover,
+  :root[data-theme="dark"] .sr-crop-v2-window button:not(:disabled):hover{background:var(--sr-ui-hover)}
+  :root[data-theme="dark"] #sr-panel button.primary,
+  :root[data-theme="dark"] #sr-panel button.selected,
+  :root[data-theme="dark"] #sr-panel .sr-route-section .sr-add-stop,
+  :root[data-theme="dark"] #sr-booking-wizard button.primary,
+  :root[data-theme="dark"] .sr-crop-v2-window button.primary{background:var(--sr-ui-primary);color:var(--sr-ui-primary-text);border-color:var(--sr-ui-primary)}
+  :root[data-theme="dark"] #sr-panel button.danger{background:#8e3039;color:#fff3f3;border-color:#d87983}
+  :root[data-theme="dark"] #sr-panel button.primary:hover:not(:disabled),
+  :root[data-theme="dark"] #sr-panel button.selected:hover:not(:disabled),
+  :root[data-theme="dark"] #sr-booking-wizard button.primary:hover:not(:disabled),
+  :root[data-theme="dark"] .sr-crop-v2-window button.primary:hover:not(:disabled){background:#ffc18c;color:#24170f}
+  :root[data-theme="dark"] #sr-panel button.danger:hover:not(:disabled){background:#a83b47}
+  :root[data-theme="dark"] #sr-panel .sr-seats button{background:var(--sr-ui-good-bg);color:var(--sr-ui-good);border-color:#548a70}
+  :root[data-theme="dark"] #sr-panel .sr-seats button:hover:not(:disabled):not([aria-pressed=true]){background:#214e41;color:var(--sr-ui-good)}
+  :root[data-theme="dark"] #sr-panel .sr-seats button[aria-pressed=true]{background:#245a91;color:#fff;border-color:#9ccaff}
+  :root[data-theme="dark"] #sr-panel .sr-seats button:disabled{background:var(--sr-ui-error-bg);color:var(--sr-ui-error);border-color:#b76a76;opacity:1}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-step{background:var(--sr-ui-card);color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-step.active{background:var(--sr-ui-primary);color:var(--sr-ui-primary-text)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-step.done{background:var(--sr-ui-good-bg);color:var(--sr-ui-good)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-captcha{background:repeating-linear-gradient(110deg,#192e49 0 9px,#263c57 10px 12px);color:#f0f4fc;border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-notice{background:var(--sr-ui-warn-bg);color:var(--sr-ui-warn);border-color:#9b7444}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-error{background:var(--sr-ui-error-bg);color:var(--sr-ui-error)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-vikalp-box,
+  :root[data-theme="dark"] #sr-booking-wizard .srw-boarding-help{background:var(--sr-ui-info-bg);color:var(--sr-ui-info);border-color:var(--sr-ui-info-line)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-vikalp-box small,
+  :root[data-theme="dark"] #sr-booking-wizard .srw-readonly-grid label{color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-payment label{background:var(--sr-ui-control);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-payment label:has(input:checked){background:var(--sr-ui-info-bg);border-color:var(--sr-ui-focus);box-shadow:0 0 0 1px var(--sr-ui-focus)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-readonly-grid input{background:var(--sr-ui-control);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] #sr-booking-wizard .srw-track{background:var(--sr-ui-card)}
+  :root[data-theme="dark"] .sr-crop-v2-window{background:var(--sr-ui-card);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] .sr-crop-v2-head strong{color:var(--sr-ui-ink)}
+  :root[data-theme="dark"] .sr-crop-v2-help,:root[data-theme="dark"] .sr-crop-v2-message{color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] .coach-strip .sr-seat-map-side-by-side>.sr-map-launch,
+  :root[data-theme="dark"] .sr-map-launch{background:var(--sr-ui-control)!important;color:#ffd0ab!important;border-color:#b97d51!important}
+  :root[data-theme="dark"] .coach-strip .sr-seat-map-side-by-side>.sr-map-launch:hover,
+  :root[data-theme="dark"] .coach-strip .sr-seat-map-side-by-side>.sr-map-launch:focus-visible,
+  :root[data-theme="dark"] .sr-map-launch:hover{background:var(--sr-ui-hover)!important}
+  :root[data-theme="dark"] .sr-seatmap-v2-dialog,:root[data-theme="dark"] .sr-map-dialog{background:var(--sr-ui-control);color:var(--sr-ui-ink)}
+  :root[data-theme="dark"] :is(.sr-smv2-status,.sr-smv2-note,.sr-smv2-cabin-title,.sr-map-status,.sr-map-summary,.sr-map-cabin-name,.sr-map-note){color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] :is(.sr-smv2-summary,.sr-smv2-coach,.sr-smv2-cabin,.sr-smv2-doors,.sr-map-legend,.sr-map-cabin){background:var(--sr-ui-card);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] :is(.sr-smv2-tab,.sr-map-tab,.sr-map-coach){background:var(--sr-ui-control);color:var(--sr-ui-ink);border-color:var(--sr-ui-line)}
+  :root[data-theme="dark"] :is(.sr-smv2-tab,.sr-map-tab,.sr-map-coach)[aria-pressed=true]{background:var(--sr-ui-primary);color:var(--sr-ui-primary-text);border-color:var(--sr-ui-primary)}
+  :root[data-theme="dark"] :is(.sr-smv2-seat,.sr-map-seat){background:var(--sr-ui-good-bg);color:var(--sr-ui-good);border-color:#548a70}
+  :root[data-theme="dark"] :is(.sr-smv2-seat,.sr-map-seat).booked{background:var(--sr-ui-error-bg);color:var(--sr-ui-error);border-color:#b76a76}
+  :root[data-theme="dark"] .sr-map-aisle{background:repeating-linear-gradient(180deg,#344966,#344966 9px,#19273e 9px,#19273e 17px)}
+  :root[data-theme="dark"] .coach-full .coach-seats{background:var(--sr-ui-error-bg);color:var(--sr-ui-error)}
+  :root[data-theme="dark"] .coach-tile:disabled{opacity:1;cursor:not-allowed}
+  :root[data-theme="dark"] .coach-tile.sr-departed .coach-seats{background:var(--sr-ui-error-bg);color:var(--sr-ui-error)}
+  :root[data-theme="dark"] .coach-tile:disabled .coach-action{color:var(--sr-ui-muted)}
+  :root[data-theme="dark"] :is(#sr-panel,#sr-booking-wizard,#modalContent) button:disabled:not(.coach-tile):not([aria-pressed]):not(.sr-smv2-seat):not(.sr-map-seat):not(.sr-seats button){
+    opacity:1;background:var(--sr-ui-disabled-bg);color:var(--sr-ui-disabled);border-color:var(--sr-ui-line);cursor:not-allowed;box-shadow:none;
+  }
+  :root[data-theme="dark"] :is(#sr-panel,#sr-booking-wizard,#modalContent) :is(input,textarea):not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]){
+    background-color:var(--sr-ui-control);color:var(--sr-ui-ink);border-color:var(--sr-ui-line);caret-color:var(--sr-ui-ink);
+  }
+  :root[data-theme="dark"] input::file-selector-button{background:var(--sr-ui-card);color:var(--sr-ui-ink);border:1px solid var(--sr-ui-line);border-radius:6px;padding:6px 10px;cursor:pointer}
+  :root[data-theme="dark"] :is(input,textarea)::placeholder{color:var(--sr-ui-muted);opacity:1}
+  :root[data-theme="dark"] :is(input[type=checkbox],input[type=radio],input[type=range]){accent-color:#ffad69}
+  :root[data-theme="dark"] :is(button,a,input,select,textarea,summary):focus-visible{outline:2px solid var(--sr-ui-focus);outline-offset:3px}
+`;
   document.head.append(css);
 
   let session = null;
@@ -362,6 +493,7 @@
   }
   const btn = (label, task, cls = '') => {
     const b = el('button', label, cls);
+    b.classList.add('sr-ui-button');
     b.type = 'button';
     b.addEventListener('click', () => Promise.resolve().then(task).catch(error));
     return b;
@@ -587,8 +719,8 @@
         ' • Public limit: '+selected.bookingLimit;
       const locked=!!selected.manualRegret;
       status.textContent=locked?'⛔ MANUAL REGRET ACTIVE':'✓ NORMAL BOOKING RULES';
-      status.style.background=locked?'#ffdfdc':'#dff6e6';
-      status.style.color=locked?'#94221f':'#11633d';
+      status.style.background=locked?'var(--sr-ui-error-bg)':'var(--sr-ui-good-bg)';
+      status.style.color=locked?'var(--sr-ui-error)':'var(--sr-ui-good)';
       note.textContent=locked
         ?'New passenger bookings, including new Duty Pass tickets, are blocked. Existing tickets and manual staff confirmation still work.'
         :'New bookings follow regular train capacity, 4 RAC, 6 Waiting List and automatic REGRET. Removing a manual override cannot bypass an automatically full queue.';
@@ -598,11 +730,11 @@
       lines.replaceChildren();
       for(const t of trains){
         const entry=el('div',undefined,'sr-note');
-        entry.style.cssText='display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid #ecd8ca;';
+        entry.style.cssText='display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid var(--sr-ui-line);';
         const label=el('span',t.id+' • '+t.name);
         label.style.overflowWrap='anywhere';
         const condition=el('strong',t.manualRegret?'REGRET ON':'Normal');
-        condition.style.color=t.manualRegret?'#b52121':'#14643d';
+        condition.style.color=t.manualRegret?'var(--sr-ui-error)':'var(--sr-ui-good)';
         entry.append(label,condition);lines.append(entry);
       }
     }
@@ -1143,7 +1275,7 @@
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
     const capPreview=el('section',undefined,'sr-card sr-cap-preview');
-    capPreview.style.cssText='grid-column:1/-1;margin:4px 0 14px;padding:16px;border:1px solid #b5d4ee;background:#eef7ff;border-radius:13px;';
+    capPreview.style.cssText='grid-column:1/-1;margin:4px 0 14px;padding:16px;border:1px solid var(--sr-ui-info-line);background:var(--sr-ui-info-bg);color:var(--sr-ui-info);border-radius:13px;';
     form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,capPreview,active.wrapper));
     form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
 
@@ -1245,19 +1377,19 @@
       const firstRac=confirmed+1,firstWl=confirmed+rac+1,regretAt=confirmed+rac+wl+1;
       const stat=(label,value,detail,color)=>{
         const box=el('div',undefined,'sr-card');
-        box.style.cssText='margin:0;background:#fff;border:1px solid #dae5ef;border-radius:12px;min-width:0;';
+        box.style.cssText='margin:0;background:var(--sr-ui-control);border:1px solid var(--sr-ui-line);border-radius:12px;min-width:0;';
         const heading=el('strong',label);heading.style.color=color;
-        const number=el('div',value);number.style.cssText='font-size:22px;font-weight:800;margin-top:7px;color:#193456;';
+        const number=el('div',value);number.style.cssText='font-size:22px;font-weight:800;margin-top:7px;color:var(--sr-ui-ink);';
         box.append(heading,number,el('p',detail,'sr-note'));
         return box;
       };
       const cards=el('div',undefined,'sr-grid');
       cards.style.margin='12px 0';
       cards.append(
-        stat('PUBLIC BOOKING LIMIT',String(confirmed),'Bookings 1–'+confirmed,'#167447'),
-        stat('RAC',String(rac),rac?firstRac+'–'+(firstWl-1):'Not offered for these coach classes','#ad6714'),
-        stat('WAITING LIST',String(wl),firstWl+'–'+(regretAt-1),'#4756a7'),
-        stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','#b62424')
+        stat('PUBLIC BOOKING LIMIT',String(confirmed),'Bookings 1–'+confirmed,'var(--sr-ui-good)'),
+        stat('RAC',String(rac),rac?firstRac+'–'+(firstWl-1):'Not offered for these coach classes','var(--sr-ui-warn)'),
+        stat('WAITING LIST',String(wl),firstWl+'–'+(regretAt-1),'var(--sr-ui-violet)'),
+        stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','var(--sr-ui-error)')
       );
       capPreview.append(cards);
       capPreview.append(el('p',
@@ -1372,7 +1504,7 @@
         input.placeholder='Meal name';
         input.setAttribute('aria-label','Meal option '+(index+1));
         input.readOnly=!entry.editing;
-        input.style.cssText='flex:1 1 180px;min-width:140px;box-sizing:border-box;padding:9px 11px;border:1px solid #dab896;border-radius:9px;background:#fffaf4;color:#18395e;';
+        input.style.cssText='flex:1 1 180px;min-width:140px;box-sizing:border-box;padding:9px 11px;border:1px solid var(--sr-ui-line);border-radius:9px;background:var(--sr-ui-control);color:var(--sr-ui-ink);';
         input.addEventListener('input',()=>{
           entry.name=input.value;
           mealInfo.textContent='Unsaved changes — click Save Food Options.';
@@ -1892,7 +2024,7 @@
         ', Seat '+b.seat+(b.berthType?' • '+b.berthType:''),'sr-note'));
       if(String(b.boardingNote||'').trim()){
         const note=el('p','Passenger Boarding Note: '+String(b.boardingNote).trim(),'sr-note');
-        note.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #da7833;background:#fffaf3;padding:9px 11px;border-radius:7px;color:#17365b';
+        note.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #da7833;background:var(--sr-ui-control);padding:9px 11px;border-radius:7px;color:var(--sr-ui-ink)';
         card.append(note);
       }
       const details=el('details');details.style.marginTop='11px';
@@ -2003,7 +2135,7 @@
     if(request!==version)return;
     const out=page(`Manual Seat Allocation • ${pnr}`);
     const buildNotice=el('p','SWIFT RAIL V19 • STAFF ALLOTMENT • Select any available GREEN berth and press Confirm Coach + Seat. Public REGRET never disables existing-ticket confirmations.','sr-note');
-    buildNotice.style.cssText='font-weight:700;color:#146d54;background:#e5f7ef;padding:10px 12px;border-radius:9px;';
+    buildNotice.style.cssText='font-weight:700;color:var(--sr-ui-good);background:var(--sr-ui-good-bg);padding:10px 12px;border-radius:9px;';
     out.append(buildNotice);
     if(!data.coaches.length){out.append(el('p','No coaches configured for this class. Edit the train composition first.','sr-error'),btn('Back',()=>changeTab(backTab)));return;}
     out.append(el('p',`Class: ${data.className}. Choose the exact coach code (B1, S5, M2, etc.) and an available berth. Occupied seats are disabled.`,'sr-note'));
@@ -2671,9 +2803,7 @@
     if(!container||container.querySelector('[data-swift-dm-notice]'))return;
     const panel=document.createElement('section');
     panel.dataset.swiftDmNotice='1';
-    panel.style.cssText='margin-top:16px;padding:16px;border:1px solid #7395b8;border-radius:12px;background:#eaf3fd;color:#163653;line-height:1.55;';
-    const dark=document.documentElement.dataset.theme==='dark';
-    if(dark){panel.style.background='#1b3552';panel.style.color='#f3f8ff';}
+    panel.style.cssText='margin-top:16px;padding:16px;border:1px solid #7395b8;border-radius:12px;background:var(--sr-ui-info-bg);color:var(--sr-ui-info);line-height:1.55;';
     const heading=document.createElement('h3');
     heading.textContent='🔔 Stay connected with Swift Rail';
     heading.style.cssText='color:inherit;margin:0 0 8px;font-size:16px;';
@@ -3454,7 +3584,7 @@
           status.textContent=t.chartStatus||'Chart status unavailable';
           if(stamp)status.textContent+='\n'+(t.chartPreparedAt?'Prepared: ':'As of: ')+fmt(stamp);
           if(!t.chartPreparedAt&&t.chartDue)status.textContent+='\nDue: '+fmt(t.chartDue);
-          status.style.color=t.chartPreparedAt?'#198754':'inherit';
+          status.style.color=t.chartPreparedAt?'var(--sr-ui-good)':'var(--sr-ui-warn)';
         }
         chartRow.append(el('span','Final Reservation Chart'),status);
         foodBox.append(chartRow);
@@ -3462,7 +3592,7 @@
         const refresh=btn('Refresh PNR / Chart Status',async()=>{
           const fresh=await api('/api/bookings/'+encodeURIComponent(ticket.pnr));
           if(chartRow.isConnected)window.showTicket(fresh);
-        });
+        },'secondary sr-chart-refresh');
         const toolbar=document.querySelector('#modalContent .ticket-actions');
         if(toolbar)toolbar.append(refresh);else foodBox.append(refresh);
         // My Tickets may contain a previously fetched object. Refresh from the
@@ -3491,10 +3621,10 @@
             if(cells[0].textContent==='Berth / Seat Type')cells[1].textContent='Not assigned (rejected)';
           });
           const row=el('div',undefined,'ticket-row sr-rejection-row');
-          row.style.cssText='background:#fff1ef;border-left:3px solid #b83a3a;padding:10px;border-radius:8px;align-items:start;';
+          row.style.cssText='background:var(--sr-ui-error-bg);border-left:3px solid #b83a3a;padding:10px;border-radius:8px;align-items:start;';
           const caption=el('span','Rejection Reason');
           const explanation=el('span',reason);
-          explanation.style.cssText='font-weight:650;white-space:pre-wrap;overflow-wrap:anywhere;color:#992b31;text-align:right;';
+          explanation.style.cssText='font-weight:650;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--sr-ui-error);text-align:right;';
           row.append(caption,explanation);
           ticketBox.append(row);
         }
@@ -3575,12 +3705,12 @@
             const food=el('p','Food Preference: '+String(ticket.foodPreference||'Not specified'),
               'sr-food-list-note');
             food.style.cssText='margin:9px 0 0;padding:7px 11px;border-radius:8px;'+
-              'background:#fff4e6;color:#173b62;font-size:13px;font-weight:650;';
+              'background:var(--sr-ui-card);color:var(--sr-ui-ink);font-size:13px;font-weight:650;';
             card.append(food);
           }
           if(ticket.status!=='Rejected')return;
           const note=el('p',`Rejection reason: ${String(ticket.reason||'').trim()||'Reason not recorded'}`);
-          note.style.cssText='color:#992b31;background:#fff1ef;border-radius:7px;padding:8px 10px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;';
+          note.style.cssText='color:var(--sr-ui-error);background:var(--sr-ui-error-bg);border-radius:7px;padding:8px 10px;margin:9px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;';
           card.append(note);
           const button=el('button','Download Rejection PDF ↓');
           button.type='button';button.className='secondary';
