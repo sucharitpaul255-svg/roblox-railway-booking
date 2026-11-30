@@ -275,7 +275,71 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return false;
     }
   }
-  const roleEligible = userId => memberHasRole(userId, dutyRole());
+  // An absent multi-role setting migrates the previous single role without
+  // altering the database. An explicit [] means disabled, never fall back.
+  function dutyRoles(){
+    const stored=db.prepare("SELECT value FROM swift_settings WHERE key='duty_pass_role_ids'").get();
+    const guildId=String(env.DISCORD_GUILD_ID||'').trim();
+    let values;
+    if(!stored)values=[dutyRole()];
+    else {try{values=JSON.parse(stored.value);}catch{values=[];}}
+    if(!Array.isArray(values))return [];
+    return [...new Set(values.filter(id=>typeof id==='string'&&/^\d{16,22}$/.test(id)&&id!==guildId))].sort();
+  }
+  const dutyRoleRevision=()=>JSON.stringify(dutyRoles());
+  async function dutyPassCheck(userId){
+    const selected=dutyRoles(),guildId=String(env.DISCORD_GUILD_ID||'').trim();
+    const result=(reason,extra={})=>({eligible:reason==='MATCH',configured:selected.length>0,reason,...extra});
+    if(!selected.length)return result('NOT_CONFIGURED');
+    if(!env.DISCORD_BOT_TOKEN||!/^\d{16,22}$/.test(guildId))return result('BOT_CONFIGURATION');
+    const id=String(userId||'');
+    if(!/^\d{16,22}$/.test(id))return result('IDENTITY_MISMATCH');
+    try{
+      const response=await fetch(API+'/guilds/'+encodeURIComponent(guildId)+'/members/'+encodeURIComponent(id),{
+        headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN},signal:AbortSignal.timeout(9000)
+      });
+      if(response.status===404){
+        const error=await response.json().catch(()=>({}));
+        return result(Number(error.code)===10007?'NOT_MEMBER':'GUILD_UNAVAILABLE');
+      }
+      if(!response.ok)return result(response.status===429?'RATE_LIMITED':response.status===401||response.status===403?'BOT_ACCESS':'DISCORD_UNAVAILABLE');
+      const member=await response.json();
+      if(String(member.user?.id||'')!==id)return result('IDENTITY_MISMATCH');
+      if(!Array.isArray(member.roles))return result('DISCORD_UNAVAILABLE');
+      const held=new Set(member.roles.filter(role=>typeof role==='string'));
+      const matched=selected.filter(role=>held.has(role));
+      // Reject stale permission decisions if an administrator changed roles
+      // while the Discord request was in flight.
+      if(JSON.stringify(selected)!==dutyRoleRevision())return result('ROLES_CHANGED');
+      return result(matched.length?'MATCH':'NO_MATCH',{matchedRoleIds:matched,revision:JSON.stringify(selected)});
+    }catch{return result('DISCORD_UNAVAILABLE');}
+  }
+  function dutyPassMessage(reason){
+    return ({
+      NOT_CONFIGURED:'Duty Pass is disabled. Ask an administrator to select eligible Discord roles.',
+      NO_MATCH:'Your signed-in Discord account does not have any of the selected Duty Pass roles.',
+      NOT_MEMBER:'Your signed-in Discord account is not a member of the configured Swift Rail server.',
+      BOT_CONFIGURATION:'Duty Pass verification is unavailable: the Discord bot or server is not configured.',
+      BOT_ACCESS:'Duty Pass verification is unavailable: the bot cannot access the configured Discord server.',
+      GUILD_UNAVAILABLE:'Duty Pass verification is unavailable: the configured Discord server could not be found.',
+      RATE_LIMITED:'Discord is temporarily rate limiting role verification. Please try again shortly.',
+      IDENTITY_MISMATCH:'Discord account identity could not be verified. Sign in again.',
+      ROLES_CHANGED:'Duty Pass roles were changed. Please try again.',
+      DISCORD_UNAVAILABLE:'Discord role verification is temporarily unavailable. Please try again.'
+    })[reason]||'Duty Pass role verification failed.';
+  }
+  async function listDutyRoles(){
+    const guildId=String(env.DISCORD_GUILD_ID||'').trim();
+    const roles=await discordRequest('/guilds/'+encodeURIComponent(guildId)+'/roles');
+    if(!Array.isArray(roles))throw Error('Discord role list is unavailable.');
+    return roles.filter(role=>role.id!==guildId&&typeof role.id==='string'&&snowflake(role.id)).map(role=>({id:role.id,name:String(role.name||role.id),position:Number(role.position)||0})).sort((a,b)=>b.position-a.position||a.name.localeCompare(b.name));
+  }
+  function normalizeDutyRoleSelection(values,roles){
+    if(!Array.isArray(values)||values.length>250||values.some(id=>typeof id!=='string'||!/^\d{16,22}$/.test(id)))fail(400,'Select valid Discord roles from the server list.');
+    const allowed=new Set(roles.map(role=>role.id)),selected=[...new Set(values)].sort();
+    if(selected.some(id=>!allowed.has(id)))fail(400,'One or more selected roles do not belong to this Discord server. Refresh the role list.');
+    return selected;
+  }
   const ttcEligible = userId => memberHasRole(userId, ttcRole());
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const setting=key=>db.prepare('SELECT value FROM swift_settings WHERE key=?').get(key)?.value;
@@ -1598,22 +1662,37 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
 
     if(p==='/api/duty-pass-eligibility' && req.method==='GET') {
       const session=await auth(req);
-      const role=dutyRole();
-      return send(res,200,{eligible:await roleEligible(session.user.id),configured:/^\d{16,22}$/.test(role)});
+      res.setHeader('Cache-Control','private, no-store');
+      const check=await dutyPassCheck(session.user.id);
+      return send(res,200,{eligible:check.eligible,configured:check.configured,reason:check.reason,message:check.eligible?'Duty Pass role verified.':dutyPassMessage(check.reason)});
     }
     if(p==='/api/admin/duty-pass-role' && req.method==='GET') {
-      await auth(req,true);
-      return send(res,200,{roleId:dutyRole(),configured:/^\d{16,22}$/.test(dutyRole())});
+      const session=await auth(req,true);
+      res.setHeader('Cache-Control','private, no-store');
+      const roleIds=dutyRoles(),guildId=String(env.DISCORD_GUILD_ID||'').trim();
+      try{
+        const roles=await listDutyRoles();
+        return send(res,200,{roleIds,roles,guildId,configured:roleIds.length>0,revision:JSON.stringify(roleIds)});
+      }catch(error){
+        return send(res,200,{roleIds,roles:[],guildId,configured:roleIds.length>0,revision:JSON.stringify(roleIds),error:error.message});
+      }
     }
     if(p==='/api/admin/duty-pass-role' && req.method==='PUT') {
       const session=await auth(req,true);csrf(req,session);
       const data=await body(req);
-      const roleId=String(data.roleId??'').trim();
-      if(roleId && !/^\d{16,22}$/.test(roleId))fail(400,'Enter a valid Discord role ID or leave blank to disable Duty Pass.');
-      db.prepare("INSERT INTO swift_settings(key,value) VALUES('duty_pass_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run(roleId);
-      audit(session,roleId?'Duty Pass role configured':'Duty Pass disabled');
-      return send(res,200,{ok:true,roleId,configured:!!roleId});
+      if(typeof data.revision!=='string'||data.revision!==dutyRoleRevision())fail(409,'Duty Pass roles changed. Refresh the role list before saving.');
+      let roles;try{roles=await listDutyRoles();}catch{fail(503,'Could not verify server roles with Discord. Existing settings are unchanged.');}
+      const roleIds=normalizeDutyRoleSelection(data.roleIds,roles);
+      if(data.revision!==dutyRoleRevision())fail(409,'Duty Pass roles changed. Refresh the role list before saving.');
+      setSetting('duty_pass_role_ids',JSON.stringify(roleIds));
+      audit(session,roleIds.length?'Duty Pass configured for '+roleIds.length+' Discord roles':'Duty Pass disabled');
+      return send(res,200,{ok:true,roleIds,configured:roleIds.length>0,revision:JSON.stringify(roleIds)});
+    }
+    if(p==='/api/admin/duty-pass-role/test' && req.method==='GET'){
+      const session=await auth(req,true);
+      res.setHeader('Cache-Control','private, no-store');
+      const check=await dutyPassCheck(session.user.id);
+      return send(res,200,{eligible:check.eligible,configured:check.configured,reason:check.reason,matchedRoleIds:check.matchedRoleIds||[],account:String(session.user.username||''),guildId:String(env.DISCORD_GUILD_ID||'').trim(),message:check.eligible?'Your signed-in account has an eligible Duty Pass role.':dutyPassMessage(check.reason)});
     }
     // TTC role configured from website Settings. This authenticates Discord
     // users on the website. Roblox tablet authorization ALSO requires a secure
@@ -1937,7 +2016,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.3-station-departure-clock',
+        backendVersion:'24.4-duty-pass-multiple-roles',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2028,9 +2107,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         fail(400, 'Invalid fictional card design.');
       if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
       const initialTrainSignature=trainSignature(t);
-      if(data.quota==='DP' && !(await roleEligible(s.user.id)))
-        fail(403,'Duty Pass requires the specific Discord staff role configured in Admin Portal.');
+      let dutyPermission=null;
+      if(data.quota==='DP'){
+        dutyPermission=await dutyPassCheck(s.user.id);
+        if(!dutyPermission.eligible)fail(['BOT_CONFIGURATION','BOT_ACCESS','GUILD_UNAVAILABLE','RATE_LIMITED','DISCORD_UNAVAILABLE'].includes(dutyPermission.reason)?503:403,dutyPassMessage(dutyPermission.reason));
+      }
       let b;db.exec('BEGIN IMMEDIATE');try{
+        if(data.quota==='DP'&&dutyPermission?.revision!==dutyRoleRevision())fail(409,'Duty Pass roles changed. Start the booking again.');
         const paymentHash = crypto.createHash('sha256').update(data.paymentToken).digest('hex');
         const demoPayment = db.prepare('SELECT token_hash FROM swift_demo_payments WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL')
           .get(paymentHash, s.user.id, Date.now());
