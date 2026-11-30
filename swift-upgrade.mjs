@@ -1847,7 +1847,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.0-timetable-calendar-history',
+        backendVersion:'24.1-simple-timetable-import',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2125,14 +2125,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const down=pair.length===2?values.filter(c=>c.from===pair[1]&&c.to===pair[0]).length:0;
       return {total:values.length,up,down,other:values.length-up-down,terminals:pair,expected:expected||null};
     }
-    function assertImportComplete(preview,choices,allowPartial){
-      if(!preview.fullImport||allowPartial)return;
-      const all=new Set(preview.candidates.map(c=>c.trainId));
+    function assertImportComplete(preview,choices){
+      if(!preview.fullImport)return;
+      const all=new Set(preview.sourceTrainNumbers||preview.candidates.map(c=>c.trainId));
       const chosen=new Set(choices.map(c=>c.trainId));
       const missing=[...all].filter(id=>!chosen.has(id));
-      if(preview.rejectedCount||missing.length)fail(409,'Incomplete import: '+(preview.rejectedCount||0)+' rejected rows; '+missing.length+' trains not selected ('+missing.slice(0,20).join(', ')+'). Correct the issues or explicitly allow a partial import.');
-      const coverage=importCoverage(choices,preview.terminalCodes,preview.expected);
-      if(preview.expected&&(coverage.up!==preview.expected||coverage.down!==preview.expected))fail(409,'Expected '+preview.expected+' UP and '+preview.expected+' DOWN; selected '+coverage.up+' UP and '+coverage.down+' DOWN. No timetable changed.');
+      if(preview.rejectedCount||missing.length)fail(409,'Incomplete import: '+(preview.rejectedCount||0)+' unresolved rows; '+missing.length+' source train numbers not selected ('+missing.slice(0,20).join(', ')+'). Resolve the listed rows before publishing. No schedules changed.');
     }
     function verifyPublished(choices,preview){
       const dates=new Map(),cache=new Map();
@@ -2149,8 +2147,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return [...dates].map(([date,cs])=>({date,...importCoverage(cs,preview.terminalCodes,preview.expected)}));
     }
     function previewConflict(c,preview,t){
-      if(preview.mode==='library')return t?null:'Train no longer exists';
-      if(preview.fullImport&&t&&!t.active&&!preview.activateInactive)return 'Train is inactive. Enable it in Train Editor or select Activate imported trains.';
+      if(preview.mode==='library')return 'Save-only mode has been removed. Upload with One Day or Date Range.';
       if(preview.mode==='calendar'){
         if(!t)return 'Train no longer exists';
         for(const day of calendarRange(preview.baseDate,preview.endDate)){
@@ -2181,11 +2178,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
-      const input=await body(req),baseDate=String(input.eventDate||'').trim(),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
-      const mode=input.mode==='library'?'library':input.mode==='calendar'?'calendar':'legacy';
-      const endDate=String(input.endDate||baseDate).trim();
-      if(mode==='calendar')calendarRange(baseDate,endDate);
-      else if(baseDate&&(!validDay(baseDate)||baseDate<istToday()))fail(400,'Choose an event date today or later (IST).');
+      const input=await body(req),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
+      const scheduleMode=input.mode==='today'?'today':input.mode==='range'?'range':null;
+      if(!scheduleMode)fail(400,'Choose One Day (Today) or Date Range.');
+      const mode='calendar';
+      const baseDate=scheduleMode==='today'?istToday():String(input.eventDate||'').trim();
+      const endDate=scheduleMode==='today'?baseDate:String(input.endDate||'').trim();
+      calendarRange(baseDate,endDate);
       if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a valid .xlsx or .pdf file up to 2 MB.');
       const bytes=Buffer.from(encoded,'base64');
       if(!bytes.length||bytes.length>2*1024*1024)fail(400,'Maximum upload size is 2 MB.');
@@ -2193,10 +2192,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const current=getCatalog(),signatures=Object.fromEntries(current.trains.map(t=>[t.id,trainSignature(t)]));
       const terminalCodes=Array.isArray(input.terminalCodes)?input.terminalCodes.map(String):[];
       if(terminalCodes.length!==0&&(terminalCodes.length!==2||new Set(terminalCodes).size!==2||terminalCodes.some(code=>!current.stations.some(s=>s.code===code))))fail(400,'Select exactly two different terminal stations.');
-      const expected=input.expectedPerDirection==null?null:input.expectedPerDirection;
-      if(expected!==null&&(!Number.isInteger(expected)||expected<1||expected>150||terminalCodes.length!==2))fail(400,'Expected trains per direction requires two terminals and a whole number from 1 to 150.');
-      const activateInactive=input.activateInactive===true;
-      const policy={fullImport:true,terminalCodes,expected,activateInactive};
+      const policy={fullImport:true,terminalCodes,activateInactive:true,scheduleMode};
       let parsed;timetableImportBusy=true;
       try{parsed=await extractTimetable({name,bytes,stations:current.stations,trains:current.trains.map(t=>({id:t.id,name:t.name,from:t.from,to:t.to})),options:{terminalCodes}});}
       catch(error){fail(400,String(error.message||'Could not read timetable').slice(0,240));}
@@ -2211,10 +2207,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       db.exec('BEGIN IMMEDIATE');
       try{
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
-        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,...policy,rejectedCount:(parsed.rejected||[]).length}));
+        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,...policy,sourceTrainNumbers:parsed.sourceTrainNumbers||[],rejectedCount:parsed.rejectedCount??(parsed.rejected||[]).length}));
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,...policy,coverage:importCoverage(candidates,terminalCodes,expected),detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
+      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,...policy,coverage:importCoverage(candidates,terminalCodes),sourceTrainNumbers:parsed.sourceTrainNumbers||[],rejectedCount:parsed.rejectedCount??(parsed.rejected||[]).length,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
     }
     if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -2265,7 +2261,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
         db.exec('COMMIT');
-        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:preview.fullImport,terminalCodes:preview.terminalCodes,expected:preview.expected,activateInactive:preview.activateInactive,coverage:importCoverage(candidates,preview.terminalCodes,preview.expected),matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:preview.fullImport,terminalCodes:preview.terminalCodes,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,activateInactive:preview.activateInactive,coverage:importCoverage(candidates,preview.terminalCodes),matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
@@ -2279,9 +2275,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!saved)fail(409,'Preview expired or belongs to another administrator. Upload again.');
         const preview=JSON.parse(saved.body),current=getCatalog();
         if(preview.revision!==current.revision)fail(409,'Catalog changed after preview. Upload again.');
+        if(preview.fullImport&&(preview.mode!=='calendar'||!preview.scheduleMode))fail(409,'This preview uses the old importer. Upload again with One Day or Date Range.');
         const choices=ids.map(id=>preview.candidates.find(c=>c.candidateId===id));
         if(choices.some(c=>!c)||new Set(choices.map(c=>c.trainId)).size!==choices.length)fail(400,'Select only one journey for each existing train number.');
-        assertImportComplete(preview,choices,input.allowPartial===true);
+        assertImportComplete(preview,choices);
+        if(preview.fullImport&&preview.mode==='calendar')preview.activateInactive=true;
         for(const c of choices){
           const t=current.trains.find(x=>x.id===c.trainId);
           if(!t||preview.signatures[t.id]!==trainSignature(t))fail(409,'Train '+c.trainId+' changed after preview. Upload again.');
@@ -2336,25 +2334,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/rotation'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
-      const input=await body(req),ids=Array.isArray(input.profileIds)?input.profileIds.map(String):[];
-      if(ids.length!==2||ids[0]===ids[1]||ids.some(id=>!/^[a-f0-9]{32}$/.test(id)))fail(400,'Choose two different saved timetable profiles.');
-      const days=calendarRange(String(input.startDate||''),String(input.endDate||''));
-      db.exec('BEGIN IMMEDIATE');
-      try{
-        const rows=ids.map(id=>db.prepare("SELECT id,name,body FROM swift_timetable_history_v1 WHERE id=? AND kind IN ('saved','calendar','legacy')").get(id));
-        if(rows.some(x=>!x))fail(404,'A saved timetable no longer exists.');
-        const profiles=rows.map(x=>JSON.parse(x.body).candidates||[]);
-        const keys=profile=>profile.map(c=>c.trainId+'|'+(c.originDay||0)).sort().join(',');
-        if(!profiles[0].length||keys(profiles[0])!==keys(profiles[1]))fail(409,'Both schedules must cover the same train numbers and departure-day offsets. Import the missing trains first.');
-        const id=crypto.randomBytes(16).toString('hex');
-        const inactive=profiles[0].filter(c=>!train(c.trainId)?.active).map(c=>c.trainId);
-        if(inactive.length)fail(409,'Inactive or missing trains: '+inactive.join(', ')+'. Enable them before rotation.');
-        const services=saveCalendarAssignments(days,i=>profiles[Math.floor(i/7)%2],id);
-        recordTimetable(admin,id,rows[0].name+' / '+rows[1].name,'rotation',days[0],days.at(-1),{profileIds:ids,services,blockDays:7});
-        db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1').run();
-        audit(admin,'Weekly timetable rotation '+days[0]+' to '+days.at(-1)+' • '+services+' dated services');
-        db.exec('COMMIT');return send(res,200,{ok:true,services,days:days.length,id});
-      }catch(error){db.exec('ROLLBACK');throw error;}
+      fail(410,'Weekly rotation has been removed. Import a timetable for a date range instead.');
     }
     if(p==='/api/admin/train-dates'&&req.method==='GET'){await auth(req,true);return send(res,200,{dates:Object.fromEntries(db.prepare('SELECT train_id,journey_date FROM swift_train_schedules').all().map(r=>[r.train_id,r.journey_date]))});}
     if(p==='/api/admin/train-visibility'&&req.method==='GET'){
