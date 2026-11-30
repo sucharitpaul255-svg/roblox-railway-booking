@@ -10,7 +10,12 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_ROWS = 2500;
 const normalize = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const text = value => String(value ?? '').trim();
-const numberKey = value => /^\d+$/.test(text(value)) ? text(value).replace(/^0+(?=\d)/,'') : normalize(value);
+const cleanTrainNumber=value=>{
+  const raw=text(value);
+  const numeric=raw.match(/^(?:(?:train\s*(?:no\.?|number|#)\s*[:#-]?\s*)|#\s*)?(\d+)(?:\.0+)?$/i);
+  return numeric?numeric[1]:raw;
+};
+const numberKey = value => /^\d+$/.test(cleanTrainNumber(value)) ? cleanTrainNumber(value).replace(/^0+(?=\d)/,'') : normalize(cleanTrainNumber(value));
 const trainHeader = h => /^(train(no|number|num|id|code|numbercode)|train|servicenumber|train#|trnno|trnnumber|trainnoid|service(no|id))$/.test(normalize(h));
 const tripHeader = h => /^(trip(id|number|no)?|serviceid|run(id|number|no)?|leg)$/.test(normalize(h));
 const routeHeader = h => /^(route|origindestination|fromto|journeyroute)$/.test(normalize(h));
@@ -137,8 +142,9 @@ function ingestCell(event,kind,value){
   }
 }
 function findTrain(trains,value){
-  const raw=text(value),exact=trains.filter(t=>String(t.id)===raw);
+  const raw=cleanTrainNumber(value),exact=trains.filter(t=>text(t.id)===raw);
   if(exact.length===1)return exact[0];
+  if(exact.length>1)return null;
   const similar=trains.filter(t=>numberKey(t.id)===numberKey(raw));
   return similar.length===1?similar[0]:null;
 }
@@ -247,7 +253,7 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
     return {minute:m,day:t.day===null?null:t.day+wrap,clock:String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
   };
   let rowsSeen=0,detectedRows=0;
-  const rejected=[];
+  const rejected=[],sourceNumbers=new Set();
   // Split independent horizontally adjacent tables at repeated train headers.
   // A vertical repeated header is still handled by the original row parser.
   const chosen=[];
@@ -279,13 +285,17 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
       const row=sheet.rows[ri];
       const detected=headerInfo(row,resolve);
       if(detected){flush();info={...detected,direction:row.findIndex(x=>/^(dir|direction)$/.test(normalize(x)))};continue;}
+      const numberColumn=row.findIndex(x=>trainHeader(x)&&normalize(x)!=='train');
+      if(numberColumn>=0){flush();info={kind:'unsupported',train:numberColumn};continue;}
       if(!info)continue;
       const raw=text(row[info.train]),source=sheet.name+' row '+(ri+1);
       if(!raw||!/[a-z0-9]/i.test(raw)||!/[0-9]/.test(raw))continue;
       detectedRows++;
       const train=findTrain(trains,raw);
+      sourceNumbers.add(train?String(train.id):cleanTrainNumber(raw));
       if(!train){const reason='unknown or ambiguous train number '+raw.slice(0,30);warnings.push(source+': '+reason);rejected.push({trainId:raw,source,reason});continue;}
       try{
+        if(info.kind==='unsupported')throw Error('Train number found, but station/time headers could not be mapped.');
         const trip=info.trip<0?'':row[info.trip],route=terminalRoute(train,info.route<0?'':row[info.route],info.direction<0?'':row[info.direction]);
         if(info.kind==='compact'){
           const events=new Map();
@@ -352,7 +362,7 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
   }
   if(candidates.length>300)throw Error('Maximum 300 detected journeys per upload');
   if(!candidates.length)warnings.unshift('No complete timetable found. Use a supported train/station table with explicit arrival and departure times.');
-  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length,detectedRows,rejected:rejected.slice(0,300)};
+  return {candidates,warnings:warnings.slice(0,100),warningCount:warnings.length,detectedRows,sourceTrainNumbers:[...sourceNumbers],rejectedCount:rejected.length,rejected:rejected.slice(0,300)};
 }
 // Text-based PDF tables exported from a spreadsheet: infer column positions from
 // the visible header and append wrapped station cells to their preceding row.
