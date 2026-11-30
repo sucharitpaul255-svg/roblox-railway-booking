@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '23.0-automatic-reservations-chart-timetable';
+  window.SWIFT_RAIL_UI_VERSION = '24.3-station-departure-clock';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -300,6 +300,57 @@
   let trainDates = {};
   let trainSignatures = {};
   let routeResultData = new Map();
+  // Display the same IST clock used for server-side admission. Use monotonic
+  // elapsed time between synchronizations so local clock changes cannot
+  // move an already-loaded departure cutoff.
+  let clockSample=null;
+  const clockNow=()=>clockSample?clockSample.epoch+(performance.now()-clockSample.sampledAt):Date.now();
+  function sampleServerClock(epoch,roundTrip=0){
+    if(Number.isFinite(epoch)&&epoch>0)clockSample={epoch:epoch+Math.max(0,roundTrip)/2,sampledAt:performance.now()};
+  }
+  const istClockFormat=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const istDateFormat=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric'});
+  const clockBox=el('div',undefined,'sr-live-ist-clock');
+  const clockCaption=el('span','INDIAN STANDARD TIME','sr-live-ist-caption');
+  const clockTime=el('span','--:--:--','sr-live-ist-time');
+  const clockDate=el('span','','sr-live-ist-date');
+  clockBox.setAttribute('aria-label','Indian Standard Time clock');
+  clockBox.append(clockCaption,clockTime,clockDate);
+  const clockStyle=el('style');
+  clockStyle.textContent='.sr-live-ist-clock{display:flex;flex-direction:column;flex:0 0 auto;min-width:108px;gap:2px;align-items:center;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);line-height:1.15;white-space:nowrap}.sr-live-ist-caption{font-size:8px;font-weight:700;letter-spacing:.05em;color:var(--muted)}.sr-live-ist-time{font-size:16px;font-weight:800;font-variant-numeric:tabular-nums;color:var(--ink)}.sr-live-ist-date{font-size:10px;color:var(--muted)}.coach-tile.sr-departed{cursor:not-allowed;opacity:.82}.coach-tile.sr-departed .coach-seats{background:transparent;color:var(--ink);font-size:11px;white-space:normal}@media(max-width:600px){.sr-live-ist-clock{min-width:90px;padding:5px 7px}.sr-live-ist-caption{font-size:7px}.sr-live-ist-time{font-size:13px}.sr-live-ist-date{font-size:9px}}';
+  document.head.append(clockStyle);
+  const headerActions=document.querySelector('.header-actions');
+  if(headerActions)headerActions.prepend(clockBox);
+  else document.querySelector('.header')?.append(clockBox);
+  function hasDeparted(data,now=clockNow()){
+    return data.stationStatus==='DEPARTED'||(!!clockSample&&Number.isFinite(data.departureAt)&&now>=data.departureAt);
+  }
+  function tickIST(){
+    const now=clockNow();
+    clockTime.textContent=istClockFormat.format(new Date(now))+' IST';
+    clockDate.textContent=istDateFormat.format(new Date(now));
+    clockBox.title=clockSample?'Server-synchronized Indian Standard Time (UTC+05:30)':'Device time converted to IST; waiting for server synchronization';
+    let changed=false;
+    for(const data of routeResultData.values()){
+      if(data.stationStatus!=='DEPARTED'&&hasDeparted(data,now)){
+        data.stationStatus='DEPARTED';changed=true;
+      }
+    }
+    if(changed)decorateRouteCards();
+  }
+  async function syncIST(){
+    try{
+      const start=performance.now();
+      const response=await fetch('/api/server-time',{cache:'no-store',credentials:'same-origin'});
+      if(!response.ok)return;
+      const data=await response.json();sampleServerClock(data.now,performance.now()-start);tickIST();
+    }catch{}
+  }
+  tickIST();void syncIST();
+  setInterval(tickIST,1000);
+  setInterval(()=>{if(!document.hidden)void syncIST();},60000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden){void syncIST();tickIST();}});
+
   let activeTab = 'overview';
   let version = 0;
   const bookingSearchState={trainId:'',q:'',page:1};
@@ -1991,7 +2042,7 @@
     out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',state.open?'sr-good':'sr-error'));
     out.append(el('p',state.schedule?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
     const panel=el('div',undefined,'sr-card');
-    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button disables the saved schedule. A final-chart or full-capacity train remains REGRET even when global bookings are open. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
+    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button disables the saved schedule. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
     const manual=async open=>{
       if(state.schedule&&!confirm('Switch to manual mode and disable the current booking schedule?'))return;
       const result=await api('/api/admin/booking-status','PUT',{open});
@@ -2010,12 +2061,55 @@
     },'primary'));
     if(state.schedule)scheduled.append(el('p','Current window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
     out.append(scheduled);
+    const preview=el('div',undefined,'sr-card');
+    preview.append(el('h3','Discord announcement preview'),el('p','Preview the exact opening and closing message templates. No Discord messages are sent from this panel. Scheduled previews update as you change the dates.','sr-note'));
+    const previewMode=selectField('Preview mode',[{value:'scheduled',label:'Automatic booking window'},{value:'manual',label:'Manual opening / closing'}],'scheduled');
+    const previewArea=el('div');
+    let previewRequest=0,previewTimer;
+    function embedCard(label,embed){
+      const box=el('div');
+      Object.assign(box.style,{background:'#24272e',color:'#f3f4f6',borderLeft:'4px solid #'+embed.color.toString(16).padStart(6,'0'),borderRadius:'8px',padding:'16px',marginTop:'12px',overflowWrap:'anywhere'});
+      const heading=el('strong',embed.title);heading.style.fontSize='15px';
+      box.append(el('p',label),heading);
+      const content=el('div');
+      content.style.whiteSpace='pre-wrap';content.style.lineHeight='1.55';content.style.margin='12px 0';
+      // Render only known Markdown emphasis; no raw HTML is injected.
+      for(const part of embed.description.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g)){
+        if(part.startsWith('**')&&part.endsWith('**'))content.append(el('strong',part.slice(2,-2)));
+        else if(part.startsWith('*')&&part.endsWith('*'))content.append(el('em',part.slice(1,-1)));
+        else content.append(document.createTextNode(part));
+      }
+      const footer=el('small',embed.footer.text);footer.style.color='#c5c9d2';
+      box.append(content,footer);return box;
+    }
+    async function refreshPreview(){
+      const id=++previewRequest,mode=previewMode.input.value;
+      if(mode==='scheduled'&&(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)){
+        previewArea.replaceChildren(el('p','Choose a valid opening and closing date/time to preview the scheduled messages.','sr-note'));return;
+      }
+      previewArea.replaceChildren(el('p','Loading announcement preview…','sr-note'));
+      try{
+        const data=await api('/api/admin/booking-announcement-preview','POST',{mode,opens:opens.input.value,closes:closes.input.value});
+        if(id!==previewRequest||request!==version)return;
+        previewArea.replaceChildren(el('p',data.roleId&&data.channelId?'Configured Discord announcement role: '+data.roleId+' • Channel: '+data.channelId:'Discord announcement channel or role is not configured. Set both in Settings to send messages.','sr-note'),embedCard('Opening message',data.opening),embedCard('Closing message',data.closing));
+      }catch(e){if(id===previewRequest&&request===version)previewArea.replaceChildren(el('p',e.message||'Could not load preview.','sr-error'));}
+    }
+    function schedulePreview(){
+      previewMode.input.value='scheduled';
+      ++previewRequest;clearTimeout(previewTimer);
+      previewArea.replaceChildren(el('p','Updating preview…','sr-note'));
+      previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},250);
+    }
+    for(const input of [opens.input,closes.input])input.addEventListener('input',schedulePreview);
+    previewMode.input.addEventListener('change',()=>{clearTimeout(previewTimer);void refreshPreview();});
+    preview.append(previewMode.wrapper,btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();}),previewArea);
+    out.append(preview);void refreshPreview();
   }
   async function chartAutomation(request){
     page('Reservation & Chart Automation').append(el('p','Loading…','sr-note'));
     const data=await api('/api/admin/automation');if(request!==version)return;
     const out=page('Reservation & Chart Automation');
-    out.append(el('p','Available tickets are automatically confirmed. RAC and waiting list are processed two hours before the train’s originating departure. Once full or charted, the train/date stays REGRET. Physical berth availability is always checked.','sr-note'));
+    out.append(el('p','Available tickets are automatically confirmed. RAC and waiting list are processed one hour before the train’s originating departure. Full-capacity and manual REGRET restrictions remain enforced. After chart preparation, only confirmed vacant berths can be booked until the selected departure station’s scheduled departure. Physical berth availability is always checked.','sr-note'));
     const bulk=el('div',undefined,'sr-card');
     const date=field('Journey date for all trains (IST)','','date');
     const skip=field('Skip trains with conflicting existing tickets',false,'checkbox');
@@ -2030,7 +2124,7 @@
     for(const t of data.trains){
       const card=el('div',undefined,'sr-card');
       const c=t.counts||{},admitted=['Pending','Confirmed','RAC','Waitlisted'].reduce((n,k)=>n+Number(c[k]||0),0);
-      const state=t.departed?'DEPARTED':t.chartAt?'FINAL CHART PREPARED':t.locked?'REGRET • SEALED':t.manualRegret?'MANUAL REGRET':t.active?'ADMISSION AVAILABLE':'INACTIVE';
+      const state=t.departed?'ORIGIN DEPARTED':t.chartAt?'FINAL CHART PREPARED':t.locked?'REGRET • SEALED':t.manualRegret?'MANUAL REGRET':t.active?'ADMISSION AVAILABLE':'INACTIVE';
       card.append(el('strong',t.id+' • '+t.name),el('p',state+(t.date?' • '+t.date+' • '+t.departure+' IST':''),t.locked||t.departed?'sr-note':'sr-good'),
         el('p','Confirmed '+(c.Confirmed||0)+' / '+t.confirmedLimit+' initial quota • RAC '+(c.RAC||0)+' / 4 • WL '+(c.Waitlisted||0)+' / 6 • Legacy pending '+(c.Pending||0),'sr-note'),
         el('p','Admitted '+admitted+' / '+t.totalLimit+' • Chart due '+(t.chartDue?formatIST(t.chartDue):'not scheduled'),'sr-note'));
@@ -2636,8 +2730,11 @@
       // Recheck the live route/class, not a stale tile or initial search.
       const query=new URLSearchParams({from:String(train.from),to:String(train.to),date:String(train.date)});
       const result=await request('/api/route-search?'+query.toString());
+      if(!clockSample)sampleServerClock(result.serverNow);
       const item=(result.trains||[]).find(service=>service.id===train.id);
       const state=item?.classes?.[train.coach]?.queue;
+      if(item&&hasDeparted(item)||state==='DEPARTED')throw Error('TRAIN DEPARTED — this train has left the selected departure station. Choose a future station or another service.');
+      if(state==='CHART_PROCESSING')throw Error('Final chart preparation is in progress. Please refresh shortly.');
       if(state==='REGRET'||state==='FULL')
         throw Error('REGRET — No new ticket booking is available for this train. Please choose another service.');
       if(!['AVAILABLE','RAC','WAITLIST'].includes(state))
@@ -2668,7 +2765,7 @@
           ${wField('BOARDING NOTE (OPTIONAL)','srw-note',details.boardingNote||'','text','maxlength="50" placeholder="Window side, near friends, etc."')}
         </div>
         ${vikalpOptionMarkup()}
-        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: your reservation will be processed at final chart preparation two hours before origin departure. You may opt for VIKALP. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking for instant automatic seat allotment.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
+        <p class="srw-notice"><strong>LIVE BOOKING STATUS: ${safeText(bookingQueueState==='WAITLIST'?'WAITING LIST':bookingQueueState)}</strong> • ${train.quota==='DP'?'Verified Duty Pass staff bookings are automatically confirmed if a free physical seat exists.':queuedStatus(bookingQueueState)?'RAC or Waiting List booking: your reservation will be processed at final chart preparation one hour before origin departure. You may opt for VIKALP. A confirmed berth is not guaranteed.':'AVAILABLE — complete your normal booking for instant automatic seat allotment.'} Swift Rail uses only the details needed for this virtual journey. No identity documents or real payment information are required.</p>
         <div class="srw-actions"><button class="primary" type="submit">Next → Captcha</button></div>
         </form>`,'Passenger Details');
       $('srw-details-form').onsubmit=safeAction(async event=>{
@@ -2824,7 +2921,7 @@
           if(typeof window.showTicket==='function'){
             window.showTicket(ticket,true);
           }else{
-            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Available bookings are confirmed instantly. RAC and waiting list are processed during final chart preparation. PDF is available after confirmation.</p>`,'Request Submitted');
+            writePage(3,`<p class="srw-notice">Booking request received. PNR: <strong>${safeText(ticket.pnr)}</strong>. Reservation status: <strong>${safeText(ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:ticket.status==='Waitlisted'?`WL ${ticket.queueNumber||1}`:ticket.status)}</strong>. Available bookings are confirmed instantly. RAC and waiting list are processed during final chart preparation one hour before origin departure. PDF is available after confirmation.</p>`,'Request Submitted');
           }
           try{appendDMNotice(ticket);}catch(err){console.warn('Optional DM guidance:',err.message);}
         }catch(err){
@@ -3038,21 +3135,35 @@
           button.type='button';
           button.addEventListener('click',event=>{
             event.preventDefault();event.stopPropagation();
-            showLiveSeatMap(trainId,String($('date')?.value||''),data.from,data.to,tile.dataset.coach);
+            showLiveSeatMap(trainId,String(data.journeyDate||$('date')?.value||''),data.from,data.to,tile.dataset.coach);
           });
           wrapper.append(button);
         }
 
         const seats=tile.querySelector('.coach-seats');
         const label=tile.querySelector('.coach-action');
-        tile.disabled=entry.queue==='REGRET'||entry.queue==='FULL';
-        if(entry.queue==='RAC'){
+        const state=hasDeparted(data)?'DEPARTED':entry.queue;
+        tile.disabled=!['AVAILABLE','RAC','WAITLIST'].includes(state);
+        tile.classList.toggle('sr-departed',state==='DEPARTED');
+        tile.classList.toggle('coach-full',tile.disabled);
+        tile.title='';
+        if(state==='DEPARTED'){
+          if(seats)seats.textContent='TRAIN DEPARTED';
+          if(label)label.textContent='Booking closed at this station';
+          tile.title='TRAIN DEPARTED — this train has left the selected departure station.';
+        }else if(state==='CHART_PROCESSING'){
+          if(seats)seats.textContent='CHART PROCESSING';
+          if(label)label.textContent='Refresh shortly';
+        }else if(state==='AVAILABLE'){
+          if(seats)seats.textContent='AVAILABLE '+(Number(entry.seats)||0);
+          if(label)label.textContent='Book Now ↗';
+        }else if(state==='RAC'){
           if(seats)seats.textContent=`RAC ${entry.nextRac||1} · Next position`;
           if(label)label.textContent='Join RAC →';
-        }else if(entry.queue==='WAITLIST'){
+        }else if(state==='WAITLIST'){
           if(seats)seats.textContent=`WL ${entry.nextWl||1} · Next position`;
           if(label)label.textContent='Join Waiting List →';
-        }else if(entry.queue==='REGRET'||entry.queue==='FULL'){
+        }else if(state==='REGRET'||state==='FULL'){
           tile.disabled=true;
           if(seats)seats.textContent='REGRET';
           if(label)label.textContent='';
@@ -3132,6 +3243,7 @@
         const searchURL='/api/route-search?'+new URLSearchParams({
           from:fromName,to:toName,date:travelDate
         }).toString();
+        const searchStarted=performance.now();
         const serviceResponse=await fetch(searchURL,{cache:'no-store',credentials:'same-origin'});
         if(!serviceResponse.ok){
           let detail='Unable to search station routes.';
@@ -3140,6 +3252,7 @@
         }
         const routeData=await serviceResponse.json();
         if(currentRequest!==routeRequestSequence)return;
+        sampleServerClock(routeData.serverNow,performance.now()-searchStarted);
         const serviceList=Array.isArray(routeData.trains)?routeData.trains:[];
         const nextRouteDetails=new Map(serviceList.map(service=>[service.id,service]));
         results=serviceList.map(service=>{
@@ -3179,6 +3292,34 @@
     },true);
   }
 
+  // Refresh the displayed route in place, without submitting the search
+  // form, moving the page, or touching a passenger's open booking wizard.
+  let routePollBusy=false;
+  async function refreshDisplayedRoute(){
+    if(routePollBusy||document.hidden||$('results')?.hidden!==false||!routeResultData.size)return;
+    const snapshot=routeResultData,first=snapshot.values().next().value;
+    if(!first?.journeyDate)return;
+    routePollBusy=true;
+    try{
+      const query=new URLSearchParams({from:first.from,to:first.to,date:first.journeyDate});
+      const started=performance.now();
+      const response=await fetch('/api/route-search?'+query,{cache:'no-store',credentials:'same-origin'});
+      if(!response.ok)return;
+      const data=await response.json();
+      if(snapshot!==routeResultData)return;
+      sampleServerClock(data.serverNow,performance.now()-started);
+      const byId=new Map((data.trains||[]).map(service=>[service.id,service]));
+      for(const [id,old] of snapshot){
+        const latest=byId.get(id);
+        if(latest)snapshot.set(id,latest);
+        else snapshot.set(id,{...old,classes:Object.fromEntries(Object.entries(old.classes||{}).map(([code,entry])=>[code,{...entry,seats:0,queue:'REGRET'}]))});
+      }
+      decorateRouteCards();tickIST();
+    }catch{}finally{routePollBusy=false;}
+  }
+  setInterval(()=>{void refreshDisplayedRoute();},30000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshDisplayedRoute();});
+
   // Legacy sort and availability refreshes should retain route stop labels
   // and RAC / Waiting List availability instead of reverting to 'Direct'.
   const legacySort=$('sort');
@@ -3210,6 +3351,8 @@
       const selectedRoute=routeResultData.get(id);
       if(!selectedRoute)throw Error('Choose a route from Find a Train before booking.');
       const status=selectedRoute.classes?.[coachButton.dataset.coach]?.queue;
+      if(hasDeparted(selectedRoute)||status==='DEPARTED')throw Error('TRAIN DEPARTED — this train has left the selected departure station.');
+      if(status==='CHART_PROCESSING')throw Error('Final chart preparation is in progress. Refresh shortly.');
       if(status==='REGRET'||status==='FULL')
         throw Error('REGRET — no tickets can be booked. Please choose another train.');
       await bookingWizard({
@@ -3253,6 +3396,37 @@
             : 'Opted in • not guaranteed'));
         foodBox.append(vikalp);
       }
+      if(foodBox&&!foodBox.querySelector('.sr-chart-ticket-row')){
+        const chartRow=el('div',undefined,'ticket-row sr-chart-ticket-row');
+        const status=el('span',ticket.chartStatus||'Checking chart status…');
+        status.style.cssText='text-align:right;white-space:pre-line;font-weight:650;';
+        function chartText(t){
+          const stamp=t.chartPreparedAt||t.chartCheckedAt;
+          const fmt=v=>new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(v)).replace(',','')+' IST';
+          status.textContent=t.chartStatus||'Chart status unavailable';
+          if(stamp)status.textContent+='\n'+(t.chartPreparedAt?'Prepared: ':'As of: ')+fmt(stamp);
+          if(!t.chartPreparedAt&&t.chartDue)status.textContent+='\nDue: '+fmt(t.chartDue);
+          status.style.color=t.chartPreparedAt?'#198754':'inherit';
+        }
+        chartRow.append(el('span','Final Reservation Chart'),status);
+        foodBox.append(chartRow);
+        if(ticket.chartStatus)chartText(ticket);
+        const refresh=btn('Refresh PNR / Chart Status',async()=>{
+          const fresh=await api('/api/bookings/'+encodeURIComponent(ticket.pnr));
+          if(chartRow.isConnected)window.showTicket(fresh);
+        });
+        const toolbar=document.querySelector('#modalContent .ticket-actions');
+        if(toolbar)toolbar.append(refresh);else foodBox.append(refresh);
+        // My Tickets may contain a previously fetched object. Refresh from the
+        // same owner-only PNR endpoint, including any newly promoted seat.
+        void api('/api/bookings/'+encodeURIComponent(ticket.pnr)).then(latest=>{
+          if(!chartRow.isConnected)return;
+          if(latest.status!==ticket.status||latest.seat!==ticket.seat||latest.coachId!==ticket.coachId){
+            window.showTicket(latest);return;
+          }
+          chartText(latest);
+        }).catch(()=>{if(chartRow.isConnected&&!ticket.chartStatus)status.textContent='Chart status unavailable — refresh PNR.';});
+      }
       if(!['Confirmed','Rejected'].includes(ticket?.status)){
         $('download')?.remove();
       }
@@ -3291,7 +3465,7 @@
         const label=ticket.status==='RAC'?`RAC ${ticket.queueNumber||1}`:
           `WL ${ticket.queueNumber||1}`;
         const info=el('p',ticket.status==='RAC'
-          ? `${label} — shared sitting reservation only. A full berth requires promotion and staff assignment.`
+          ? `${label} — shared sitting reservation only. A full berth may be allotted at final chart preparation one hour before origin departure, subject to vacancy.`
           : `${label} — no berth allocated. Wait for promotion; do not treat this as a confirmed boarding pass.`, 'sr-note');
         $('modalContent')?.prepend(info);
         const toolbar=document.querySelector('#modalContent .ticket-actions');
