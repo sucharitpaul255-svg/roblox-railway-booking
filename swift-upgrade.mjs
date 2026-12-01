@@ -1465,7 +1465,84 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     finally { auditActorInFlight.delete(id); }
   }
 
+  // Additive TTC bridge. No changes to public reservations or seat inventory.
+  const ttcClean=(v,n=100)=>String(v??'').replace(/[\x00-\x1f\x7f]/g,' ').trim().slice(0,n);
+  const ttcId=v=>/^[1-9]\d{0,19}$/.test(String(v||''));
+  const ttcUser=v=>/^[A-Za-z0-9_]{3,20}$/.test(String(v||''));
+  const ttcNumber=v=>/^\d{4,6}$/.test(String(v||''));
+  function ttcAuthenticate(req,inspector){
+    const key=String(env.ROBLOX_BRIDGE_KEY||'').trim(),given=req.headers['x-api-key'];
+    if(key.length<32)fail(503,'Roblox bridge is not configured.');
+    if(typeof given!=='string'||Buffer.byteLength(given)!==Buffer.byteLength(key)||!crypto.timingSafeEqual(Buffer.from(given),Buffer.from(key)))fail(401,'Invalid bridge key.');
+    const allowed=new Set(String(env.SWIFT_TTC_ALLOWED_ROBLOX_IDS||'').split(/[\s,]+/).filter(ttcId));
+    if(!ttcId(inspector)||!allowed.has(String(inspector)))fail(403,'Inspector Roblox User ID is not authorized.');
+  }
+  function ttcTables(){
+    db.exec('CREATE TABLE IF NOT EXISTS swift_onboard_access_v1 (serial TEXT PRIMARY KEY, train_id TEXT NOT NULL, journey_date TEXT NOT NULL, passenger_id TEXT NOT NULL, inspector_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(train_id,journey_date,passenger_id))');
+  }
+  function ttcTrain(number,date){
+    if(!ttcNumber(number)||!validDay(date))fail(400,'Select a valid train number and journey date.');
+    const matches=trainsForDate(date).filter(t=>String(t.id)===number);
+    const found=matches.length?matches:trainsForDate(date).filter(t=>/^\d+$/.test(String(t.id))&&Number(t.id)===Number(number));
+    if(found.length!==1)fail(404,'No unique published service for this train and date.');
+    return found[0];
+  }
+  function ttcService(t,date){
+    return {trainNumber:String(t.id),trainName:t.name,from:t.from,to:t.to,departure:t.departure,date,active:!!t.active,stations:routePoints(t).map(p=>({name:p.station,code:p.code})),classes:plan(t).map(p=>p.code),...ticketChartInfo({trainId:t.id,date})};
+  }
+  async function ttcLive(req,res,p,url){
+    const input=req.method==='POST'?await body(req):Object.fromEntries(url.searchParams);
+    const inspector=String(input.inspectorRobloxUserId||'');
+    ttcAuthenticate(req,inspector);
+    res.setHeader('Cache-Control','private, no-store');
+    if(p==='/api/roblox/live-ttc/access'&&req.method==='GET')return send(res,200,{ok:true,today:istToday()});
+    if(p==='/api/roblox/live-ttc/services'&&req.method==='GET'){
+      const date=String(input.date||'');
+      if(!validDay(date))fail(400,'Invalid journey date.');
+      const numbers=String(input.numbers||'').split(',').filter(ttcNumber);
+      if(!numbers.length||numbers.length>2)fail(400,'Select one train pair.');
+      const services=[];
+      for(const number of numbers){
+        const all=trainsForDate(date),exact=all.filter(t=>String(t.id)===number),found=exact.length?exact:all.filter(t=>/^\d+$/.test(String(t.id))&&Number(t.id)===Number(number));
+        if(found.length===1&&found[0].active)services.push({...ttcService(found[0],date),requestedNumber:number});
+      }
+      return send(res,200,{ok:true,services,date});
+    }
+    const date=String(input.date||''),number=String(input.trainNumber||'');
+    const t=ttcTrain(number,date),id=String(t.id);
+    ttcTables();
+    if(p==='/api/roblox/live-ttc/passengers'&&req.method==='GET'){
+      const records=db.prepare("SELECT body,status FROM bookings WHERE train_id=? AND date=? AND status IN ('Confirmed','RAC','Waitlisted') ORDER BY rowid").all(id,date);
+      const rows=[];
+      for(const record of records){
+        let b;try{b=JSON.parse(record.body);}catch{continue;}
+        rows.push({pnr:ttcClean(b.pnr,20),passenger:ttcClean(b.passenger),username:ttcClean(b.robloxUsername,20),trainNumber:id,date,from:ttcClean(b.from),to:ttcClean(b.to),boardingAt:ttcClean(b.boardingAt||b.from),coach:ttcClean(b.coachId,20),seat:record.status==='Confirmed'?ttcClean(b.seat,10):'',class:ttcClean(b.coach,12),status:record.status,queueNumber:Number(b.queueNumber)||0,identityVerified:false});
+      }
+      for(const x of db.prepare('SELECT body FROM swift_onboard_access_v1 WHERE train_id=? AND journey_date=? ORDER BY rowid').all(id,date))rows.push(JSON.parse(x.body));
+      return send(res,200,{ok:true,service:ttcService(t,date),rows,total:rows.length});
+    }
+    if(p==='/api/roblox/live-ttc/issue'&&req.method==='POST'){
+      const uid=String(input.passengerRobloxUserId||''),username=String(input.passengerUsername||''),issuer=String(input.inspectorName||'');
+      if(!ttcId(uid)||uid===inspector||!ttcUser(username)||!ttcUser(issuer))fail(400,'Select a valid different passenger.');
+      const leg=routeLeg(t,input.from,input.to);
+      const cls=String(input.class||'');
+      if(!leg||!plan(t).some(c=>c.code===cls))fail(400,'Invalid route or coach class.');
+      const prior=db.prepare('SELECT body FROM swift_onboard_access_v1 WHERE train_id=? AND journey_date=? AND passenger_id=?').get(id,date,uid);
+      if(prior){const old=JSON.parse(prior.body);if(old.from!==leg.from||old.to!==leg.to||old.class!==cls)fail(409,'An access ticket already exists with different journey details.');return send(res,200,{ok:true,ticket:old,reused:true});}
+      const dep=departureEpoch(t,date),now=Date.now();
+      if(!t.active||!Number.isFinite(dep)||now<dep-3600000||now>=dep+Number(t.minutes)*60000)fail(409,'Onboard issue is allowed only within one hour before origin departure and before terminal arrival.');
+      const exists=db.prepare("SELECT 1 FROM bookings WHERE train_id=? AND date=? AND status IN ('Confirmed','RAC','Waitlisted') AND lower(json_extract(body,'$.robloxUsername'))=lower(?) LIMIT 1").get(id,date,username);
+      if(exists)fail(409,'Passenger already has a reservation for this train/date. Inspect that ticket instead.');
+      const serial='AFT-'+crypto.randomBytes(8).toString('hex').toUpperCase();
+      const ticket={pnr:serial,serial,trainNumber:id,trainName:t.name,date,departure:leg.departure,from:leg.from,to:leg.to,boardingAt:leg.from,passenger:username,username,passengerRobloxUserId:uid,issuedBy:issuer,inspectorRobloxUserId:inspector,issuedAt:new Date(now).toISOString(),class:cls,coach:'',seat:'',fare:'0.00',status:'ONBOARD ACCESS',reason:'General ticket upgrade / onboard authorization',identityVerified:true};
+      db.prepare('INSERT INTO swift_onboard_access_v1 VALUES(?,?,?,?,?,?)').run(serial,id,date,uid,inspector,JSON.stringify(ticket));
+      return send(res,201,{ok:true,ticket});
+    }
+    fail(405,'Unsupported live TTC operation.');
+  }
+
   async function handle(req,res,p,url){
+    if(p.startsWith('/api/roblox/live-ttc/'))return ttcLive(req,res,p,url);
     // This route runs before server.mjs's original audit route. It preserves
     // the existing response shape, authorization and audit history, while
     // returning a readable username for the existing Admin Portal UI.
