@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.1-discord-timetable-text-and-images';
+  window.SWIFT_RAIL_UI_VERSION = '25.2-publish-train-schedule';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -608,7 +608,7 @@
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
-    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['halt-time','Edit Halt Time'], ['auto-confirm','Emergency Auto Confirm'],
+    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['publish-schedule','Publish Train Schedule'], ['halt-time','Edit Halt Time'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
   function nav() {
@@ -650,6 +650,7 @@
         case 'booking-status': return await bookingStatus(request);
         case 'automation': return await chartAutomation(request);
         case 'timetable': return await timetableImport(request);
+        case 'publish-schedule': return await publishTrainSchedule(request);
         case 'halt-time': return await haltTimeEditor(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
@@ -2494,23 +2495,33 @@
   }
 
   async function timetableDiscordSettings(target,request){
-    target.replaceChildren(el('h3','Discord timetable announcements'),el('p','Loading Discord channel and role choices…','sr-note'));
+    target.replaceChildren(el('h3','Discord delivery settings'),el('p','Loading channels and roles…','sr-note'));
     const data=await api('/api/admin/timetable/discord-config');if(request!==version)return;
-    target.replaceChildren(el('h3','Discord timetable announcements'),el('p','Automatically publish every train number, name and station timing as mobile-friendly Discord text, with direction-wise PNG timetables after a successful import. Booking OPEN/CLOSED announcement settings are independent.','sr-note'));
-    if(data.error){target.append(el('p',data.error,'sr-error'),btn('Retry Discord settings',()=>timetableDiscordSettings(target,request)));return;}
-    const channels=[{value:'',label:'Select a Discord channel'},...(data.channels||[]).map(x=>({value:x.id,label:'# '+x.name}))];
-    const roles=[{value:'',label:'No role ping'},...(data.roles||[]).map(x=>({value:x.id,label:x.name}))];
-    const channel=selectField('Stream schedule channel',channels,data.channelId||'');
-    const role=selectField('Announcement role (optional)',roles,data.roleId||'');
-    const automatic=field('Automatically publish after successful import',!!data.automatic,'checkbox');
+    target.replaceChildren(el('h3','Discord delivery settings'),el('p','These settings apply only to train schedule announcements. Existing booking notifications are unchanged.','sr-note'));
+    if(data.error){target.append(el('p',data.error,'sr-error'),btn('Retry',()=>timetableDiscordSettings(target,request)));return;}
+    const channels=[{value:'',label:'Choose a schedule channel'},...(data.channels||[]).map(x=>({value:x.id,label:'# '+x.name}))];
+    const channel=selectField('Send schedule to',channels,data.channelId||'');
+    const ping=selectField('Mention preferences',[{value:'none',label:'No ping — just send the message'},{value:'roles',label:'Ping selected roles'}],data.roleIds?.length?'roles':'none');
+    const roleBox=el('div',undefined,'sr-card');
+    roleBox.style.cssText='max-height:240px;overflow:auto';
+    const roles=[];
+    for(const role of data.roles||[]){
+      const f=field(role.name,(data.roleIds||[]).includes(role.id),'checkbox');
+      roles.push({id:role.id,input:f.input});roleBox.append(f.wrapper);
+    }
+    function toggle(){roleBox.style.display=ping.input.value==='roles'?'':'none';}
+    ping.input.addEventListener('change',toggle);toggle();
     const status=el('p','','sr-note');
-    const save=btn('Save Discord timetable settings',async()=>{
-      if((automatic.input.checked||role.input.value)&&!channel.input.value)throw Error('Choose the Discord timetable channel.');
+    const save=btn('Save channel & ping settings',async()=>{
+      if(!channel.input.value)throw Error('Choose the Discord channel.');
+      const roleIds=ping.input.value==='roles'?roles.filter(r=>r.input.checked).map(r=>r.id):[];
+      if(ping.input.value==='roles'&&!roleIds.length)throw Error('Choose one or more roles, or select No ping.');
+      if(roleIds.length>10)throw Error('Select up to ten roles.');
       save.disabled=true;
-      try{await api('/api/admin/timetable/discord-config','PUT',{channelId:channel.input.value,roleId:role.input.value,automatic:automatic.input.checked});status.textContent='Settings saved. '+(automatic.input.checked?'Automatic announcements enabled.':'Automatic announcements disabled.');}
+      try{await api('/api/admin/timetable/discord-config','PUT',{channelId:channel.input.value,roleIds});status.textContent='Settings saved. '+(roleIds.length?'Selected roles will be pinged once.':'No role ping will be sent.');}
       finally{save.disabled=false;}
     },'primary');
-    target.append(grid(channel.wrapper,role.wrapper),automatic.wrapper,save,status,el('p','One announcement batch per applied import, not one daily post for each date. Long timetables are split into readable Discord messages; only the first can ping a role. Preview and manually publish from Saved Timetables below. Existing imports will not be posted automatically.','sr-note'));
+    target.append(channel.wrapper,ping.wrapper,roleBox,save,status);
   }
   async function timetableDiscordPreview(target,item,request){
     target.replaceChildren(el('p','Generating the actual Discord message and PNG timetable images…','sr-note'));
@@ -2543,7 +2554,7 @@
         const message=el('div',undefined,'sr-card');
         message.append(el('strong','Discord message '+(index+1)+' of '+entries.length));
         if(index===0){
-          message.append(el('p',data.config.roleId?'Role ping: '+data.config.roleId:'No role ping','sr-note'),embedCard(data.embed));
+          message.append(el('p',data.config.roleIds?.length?'Role ping: '+data.config.roleIds.join(', '):'No role ping','sr-note'),embedCard(data.embed));
         }else message.append(el('p','No repeated role ping','sr-note'));
         const timetable=embedCard(entry.embed);
         const image=entry.imageIndex===null?null:data.images?.[entry.imageIndex];
@@ -2554,8 +2565,109 @@
         }
         message.append(timetable);wrap.append(message);
       }
-      target.replaceChildren(wrap);
+      target.replaceChildren(wrap);return data;
     }catch(e){if(request===version&&target.isConnected)target.replaceChildren(el('p',e.message||'Discord preview unavailable.','sr-error'));}
+  }
+
+
+  async function publishTrainSchedule(request){
+    const out=page('Publish Train Schedule');
+    out.append(el('p','Publish the complete train-by-train timetable as readable Discord text and direction-wise images. This section never edits the live booking timetable, existing tickets or train timings.','sr-note'));
+    const source=el('div',undefined,'sr-card'),settingsPanel=el('div',undefined,'sr-card'),reviewPanel=el('div',undefined,'sr-card'),historyPanel=el('div',undefined,'sr-card');
+    out.append(source,settingsPanel,reviewPanel,historyPanel);
+    void timetableDiscordSettings(settingsPanel,request).catch(e=>{if(request===version)settingsPanel.replaceChildren(el('p',e.message||'Discord settings unavailable.','sr-error'),btn('Retry',()=>timetableDiscordSettings(settingsPanel,request)));});
+    source.append(el('h3','Choose timetable source'));
+    const mode=selectField('Source',[{value:'latest',label:'Import from latest timetable'},{value:'upload',label:'Upload image / PDF / Excel'},{value:'paste',label:'Paste image from clipboard'}],'latest');
+    const file=field('Upload timetable','','file');file.input.accept='.png,.jpg,.jpeg,.webp,.pdf,.xlsx,image/png,image/jpeg,image/webp,application/pdf';file.input.multiple=true;
+    const journey=field('Date of journey (IST)',new Date(Date.now()+19800000).toISOString().slice(0,10),'date');
+    const paste=el('div',undefined,'sr-card');paste.tabIndex=0;paste.setAttribute('role','region');paste.setAttribute('aria-label','Paste timetable screenshot here');
+    paste.style.cssText='border:2px dashed #e85d04;padding:20px;text-align:center;cursor:text';
+    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','Paste up to four PNG, JPEG or WebP images, maximum 2 MB combined.','sr-note'));
+    let pasted=[];
+    paste.addEventListener('paste',event=>{
+      const item=[...(event.clipboardData?.items||[])].find(x=>['image/png','image/jpeg','image/webp'].includes(x.type));
+      if(!item)return;
+      event.preventDefault();const blob=item.getAsFile();
+      if(!blob)return;
+      if(pasted.length>=4||pasted.reduce((n,f)=>n+f.size,0)+blob.size>2*1024*1024){paste.append(el('p','Maximum four images and 2 MB combined. Clear images to start again.','sr-error'));return;}
+      pasted.push(new File([blob],'pasted-timetable-'+(pasted.length+1)+'.'+(blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png'),{type:blob.type}));
+      paste.replaceChildren(el('strong',pasted.length+' image(s) pasted successfully'),el('p',Math.ceil(pasted.reduce((n,f)=>n+f.size,0)/1024)+' KB • Paste another image or detect timetable','sr-note'),btn('Clear pasted images',()=>{pasted=[];paste.replaceChildren(el('strong','Click here, then Ctrl+V / paste image'),el('p','Up to four images, maximum 2 MB combined.','sr-note'));}));
+    });
+    const latestInfo=el('p','Loading latest timetable…','sr-note');
+    const note=el('p','');
+    const form=el('div');form.append(latestInfo,file.wrapper,paste,journey.wrapper,note);
+    const syncMode=()=>{const m=mode.input.value;latestInfo.style.display=m==='latest'?'':'none';file.wrapper.style.display=m==='upload'?'':'none';paste.style.display=m==='paste'?'':'none';journey.wrapper.style.display=m==='latest'?'none':'';note.textContent=m==='latest'?'Uses the most recent applied timetable snapshot.':'Recognition requires a clear table with train numbers and station ARR/DEP columns. Review every train before sending.';};
+    mode.input.addEventListener('change',syncMode);syncMode();
+    let items=[],latestId=null,selected=null,busy=false;
+    async function loadSources(){
+      const data=await api('/api/admin/timetable/publish-sources');if(request!==version)return;
+      items=data.items||[];latestId=data.latestId||null;
+      const latest=items.find(x=>x.id===latestId);
+      latestInfo.textContent=latest?latest.name+' • '+(latest.start_date||'Stored journey dates'):'No applied timetable found. Import a timetable first or use an upload.';
+      historyPanel.replaceChildren(el('h3','Publication sources & delivery history'),btn('Refresh status',loadSources));
+      if(!items.length)historyPanel.append(el('p','No publication sources available.','sr-note'));
+      for(const item of items){
+        const entry=el('div',undefined,'sr-card'),job=item.discord;
+        entry.append(el('strong',item.name),el('p',(item.source==='latest'?'Latest applied timetable':'Publication-only upload')+' • '+(item.start_date||'Stored dates')+(item.trainCount?' • '+item.trainCount+' trains':''),'sr-note'));
+        if(job)entry.append(el('p','Discord: '+job.status+(job.detail?' • '+job.detail:''),job.status==='sent'?'sr-good':job.status==='failed'||job.status==='uncertain'?'sr-error':'sr-note'));
+        if(job?.messageId)entry.append(el('p','Discord message ID: '+job.messageId,'sr-note'));
+        entry.append(btn('Select & preview',()=>selectSource(item.id)));
+        historyPanel.append(entry);
+      }
+    }
+    async function selectSource(id,detected=null){
+      if(busy)return;
+      busy=true;selected=id;
+      const item=items.find(x=>x.id===id)||{id};
+      reviewPanel.replaceChildren(el('h3','Review & publish'),el('p',detected?detected.trainCount+' train timings detected'+(detected.ocr?' using image recognition.':' from the file.'):'Loading the selected timetable.','sr-note'));
+      if(detected?.warnings?.length)reviewPanel.append(el('p',detected.warnings.join('\n'),'sr-note'));
+      const preview=el('div');reviewPanel.append(preview);
+      try{
+        const result=await timetableDiscordPreview(preview,item,request);
+        if(!result||request!==version||selected!==id)return;
+        const current=items.find(x=>x.id===id)?.discord;
+        reviewPanel.append(el('p','Verify all '+result.trainCount+' detected train timings against the original schedule. The preview includes the actual Discord text and generated images.','sr-note'));
+        if(current&&!['failed'].includes(current.status)){reviewPanel.append(el('p','This source already has a '+current.status+' publication. Refresh status to check it.','sr-note'));return;}
+        const reviewed=field('I have checked all train numbers, routes, dates and times against the original timetable.',false,'checkbox');
+        const send=btn('Publish Train Schedule to Discord',async()=>{
+          if(!reviewed.input.checked)throw Error('Confirm the timing review before publishing.');
+          if(!confirm('Send this timetable to the saved Discord channel with the saved ping preferences?'))return;
+          send.disabled=true;
+          try{const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:id,reviewed:true});showMessage(reviewPanel,'Publication '+result.status+'. Refresh delivery history to check the result.',true);await loadSources();}
+          catch(e){send.disabled=false;throw e;}
+        },'primary');
+        reviewPanel.append(reviewed.wrapper,send);
+      }finally{busy=false;}
+    }
+    const detect=btn('Detect timetable & preview',async()=>{
+      if(busy)return;
+      if(mode.input.value==='latest'){
+        if(!latestId)throw Error('No latest applied timetable found.');
+        return selectSource(latestId);
+      }
+      const selectedFiles=mode.input.value==='paste'?pasted:[...(file.input.files||[])];
+      if(!selectedFiles.length)throw Error('Choose a file or paste an image.');
+      if(selectedFiles.length>4||selectedFiles.reduce((n,f)=>n+f.size,0)>2*1024*1024)throw Error('Maximum four files and 2 MB combined.');
+      if(!journey.input.value)throw Error('Select the journey date.');
+      busy=true;detect.disabled=true;
+      reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading train numbers, stations and timings…','sr-note'));
+      let result;
+      try{
+        const files=[];
+        for(const selectedFile of selectedFiles){
+          const bytes=new Uint8Array(await selectedFile.arrayBuffer());let binary='';
+          for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
+          files.push({name:selectedFile.name,data:btoa(binary)});
+        }
+        result=await api('/api/admin/timetable/publish-detect','POST',{files,date:journey.input.value});
+        await loadSources();
+      }catch(e){reviewPanel.replaceChildren(el('h3','Detection failed'),el('p',e.message||'Could not read the timetable.','sr-error'));return;}
+      finally{busy=false;detect.disabled=false;}
+      if(request===version)await selectSource(result.historyId,result);
+    },'primary');
+    source.append(mode.wrapper,form,detect);
+    reviewPanel.append(el('h3','Review & publish'),el('p','Choose a source above to generate the full message and images.','sr-note'));
+    await loadSources();
   }
 
   async function timetableImport(request){
@@ -2615,8 +2727,6 @@
       finally{scan.disabled=false;}
     },'primary');
     panel.append(scan);out.append(panel,resultArea);
-    const discordPanel=el('div',undefined,'sr-card');out.append(discordPanel);
-    void timetableDiscordSettings(discordPanel,request).catch(e=>{if(request===version)discordPanel.replaceChildren(el('h3','Discord timetable announcements'),el('p',e.message||'Settings unavailable.','sr-error'),btn('Retry',()=>timetableDiscordSettings(discordPanel,request)));});
     const history=el('div');history.id='sr-timetable-history';out.append(history);
     try{await renderTimetableHistory(history,request);}catch(e){if(request===version)history.replaceChildren(el('p',e.message||'History unavailable.','sr-error'));}
   }
@@ -2631,22 +2741,6 @@
       const card=el('div',undefined,'sr-card');
       const kind=item.kind==='rotation'?'Archived legacy schedule':item.kind==='calendar'?'Dated schedule':item.kind==='saved'?'Saved profile':'Train Editor import / adjustment';
       card.append(el('strong',item.name),el('p',kind+' • Saved '+formatIST(item.createdAt),'sr-note'),el('p',(item.startDate?item.startDate+' → '+(item.endDate||item.startDate):'No fixed dates')+' • '+item.trainCount+' profile trains • '+item.services+' services written • '+item.activeDays+' upcoming service dates','sr-note'));
-      if(['calendar','legacy'].includes(item.kind)&&item.trainCount){
-        const job=item.discord,preview=el('div');
-        const stateLabel={pending:'Queued',rendering:'Generating images',sending:'Sending to Discord',sent:'Published',failed:'Failed — safe to retry',uncertain:'Delivery uncertain — check Discord before posting again'};
-        if(job)card.append(el('p','Discord: '+(stateLabel[job.status]||job.status)+(job.detail?' • '+job.detail:''),job.status==='sent'?'sr-good':job.status==='failed'||job.status==='uncertain'?'sr-error':'sr-note'));
-        if(job?.status==='sent'&&job.messageId)card.append(el('p','Discord message ID: '+job.messageId,'sr-note'));
-        const actions=row(btn('Preview Discord message & images',()=>timetableDiscordPreview(preview,item,request)));
-        if(!job||job.status==='failed'){
-          const publish=btn(job?'Retry Discord publication':'Publish to Discord',async()=>{
-            if(!confirm('Publish this saved timetable snapshot to the configured Discord channel? The selected role will be pinged only if configured.'))return;
-            publish.disabled=true;
-            try{const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:item.id});showMessage(card,'Discord status: '+(stateLabel[result.status]||result.status)+'. Refresh history to check the result.',true);if(request===version)await renderTimetableHistory(target,request);}
-            finally{publish.disabled=false;}
-          },'primary');actions.append(publish);
-        }
-        card.append(actions,preview);
-      }
       target.append(card);
     }
   }
