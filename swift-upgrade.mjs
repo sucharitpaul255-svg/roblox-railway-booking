@@ -2884,6 +2884,30 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const config=timetableDiscordConfig();
       if(!snowflake(config.channelId))fail(400,'Save a timetable Discord channel first.');
       const job=timetableJob(id);
+      if(input.republish===true){
+        if(!job||job.status!=='sent'||String(input.expectedMessageId||'')!==String(job.message_id||'')||!job.message_id)fail(409,'Publication status changed. Refresh history before publishing again.');
+        const requestId=String(input.requestId||'');
+        if(!/^[a-f0-9-]{36}$/i.test(requestId))fail(400,'Invalid repeat publication request.');
+        const repeatId=crypto.createHash('sha256').update('repeat:'+id+':'+requestId).digest('hex').slice(0,32);
+        const existing=timetableJob(repeatId);
+        if(existing)return send(res,200,{ok:true,status:existing.status,messageId:existing.message_id||null,historyId:repeatId});
+        const uploaded=publicationSource(id);
+        const original=uploaded?{...uploaded,kind:'publication'}:db.prepare('SELECT * FROM swift_timetable_history_v1 WHERE id=?').get(id);
+        const data=JSON.parse(original.body);
+        const candidates=data.candidates.map(row=>{
+          const date=row.serviceDate||(validDay(original.start_date)?addDays(original.start_date,row.originDay||0):null);
+          const end=row.serviceEndDate||(original.kind==='calendar'&&validDay(original.end_date)?addDays(original.end_date,row.originDay||0):date);
+          return {...row,serviceDate:date,serviceEndDate:end};
+        });
+        db.exec('BEGIN IMMEDIATE');
+        try{
+          db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(repeatId,new Date().toISOString(),String(original.name||'Timetable').slice(0,145)+' (Republished)',original.start_date||candidates[0].serviceDate,original.end_date||candidates[0].serviceEndDate,JSON.stringify({...data,candidates}));
+          timetableEnqueue(repeatId,config);
+          audit(admin,'Queued new copy of passenger timetable '+id+' as '+repeatId);
+          db.exec('COMMIT');
+        }catch(error){db.exec('ROLLBACK');throw error;}
+        return send(res,200,{ok:true,status:'pending',historyId:repeatId});
+      }
       if(job&&job.status!=='failed')return send(res,200,{ok:true,status:job.status,messageId:job.message_id||null});
       if(job)db.prepare("UPDATE swift_timetable_discord_v1 SET channel_id=?,role_id=?,status='pending',detail='',message_id=NULL,updated_at=? WHERE history_id=?").run(config.channelId,config.roleId,Date.now(),id);
       else timetableEnqueue(id,config);
