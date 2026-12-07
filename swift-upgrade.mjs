@@ -141,6 +141,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_history_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,start_date TEXT,end_date TEXT,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_calendar_v1(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,profile_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(train_id,journey_date));
     CREATE INDEX IF NOT EXISTS swift_timetable_calendar_date_v1 ON swift_timetable_calendar_v1(journey_date);
+    CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
     CREATE INDEX IF NOT EXISTS swift_onboard_eft_service_v1 ON swift_onboard_eft_v1(train_id,journey_date);
 
@@ -441,6 +442,175 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     await discordRequest(route,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({embeds:[embed],allowed_mentions:{parse:[]}})});
     return {channelId,messageId};
   }
+
+  // Independent timetable announcement settings and durable, one-post-per-import outbox.
+  const timetableDiscordConfig=()=>({channelId:announceSetting('timetable_channel_id'),roleId:announceSetting('timetable_role_id'),automatic:setting('timetable_auto_publish')==='1'});
+  const timetableJob=id=>db.prepare('SELECT * FROM swift_timetable_discord_v1 WHERE history_id=?').get(id);
+  function timetableEnqueue(id,config){
+    if(!snowflake(config.channelId))return false;
+    db.prepare("INSERT OR IGNORE INTO swift_timetable_discord_v1(history_id,channel_id,role_id,status,updated_at) VALUES(?,?,?,'pending',?)").run(id,config.channelId,config.roleId||'',Date.now());
+    return true;
+  }
+  function timetableAutoEnqueue(id){
+    const config=timetableDiscordConfig();
+    if(config.automatic)timetableEnqueue(id,config);
+  }
+  function timetableJobStatus(id,status,detail='',messageId=null){
+    db.prepare('UPDATE swift_timetable_discord_v1 SET status=?,detail=?,message_id=?,updated_at=? WHERE history_id=?').run(status,String(detail).slice(0,300),messageId,Date.now(),id);
+  }
+  function timetablePublication(id){
+    const history=db.prepare('SELECT * FROM swift_timetable_history_v1 WHERE id=?').get(id);
+    if(!history)fail(404,'Timetable import not found.');
+    if(!['calendar','legacy'].includes(history.kind))fail(400,'Only applied timetable imports can be published.');
+    const data=JSON.parse(history.body),candidates=data.candidates;
+    if(!Array.isArray(candidates)||!candidates.length||candidates.length>300)fail(400,'No supported applied train timings in this snapshot.');
+    // Use actual dates recorded at apply; older fixed-date snapshots retain their origin-day offsets.
+    const rows=candidates.map(c=>{
+      const date=c.serviceDate||(validDay(history.start_date)?addDays(history.start_date,c.originDay||0):null);
+      const end=c.serviceEndDate||(history.kind==='calendar'&&validDay(history.end_date)?addDays(history.end_date,c.originDay||0):date);
+      if(!validDay(date)||!validDay(end)||end<date||!clock(c.departure)||!Number.isInteger(c.minutes)||c.minutes<1||c.minutes>=1440||!Array.isArray(c.stops))fail(400,'Snapshot contains an unknown date or invalid timing. Import a dated timetable first.');
+      const stamp=offset=>{
+        if(!Number.isInteger(offset)||offset<0||offset>c.minutes)fail(400,'Invalid imported station offset.');
+        const minute=timeMinutes(c.departure)+offset;
+        const shift=Math.floor(minute/1440);
+        return timeAt(c.departure,offset)+(shift?' +'+shift:'');
+      };
+      const stops=c.stops.map(s=>({code:String(s.code),name:String(s.station||stationFor(s.code)?.name||s.code),arr:stamp(s.arrivalOffset),dep:stamp(s.departureOffset),offset:s.arrivalOffset}));
+      return {number:String(c.trainId),name:String(c.trainName||train(c.trainId)?.name||c.trainId),from:String(c.from),to:String(c.to),date,end,departure:c.departure,arrival:stamp(c.minutes),stops};
+    });
+    const routeMap=new Map();
+    for(const row of rows){
+      const key=JSON.stringify([row.from,row.to]);
+      if(!routeMap.has(key))routeMap.set(key,{from:row.from,to:row.to,rows:[]});
+      routeMap.get(key).rows.push(row);
+    }
+    const groups=[...routeMap.values()].sort((a,b)=>Number(!/walt[ao]n/i.test(a.from))-Number(!/walt[ao]n/i.test(b.from))||a.from.localeCompare(b.from)||a.to.localeCompare(b.to));
+    const pages=[];
+    for(const group of groups){
+      // Derive physical ordering from the actual passenger stop sequence, not assumed station names.
+      const stations=new Map(),edges=new Map();
+      for(const row of group.rows){
+        for(const stop of row.stops){
+          if(!stations.has(stop.code)){stations.set(stop.code,{code:stop.code,name:stop.name,offsets:[]});edges.set(stop.code,new Set());}
+          stations.get(stop.code).offsets.push(stop.offset);
+        }
+        for(let i=1;i<row.stops.length;i++)edges.get(row.stops[i-1].code).add(row.stops[i].code);
+      }
+      const remaining=new Set(stations.keys()),order=[];
+      const avg=x=>stations.get(x).offsets.reduce((a,b)=>a+b,0)/stations.get(x).offsets.length;
+      while(remaining.size){
+        const eligible=[...remaining].filter(x=>![...remaining].some(y=>edges.get(y).has(x))).sort((a,b)=>avg(a)-avg(b)||a.localeCompare(b));
+        if(!eligible.length)fail(400,'Conflicting intermediate station order. Review the timetable before publication.');
+        remaining.delete(eligible[0]);order.push(stations.get(eligible[0]));
+      }
+      if(order.length>12)fail(400,'This route has too many intermediate stations for a readable poster.');
+      group.stations=order;
+      group.rows.sort((a,b)=>a.date.localeCompare(b.date)||a.departure.localeCompare(b.departure)||a.number.localeCompare(b.number));
+      const parts=Math.ceil(group.rows.length/18);
+      for(let i=0;i<parts;i++)pages.push({from:group.from,to:group.to,stations:order,rows:group.rows.slice(i*18,i*18+18),part:i+1,parts});
+    }
+    if(pages.length>9)fail(400,'Timetable exceeds nine readable image pages. Publish smaller timetable imports.');
+    const first=rows.map(r=>r.date).sort()[0],last=rows.map(r=>r.end).sort().at(-1);
+    const dateText=first===last?formatJourneyDate(first):formatJourneyDate(first)+' – '+formatJourneyDate(last);
+    const escapeMd=v=>String(v).replace(/([\\*_~\x60>|])/g,'\\$1').replace(/@/g,'＠').replace(/[\r\n]/g,' ');
+    const summary=groups.map(g=>'**'+escapeMd(g.from)+' → '+escapeMd(g.to)+'** • '+g.rows.length+' services').join('\n');
+    const description=['**Your next railway adventure awaits!** 🚆','📅 **Date of Journey:** '+dateText,'🕒 **All timings:** 24-hour format (IST)',summary,'📋 **Passenger Timetable**\nOpen the attached direction-wise timetable images to check train numbers, departure, intermediate arrival/departure and destination arrival times. A dash means no scheduled passenger stop; +1 means the next calendar day.','🔁 **Plan your complete journey**\nReserve your onward and return journeys separately and enjoy the full Swift Rail experience. Multiple tickets for distinct journeys are welcome, subject to availability.','🎟️ **Book your free virtual ticket:** '+publicBase,'*Imported timetable snapshot. Check the booking website for live availability, schedule changes and booking status. Roblox roleplay only; no real tickets or payments.*'].join('\n\n');
+    if(description.length>4096)fail(400,'Timetable description is too large for Discord.');
+    const embed={title:'🚆 SWIFT RAIL | PASSENGER TIMETABLE',description,color:0xe85d04,footer:{text:'Swift Rail • Official Passenger Timetable'}};
+    return {embed,pages,trainCount:rows.length,dateText};
+  }
+  async function renderTimetableImages(publication){
+    // PDFKit and Poppler are already deployed for the existing ticket/import features.
+    const [{default:PDFDocument},fs,os,path,cp,util]=await Promise.all([import('pdfkit'),import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
+    const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-poster-'));
+    const files=[];
+    try{
+      for(const [index,page] of publication.pages.entries()){
+        const cols=[{label:'Train No.',w:76},{label:'Train Name',w:176},{label:'Journey Date (IST)',w:114},{label:page.from+' / DEP',w:100},...page.stations.flatMap(s=>[{label:s.name+' / ARR',w:100},{label:s.name+' / DEP',w:100}]),{label:page.to+' / ARR',w:100}];
+        const total=cols.reduce((n,col)=>n+col.w,0),W=total+40;
+        const doc=new PDFDocument({autoFirstPage:false,margin:0,compress:true});
+        const chunks=[];const done=new Promise((resolve,reject)=>{doc.on('data',x=>chunks.push(x));doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.on('error',reject);});
+        const cellText=(r)=>{
+          const byCode=new Map(r.stops.map(s=>[s.code,s]));
+          return [r.number,r.name,r.date===r.end?r.date:r.date+' to '+r.end,r.departure,...page.stations.flatMap(s=>[byCode.get(s.code)?.arr||'—',byCode.get(s.code)?.dep||'—']),r.arrival];
+        };
+        const values=page.rows.map(cellText);
+        doc.font('Helvetica-Bold').fontSize(12);
+        const headerH=Math.max(52,...cols.map(col=>doc.heightOfString(col.label,{width:col.w-12})+16));
+        doc.font('Helvetica').fontSize(12);
+        const rowHeights=values.map(row=>Math.max(30,...row.map((v,i)=>doc.heightOfString(v,{width:cols[i].w-12})+12)));
+        const H=162+headerH+rowHeights.reduce((a,b)=>a+b,0)+64;
+        doc.addPage({size:[W,H],margin:0});
+        doc.rect(0,0,W,H).fill('#fff8ee');
+        doc.rect(20,18,55,55).fill('#e85d04');
+        doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(25).text('SR',20,31,{width:55,align:'center',lineBreak:false});
+        doc.fillColor('#d94f00').font('Helvetica-Bold').fontSize(30).text('SWIFT RAIL',89,16,{lineBreak:false});
+        doc.fillColor('#17212c').fontSize(19).text('Passenger Timetable',90,51,{lineBreak:false});
+        doc.rect(20,86,total,42).fill('#d94f00');
+        doc.fillColor('#ffffff').fontSize(20).text((page.from+'  →  '+page.to).replace('→','TO'),28,97,{width:total-16,align:'center',lineBreak:false});
+        doc.fillColor('#17212c').font('Helvetica').fontSize(12).text('24-hour format (IST)  |  '+page.rows.length+' services on this page  |  Page '+page.part+' of '+page.parts,20,139,{width:total,align:'center'});
+        let y=162,x=20;
+        for(const col of cols){
+          doc.rect(x,y,col.w,headerH).fillAndStroke('#e85d04','#fff8ee');
+          doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(12).text(col.label,x+6,y+8,{width:col.w-12,align:'center'});
+          x+=col.w;
+        }
+        y+=headerH;
+        for(const [ri,row] of values.entries()){
+          x=20;const height=rowHeights[ri];
+          for(const [ci,v] of row.entries()){
+            const width=cols[ci].w;
+            doc.rect(x,y,width,height).fillAndStroke(ri%2?'#fff1de':'#fffdf9','#b7a89a');
+            doc.fillColor('#17212c').font(ci===1?'Helvetica':'Helvetica-Bold').fontSize(12).text(v,x+6,y+6,{width:width-12,align:ci===1?'left':'center'});
+            x+=width;
+          }
+          y+=height;
+        }
+        doc.fillColor('#17212c').font('Helvetica-Bold').fontSize(11).text('Note: — = no passenger stop. +1 = next calendar day. Journey date refers to origin departure.',20,y+15,{width:total,align:'center'});
+        doc.font('Helvetica').fontSize(10).text('For passenger guidance only. Check the Swift Rail booking website for live updates.',20,y+32,{width:total,align:'center'});
+        doc.rect(0,H-8,W,8).fill('#e85d04');
+        doc.end();
+        const pdf=path.join(dir,'poster.pdf'),prefix=path.join(dir,'poster');
+        await fs.writeFile(pdf,await done);
+        await util.promisify(cp.execFile)('pdftoppm',['-f','1','-l','1','-singlefile','-png','-scale-to','2000',pdf,prefix],{timeout:15000,maxBuffer:1024*1024});
+        const bytes=await fs.readFile(prefix+'.png');
+        if(bytes.length>8*1024*1024)throw Error('Timetable poster exceeds 8 MB.');
+        files.push({name:'swift-rail-timetable-'+String(index+1).padStart(2,'0')+'.png',bytes,route:page.from+' → '+page.to});
+      }
+      return files;
+    }finally{await fs.rm(dir,{recursive:true,force:true});}
+  }
+  let timetablePosting=false;
+  async function tickTimetableDiscord(){
+    if(timetablePosting)return;
+    const job=db.prepare("SELECT * FROM swift_timetable_discord_v1 WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
+    if(!job)return;
+    timetablePosting=true;let dispatched=false;
+    try{
+      timetableJobStatus(job.history_id,'rendering');
+      const publication=timetablePublication(job.history_id);
+      const config=timetableDiscordConfig();
+      if(config.channelId!==job.channel_id||config.roleId!==job.role_id)throw Error('Announcement settings changed. Queue again with the new settings.');
+      const choices=await announcementChoices();
+      if(!choices.channels.some(x=>x.id===job.channel_id)||job.role_id&&!choices.roles.some(x=>x.id===job.role_id))throw Error('Configured timetable channel or role is unavailable.');
+      const files=await renderTimetableImages(publication);
+      const embeds=[publication.embed,...files.map(f=>({color:0xe85d04,title:f.route,image:{url:'attachment://'+f.name}}))];
+      const payload={content:job.role_id?'<@&'+job.role_id+'>':'',embeds,allowed_mentions:{parse:[],roles:job.role_id?[job.role_id]:[]},attachments:files.map((f,i)=>({id:i,filename:f.name,description:f.route})),nonce:job.history_id.slice(0,24),enforce_nonce:true};
+      const form=new FormData();form.append('payload_json',JSON.stringify(payload));
+      for(const [i,f] of files.entries())form.append('files['+i+']',new Blob([f.bytes],{type:'image/png'}),f.name);
+      timetableJobStatus(job.history_id,'sending');dispatched=true;
+      const response=await fetch(API+'/channels/'+job.channel_id+'/messages',{method:'POST',headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN},body:form,signal:AbortSignal.timeout(30000)});
+      const result=await response.json().catch(()=>({}));
+      if(!response.ok){
+        if(response.status>=400&&response.status<500)dispatched=false;
+        throw Error('Discord HTTP '+response.status+' '+String(result.message||'').slice(0,180));
+      }
+      if(!snowflake(result.id))throw Error('Discord returned no message ID.');
+      timetableJobStatus(job.history_id,'sent','',result.id);
+    }catch(error){timetableJobStatus(job.history_id,dispatched?'uncertain':'failed',error.message||error);}
+    finally{timetablePosting=false;}
+  }
+
   const limit=id=>db.prepare('SELECT max_bookings FROM swift_train_limits WHERE train_id=?').get(id)?.max_bookings??10;
   const manualRegret=id=>!!db.prepare('SELECT 1 AS enabled FROM swift_manual_regret WHERE train_id=?').get(id);
   const stationKey=x=>String(x??'').trim().toLocaleLowerCase('en').replace(/\s+/g,' ');
@@ -2411,11 +2581,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }
         const historyId=crypto.randomBytes(16).toString('hex');
         if(preview.mode==='calendar'||preview.mode==='library'){
-          const snapshots=choices.map(calendarSnapshot);
+          const snapshots=choices.map(c=>preview.mode==='calendar'?{...calendarSnapshot(c),serviceDate:addDays(preview.baseDate,c.originDay||0),serviceEndDate:addDays(preview.endDate,c.originDay||0)}:calendarSnapshot(c));
           let services=0;
           if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId);
           recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services});
-          if(preview.mode==='calendar')db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);
+          if(preview.mode==='calendar'){db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);if(!choices.some(c=>c.haltEdited))timetableAutoEnqueue(historyId);}
           db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
           audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services');
           db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,revision:getCatalog().revision});
@@ -2434,17 +2604,55 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           db.prepare('INSERT INTO swift_train_stops(train_id,stops_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET stops_json=excluded.stops_json').run(c.trainId,JSON.stringify(stops));
         }
         db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
-        recordTimetable(admin,historyId,preview.name||'Timetable / halt adjustment','legacy',preview.baseDate,preview.baseDate,{candidates:choices.map(calendarSnapshot),services:choices.length});
+        recordTimetable(admin,historyId,preview.name||'Timetable / halt adjustment','legacy',preview.baseDate,preview.baseDate,{candidates:choices.map(c=>({...calendarSnapshot(c),serviceDate:importDate(c,preview.baseDate,train(c.trainId))})),services:choices.length});
+        if(!choices.some(c=>c.haltEdited))timetableAutoEnqueue(historyId);
         audit(admin,'Imported timetable • '+choices.length+' trains updated • '+choices.map(c=>c.trainId).join(', ').slice(0,240));
-        db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,revision:getCatalog().revision});
+        db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,historyId,revision:getCatalog().revision});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
+
+    if(p==='/api/admin/timetable/discord-config'&&req.method==='GET'){
+      await auth(req,true);const config=timetableDiscordConfig();
+      try{return send(res,200,{...config,...await announcementChoices()});}
+      catch(error){return send(res,200,{...config,channels:[],roles:[],error:error.message});}
+    }
+    if(p==='/api/admin/timetable/discord-config'&&req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
+      const channelId=String(input.channelId||''),roleId=String(input.roleId||''),automatic=input.automatic===true;
+      if((automatic||roleId)&&!channelId)fail(400,'Select a timetable channel.');
+      if(channelId){
+        const choices=await announcementChoices();
+        if(!choices.channels.some(x=>x.id===channelId)||roleId&&!choices.roles.some(x=>x.id===roleId))fail(400,'Select a valid channel and optional role from the Swift Rail server.');
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try{setSetting('timetable_channel_id',channelId);setSetting('timetable_role_id',roleId);setSetting('timetable_auto_publish',automatic?'1':'0');audit(admin,'Timetable Discord publication settings updated');db.exec('COMMIT');}
+      catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true});
+    }
+    if(p==='/api/admin/timetable/discord-preview'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
+      const publication=timetablePublication(String(input.historyId||''));
+      return send(res,200,{...publication,config:timetableDiscordConfig()});
+    }
+    if(p==='/api/admin/timetable/discord-publish'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req),id=String(input.historyId||'');
+      timetablePublication(id);
+      const config=timetableDiscordConfig();
+      if(!snowflake(config.channelId))fail(400,'Save a timetable Discord channel first.');
+      const job=timetableJob(id);
+      if(job&&job.status!=='failed')return send(res,200,{ok:true,status:job.status,messageId:job.message_id||null});
+      if(job)db.prepare("UPDATE swift_timetable_discord_v1 SET channel_id=?,role_id=?,status='pending',detail='',message_id=NULL,updated_at=? WHERE history_id=?").run(config.channelId,config.roleId,Date.now(),id);
+      else timetableEnqueue(id,config);
+      audit(admin,'Queued Discord passenger timetable '+id);
+      return send(res,200,{ok:true,status:'pending'});
+    }
+
     if(p==='/api/admin/timetable/history'&&req.method==='GET'){
       await auth(req,true);
       const rows=db.prepare('SELECT id,created_at,owner,name,kind,start_date,end_date,body FROM swift_timetable_history_v1 ORDER BY created_at DESC LIMIT 200').all();
       return send(res,200,{history:rows.map(x=>{
         const data=JSON.parse(x.body);
-        return {id:x.id,createdAt:x.created_at,owner:x.owner,name:x.name,kind:x.kind,startDate:x.start_date,endDate:x.end_date,trainCount:data.candidates?.length||0,services:data.services||0,profileIds:data.profileIds||[],activeDays:db.prepare('SELECT COUNT(DISTINCT journey_date) AS n FROM swift_timetable_calendar_v1 WHERE profile_id=? AND journey_date>=?').get(x.id,istToday()).n};
+        const job=timetableJob(x.id);return {discord:job?{status:job.status,detail:job.detail,messageId:job.message_id,channelId:job.channel_id}:null,id:x.id,createdAt:x.created_at,owner:x.owner,name:x.name,kind:x.kind,startDate:x.start_date,endDate:x.end_date,trainCount:data.candidates?.length||0,services:data.services||0,profileIds:data.profileIds||[],activeDays:db.prepare('SELECT COUNT(DISTINCT journey_date) AS n FROM swift_timetable_calendar_v1 WHERE profile_id=? AND journey_date>=?').get(x.id,istToday()).n};
       })});
     }
     if(p==='/api/admin/timetable/rotation'&&req.method==='POST'){
@@ -3289,6 +3497,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }
     }
   }
+  // Recover interrupted rendering safely; never blindly resend an ambiguous Discord upload.
+  db.prepare("UPDATE swift_timetable_discord_v1 SET status='pending' WHERE status='rendering'").run();
+  db.prepare("UPDATE swift_timetable_discord_v1 SET status='uncertain',detail='Interrupted during Discord upload; check the channel before taking further action.' WHERE status='sending'").run();
+  const timetableDiscordTimer=setInterval(()=>void tickTimetableDiscord().catch(e=>console.warn('Swift timetable announcement:',e.message)),5000);timetableDiscordTimer.unref?.();
   let timetableImportBusy=false;
   const automationTimer=setInterval(automationTick,10000);automationTimer.unref?.();
   const automationInitial=setTimeout(automationTick,1000);automationInitial.unref?.();
