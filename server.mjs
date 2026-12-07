@@ -507,29 +507,30 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // API rate limiting
+    // Authenticated users have independent quotas even behind a shared proxy.
+    // A session must exist and be unexpired; never trust forwarded IP headers.
     if (p.startsWith('/api') || p.startsWith('/auth')) {
-      const key = req.socket.remoteAddress;
       const now = Date.now();
-
-      const limit = limits.get(key) || {
-        n: 0,
-        expires: now + 60000
-      };
-
-      if (now > limit.expires) {
-        limit.n = 0;
-        limit.expires = now + 60000;
+      const identity = p.startsWith('/auth') ? null : await sessionFor(req);
+      const uid = identity?.user?.id;
+      const signedIn = typeof uid === 'string' && /^\d{16,22}$/.test(uid);
+      const owner = signedIn ? 'user:' + uid : 'socket:' + (req.socket.remoteAddress || 'unknown');
+      const preview = p === '/api/admin/booking-announcement-preview' && req.method === 'POST';
+      const publicRead = !signedIn && req.method === 'GET' &&
+        ['/api/catalog','/api/availability','/api/booking-status','/api/public/build-version'].includes(p);
+      const bucket = preview && signedIn ? 'preview' : p.startsWith('/auth') ? 'auth' : publicRead ? 'public-read' : 'api';
+      const maximum = bucket === 'preview' ? 30 : bucket === 'public-read' ? 600 : 180;
+      const key = owner + ':' + bucket;
+      let limit = limits.get(key);
+      if (!limit || now >= limit.expires) {
+        limit = { n: 0, expires: now + 60000 };
+        limits.set(key, limit);
       }
-
-      if (++limit.n > 180) {
-        fail(
-          429,
-          'Too many requests. Try again in a minute.'
-        );
+      if (limit.n >= maximum) {
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil((limit.expires - now) / 1000))));
+        fail(429, 'Too many requests. Try again in a minute.');
       }
-
-      limits.set(key, limit);
+      limit.n++;
     }
 
     if (
