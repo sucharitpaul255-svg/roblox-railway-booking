@@ -513,11 +513,42 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const first=rows.map(r=>r.date).sort()[0],last=rows.map(r=>r.end).sort().at(-1);
     const dateText=first===last?formatJourneyDate(first):formatJourneyDate(first)+' – '+formatJourneyDate(last);
     const escapeMd=v=>String(v).replace(/([\\*_~\x60>|])/g,'\\$1').replace(/@/g,'＠').replace(/[\r\n]/g,' ');
-    const summary=groups.map(g=>'**'+escapeMd(g.from)+' → '+escapeMd(g.to)+'** • '+g.rows.length+' train timings').join('\n');
-    const description=['**Your next railway adventure awaits!** 🚆','📅 **Date of Journey:** '+dateText,'🕒 **All timings:** 24-hour format (IST)',summary,'📋 **Passenger Timetable**\nOpen the attached direction-wise timetable images to check train numbers, departure, intermediate arrival/departure and destination arrival times. A dash means no scheduled passenger stop; +1 means the next calendar day.','🔁 **Plan your complete journey**\nReserve your onward and return journeys separately and enjoy the full Swift Rail experience. Multiple tickets for distinct journeys are welcome, subject to availability.','🎟️ **Book your free virtual ticket:** '+publicBase,'*Imported timetable snapshot. Check the booking website for live availability, schedule changes and booking status. Roblox roleplay only; no real tickets or payments.*'].join('\n\n');
+    const summary=groups.map(g=>'**'+escapeMd(g.from)+' → '+escapeMd(g.to)+'**').join('\n');
+    const description=['**Your next railway adventure awaits!** 🚆','📅 **Date of Journey:** '+dateText,'🕒 **All timings:** 24-hour format (IST)',summary,'📋 **Passenger Timetable**\nRead the complete train-by-train schedule directly in the embeds below, or open the attached timetable images. ARR = arrival, DEP = departure, +1 = next calendar day. Stations without a passenger stop are omitted from the text and marked with a dash in the images.','🔁 **Plan your complete journey**\nReserve your onward and return journeys separately and enjoy the full Swift Rail experience. Multiple tickets for distinct journeys are welcome, subject to availability.','🎟️ **Book your free virtual ticket:** '+publicBase,'*Imported timetable snapshot. Check the booking website for live availability, schedule changes and booking status. Roblox roleplay only; no real tickets or payments.*'].join('\n\n');
     if(description.length>4096)fail(400,'Timetable description is too large for Discord.');
     const embed={title:'🚆 SWIFT RAIL | PASSENGER TIMETABLE',description,color:0xe85d04,footer:{text:'Swift Rail • Official Passenger Timetable'}};
-    return {embed,pages,trainCount:rows.length,dateText};
+    // Narrow, train-by-train blocks wrap naturally on phones. Never use wide
+    // monospaced tables or inline fields that collapse differently on mobile.
+    const tick=String.fromCharCode(96),mono=value=>tick+value+tick;
+    const textPages=[];
+    for(const [imageIndex,page] of pages.entries()){
+      const blocks=page.rows.map(row=>{
+        const title='**'+escapeMd(row.number)+' | '+escapeMd(row.name)+'**';
+        const dates=row.date===first&&row.end===last?'':'\nJourney date: '+row.date+(row.date!==row.end?' to '+row.end:'');
+        return [title+dates,
+          mono(row.departure)+' DEP · '+escapeMd(row.from),
+          ...row.stops.map(stop=>mono(stop.arr)+' ARR / '+mono(stop.dep)+' DEP · '+escapeMd(stop.name)),
+          mono(row.arrival)+' ARR · '+escapeMd(row.to)
+        ].join('\n');
+      });
+      const chunks=[];let current=[];
+      for(const block of blocks){
+        if(block.length>3200)fail(400,'A train timing block is too long for Discord.');
+        if(current.length&&(current.join('\n\n').length+block.length+2>3200||current.length>=12)){chunks.push(current);current=[];}
+        current.push(block);
+      }
+      if(current.length)chunks.push(current);
+      for(const [chunkIndex,chunk] of chunks.entries()){
+        const part=page.parts>1?' · Image '+page.part+'/'+page.parts:'';
+        const section=chunks.length>1?' · Text '+(chunkIndex+1)+'/'+chunks.length:'';
+        textPages.push({imageIndex:chunkIndex===chunks.length-1?imageIndex:null,embed:{
+          title:('🚆 '+page.from+' → '+page.to+part+section).slice(0,256),
+          description:chunk.join('\n\n'),color:0xe85d04,
+          footer:{text:'Swift Rail • 24-hour IST • +1 = next day'}
+        }});
+      }
+    }
+    return {embed,pages,textPages,trainCount:rows.length,dateText};
   }
   let timetableRendering=false;
   async function renderTimetableImages(publication){
@@ -613,20 +644,39 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const choices=await announcementChoices();
       if(!choices.channels.some(x=>x.id===job.channel_id)||job.role_id&&!choices.roles.some(x=>x.id===job.role_id))throw Error('Configured timetable channel or role is unavailable.');
       const files=await renderTimetableImages(publication);
-      const embeds=[publication.embed,...files.map(f=>({color:0xe85d04,title:f.route.slice(0,256),image:{url:'attachment://'+f.name}}))];
-      if(embeds.reduce((n,e)=>n+(e.title||'').length+(e.description||'').length+(e.footer?.text||'').length,0)>6000)throw Error('Combined Discord embed text exceeds its limit.');
-      const payload={content:job.role_id?'<@&'+job.role_id+'>':'',embeds,allowed_mentions:{parse:[],roles:job.role_id?[job.role_id]:[]},attachments:files.map((f,i)=>({id:i,filename:f.name,description:f.route})),nonce:job.history_id.slice(0,24),enforce_nonce:true};
-      const form=new FormData();form.append('payload_json',JSON.stringify(payload));
-      for(const [i,f] of files.entries())form.append('files['+i+']',new Blob([f.bytes],{type:'image/png'}),f.name);
-      timetableJobStatus(job.history_id,'sending');dispatched=true;
-      const response=await fetch(API+'/channels/'+job.channel_id+'/messages',{method:'POST',headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN},body:form,signal:AbortSignal.timeout(30000)});
-      const result=await response.json().catch(()=>({}));
-      if(!response.ok){
-        if(response.status>=400&&response.status<500)dispatched=false;
-        throw Error('Discord HTTP '+response.status+' '+String(result.message||'').slice(0,180));
+      // One Discord message per text page; attach the matching direction poster
+      // to its final text page. Only the first message can ping the selected role.
+      // Validate the whole batch before sending the first message.
+      const messages=publication.textPages.map((entry,i)=>{
+        const file=entry.imageIndex===null?null:files[entry.imageIndex];
+        const textEmbed={...entry.embed,...(file?{image:{url:'attachment://'+file.name}}:{})};
+        const embeds=i===0?[publication.embed,textEmbed]:[textEmbed];
+        if(embeds.some(e=>e.description.length>4096)||embeds.reduce((n,e)=>n+(e.title||'').length+(e.description||'').length+(e.footer?.text||'').length,0)>6000)throw Error('Combined Discord embed text exceeds its limit.');
+        const role=i===0?job.role_id:'';
+        const payload={content:role?'<@&'+role+'>':'',embeds,allowed_mentions:{parse:[],roles:role?[role]:[]},attachments:file?[{id:0,filename:file.name,description:file.route.slice(0,1024)}]:[],nonce:crypto.createHash('sha256').update(job.history_id+':'+i).digest('hex').slice(0,24),enforce_nonce:true};
+        return {payload,file};
+      });
+      let firstMessageId=null,sentCount=0;
+      try{
+        for(const {payload,file} of messages){
+          const form=new FormData();form.append('payload_json',JSON.stringify(payload));
+          if(file)form.append('files[0]',new Blob([file.bytes],{type:'image/png'}),file.name);
+          timetableJobStatus(job.history_id,'sending',sentCount+' / '+messages.length+' messages published',firstMessageId);
+          dispatched=true;
+          const response=await fetch(API+'/channels/'+job.channel_id+'/messages',{method:'POST',headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN},body:form,signal:AbortSignal.timeout(30000)});
+          const result=await response.json().catch(()=>({}));
+          if(!response.ok){
+            if(response.status>=400&&response.status<500&&sentCount===0)dispatched=false;
+            throw Error('Discord HTTP '+response.status+' '+String(result.message||'').slice(0,180));
+          }
+          if(!snowflake(result.id))throw Error('Discord returned no message ID.');
+          firstMessageId ||= result.id;sentCount++;
+          timetableJobStatus(job.history_id,'sending',sentCount+' / '+messages.length+' messages published',firstMessageId);
+        }
+        timetableJobStatus(job.history_id,'sent',sentCount+' Discord messages published',firstMessageId);
+      }catch(error){
+        timetableJobStatus(job.history_id,dispatched?'uncertain':'failed',sentCount+' / '+messages.length+' messages published. '+String(error.message||error),firstMessageId);
       }
-      if(!snowflake(result.id))throw Error('Discord returned no message ID.');
-      timetableJobStatus(job.history_id,'sent','',result.id);
     }catch(error){timetableJobStatus(job.history_id,dispatched?'uncertain':'failed',error.message||error);}
     finally{timetablePosting=false;}
   }
