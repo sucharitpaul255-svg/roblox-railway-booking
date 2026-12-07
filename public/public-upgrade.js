@@ -2686,7 +2686,7 @@
     }
     async function selectSource(id,detected=null){
       if(busy)return;
-      busy=true;selected=id;resetPublish('Loading timetable preview…');
+      busy=true;mode.input.disabled=true;selected=id;resetPublish('Loading timetable preview…');
       const item=items.find(x=>x.id===id)||{id};
       reviewPanel.replaceChildren(el('h3','Review & publish'),el('p',detected?detected.trainCount+' train timings detected'+(detected.ocr?' using image recognition.':' from the file.'):'Loading the selected timetable.','sr-note'));
       if(detected?.warnings?.length)reviewPanel.append(el('p',detected.warnings.join('\n'),'sr-note'));
@@ -2702,6 +2702,7 @@
           resetPublish('Publication status: '+current.status+'. Refresh history before attempting another send.');return;
         }
         const repeat=current?.status==='sent';
+        const requestId=repeat?crypto.randomUUID():undefined;
         if(repeat)publishPanel.append(el('p','Already published. You may explicitly publish a new copy. Previous Discord messages will remain unchanged.','sr-note'));
         const reviewed=el('input');reviewed.type='checkbox';reviewed.style.cssText='appearance:auto;width:18px;height:18px;flex:0 0 18px;margin:0;accent-color:#ed9750';
         const check=el('label');check.style.cssText='display:flex;align-items:center;gap:10px;padding:8px 0;cursor:pointer';
@@ -2711,14 +2712,14 @@
           if(!confirm(repeat?'Publish a NEW copy to the saved Discord channel? Previous messages remain unchanged and selected roles will be pinged again.':'Send this timetable to the saved Discord channel with the saved ping preferences?'))return;
           send.disabled=true;
           try{
-            const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:id,reviewed:true,republish:repeat,expectedMessageId:repeat?current.messageId:undefined});
+            const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:id,reviewed:true,republish:repeat,expectedMessageId:repeat?current.messageId:undefined,requestId});
             resetPublish('Publication '+result.status+'. Refresh delivery history to check the result.');
             await loadSources();
           }catch(e){send.disabled=!reviewed.checked;throw e;}
         },'primary');
         send.disabled=true;reviewed.addEventListener('change',()=>{send.disabled=!reviewed.checked;});
         publishPanel.append(check,send,btn('View timetable preview',()=>reviewPanel.scrollIntoView({behavior:'smooth',block:'start'})));
-      }finally{busy=false;}
+      }finally{busy=false;mode.input.disabled=false;}
     }
     const detect=btn('Detect timetable & preview',async()=>{
       if(busy)return;
@@ -2730,7 +2731,7 @@
       if(!selectedFiles.length)throw Error('Choose a file or paste an image.');
       if(selectedFiles.length>40)throw Error('Select up to 40 files per publication.');
       if(!journey.input.value)throw Error('Select the journey date.');
-      busy=true;detect.disabled=true;resetPublish('Detecting timetable…');
+      busy=true;detect.disabled=true;mode.input.disabled=true;resetPublish('Detecting timetable…');
       reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading train numbers, stations and timings…','sr-note'));
       let result;
       try{
@@ -2748,7 +2749,7 @@
         result=await api('/api/admin/timetable/publish-detect','POST',{stageIds,date});
         await loadSources();
       }catch(e){reviewPanel.replaceChildren(el('h3','Detection failed'),el('p',e.message||'Could not read the timetable.','sr-error'));return;}
-      finally{busy=false;detect.disabled=false;}
+      finally{busy=false;detect.disabled=false;mode.input.disabled=false;}
       if(request===version)await selectSource(result.historyId,result);
     },'primary');
     source.append(mode.wrapper,form,detect);
