@@ -2578,20 +2578,20 @@
     void timetableDiscordSettings(settingsPanel,request).catch(e=>{if(request===version)settingsPanel.replaceChildren(el('p',e.message||'Discord settings unavailable.','sr-error'),btn('Retry',()=>timetableDiscordSettings(settingsPanel,request)));});
     source.append(el('h3','Choose timetable source'));
     const mode=selectField('Source',[{value:'latest',label:'Import from latest timetable'},{value:'upload',label:'Upload image / PDF / Excel'},{value:'paste',label:'Paste image from clipboard'}],'latest');
-    const file=field('Upload timetable','','file');file.input.accept='.png,.jpg,.jpeg,.webp,.pdf,.xlsx,image/png,image/jpeg,image/webp,application/pdf';
+    const file=field('Upload timetable','','file');file.input.accept='.png,.jpg,.jpeg,.webp,.pdf,.xlsx,image/png,image/jpeg,image/webp,application/pdf';file.input.multiple=true;
     const journey=field('Date of journey (IST)',new Date(Date.now()+19800000).toISOString().slice(0,10),'date');
     const paste=el('div',undefined,'sr-card');paste.tabIndex=0;paste.setAttribute('role','region');paste.setAttribute('aria-label','Paste timetable screenshot here');
     paste.style.cssText='border:2px dashed #e85d04;padding:20px;text-align:center;cursor:text';
-    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','PNG, JPEG or WebP, maximum 2 MB.','sr-note'));
-    let pasted=null;
+    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','Paste up to four PNG, JPEG or WebP images, maximum 2 MB combined.','sr-note'));
+    let pasted=[];
     paste.addEventListener('paste',event=>{
       const item=[...(event.clipboardData?.items||[])].find(x=>['image/png','image/jpeg','image/webp'].includes(x.type));
       if(!item)return;
       event.preventDefault();const blob=item.getAsFile();
       if(!blob)return;
-      if(blob.size>2*1024*1024){pasted=null;paste.replaceChildren(el('p','Image exceeds 2 MB. Use a smaller screenshot.','sr-error'));return;}
-      pasted=new File([blob],'pasted-timetable.'+(blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png'),{type:blob.type});
-      paste.replaceChildren(el('strong','Image pasted successfully'),el('p',Math.ceil(blob.size/1024)+' KB • Ready to detect','sr-note'));
+      if(pasted.length>=4||pasted.reduce((n,f)=>n+f.size,0)+blob.size>2*1024*1024){paste.append(el('p','Maximum four images and 2 MB combined. Clear images to start again.','sr-error'));return;}
+      pasted.push(new File([blob],'pasted-timetable-'+(pasted.length+1)+'.'+(blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png'),{type:blob.type}));
+      paste.replaceChildren(el('strong',pasted.length+' image(s) pasted successfully'),el('p',Math.ceil(pasted.reduce((n,f)=>n+f.size,0)/1024)+' KB • Paste another image or detect timetable','sr-note'),btn('Clear pasted images',()=>{pasted=[];paste.replaceChildren(el('strong','Click here, then Ctrl+V / paste image'),el('p','Up to four images, maximum 2 MB combined.','sr-note'));}));
     });
     const latestInfo=el('p','Loading latest timetable…','sr-note');
     const note=el('p','');
@@ -2645,17 +2645,21 @@
         if(!latestId)throw Error('No latest applied timetable found.');
         return selectSource(latestId);
       }
-      const selectedFile=mode.input.value==='paste'?pasted:file.input.files?.[0];
-      if(!selectedFile)throw Error('Choose a file or paste an image.');
-      if(selectedFile.size>2*1024*1024)throw Error('Maximum file size is 2 MB.');
+      const selectedFiles=mode.input.value==='paste'?pasted:[...(file.input.files||[])];
+      if(!selectedFiles.length)throw Error('Choose a file or paste an image.');
+      if(selectedFiles.length>4||selectedFiles.reduce((n,f)=>n+f.size,0)>2*1024*1024)throw Error('Maximum four files and 2 MB combined.');
       if(!journey.input.value)throw Error('Select the journey date.');
       busy=true;detect.disabled=true;
       reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading train numbers, stations and timings…','sr-note'));
       let result;
       try{
-        const bytes=new Uint8Array(await selectedFile.arrayBuffer());let binary='';
-        for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
-        result=await api('/api/admin/timetable/publish-detect','POST',{name:selectedFile.name,date:journey.input.value,data:btoa(binary)});
+        const files=[];
+        for(const selectedFile of selectedFiles){
+          const bytes=new Uint8Array(await selectedFile.arrayBuffer());let binary='';
+          for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
+          files.push({name:selectedFile.name,data:btoa(binary)});
+        }
+        result=await api('/api/admin/timetable/publish-detect','POST',{files,date:journey.input.value});
         await loadSources();
       }catch(e){reviewPanel.replaceChildren(el('h3','Detection failed'),el('p',e.message||'Could not read the timetable.','sr-error'));return;}
       finally{busy=false;detect.disabled=false;}
