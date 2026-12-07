@@ -352,20 +352,38 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       roles:roles.filter(role=>role.id!==env.DISCORD_GUILD_ID).map(role=>({id:role.id,name:role.name,mentionable:!!role.mentionable})).sort((a,b)=>a.name.localeCompare(b.name))
     };
   }
-  async function postBookingAnnouncement(isNowOpen,channelId,roleId){
-    const label=isNowOpen?'BOOKINGS NOW OPEN':'BOOKINGS NOW CLOSED';
-    const description=isNowOpen
-      ? '**Swift Rail virtual ticket booking is now OPEN!** 🚆\n\n✨ Choose your train, travel date and coach, then complete the free demo booking process.\n✅ Available tickets receive instant seat allotment. RAC and waiting list are processed at final chart preparation.'
-      : '**Swift Rail virtual ticket booking is now CLOSED.** 🔒\n\n⏳ New booking requests are temporarily unavailable. Please follow this channel for future announcements.';
-    const content=roleId?`<@&${roleId}>`:'';
-    const embed={title:`${isNowOpen?'🟢':'🔴'} ${label}`,
-      description:`${description}\n\n🌐 **Booking Website:** ${publicBase}\n\n⚠️ **Booking Rules**\n• Do not spam or submit duplicate booking requests.\n• Use genuine Roblox usernames and accurate virtual journey details.\n• Abuse or repeated spam may result in strict action by the moderation team.\n\n*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*`,
-      color:isNowOpen?0x16a34a:0xdc2626,
-      footer:{text:'Swift Rail • Booking Status Announcement'},timestamp:new Date().toISOString(),
-      url:publicBase
-    };
+  function bookingAnnouncementDate(epoch){
+    return new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(epoch)).replace(',','')+' IST';
+  }
+  // One source of truth for preview and real Discord messages.
+  function buildBookingAnnouncement(isNowOpen,schedule=null){
+    const window=!!schedule&&Number.isFinite(schedule.openAt)&&Number.isFinite(schedule.closeAt)&&schedule.openAt<schedule.closeAt;
+    const description=isNowOpen?[
+      '**Swift Rail virtual ticket booking is now OPEN!** 🚆',
+      '🎟️ Choose your train, travel date and coach to reserve your free virtual ticket.',
+      window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 **Closing time:** Not scheduled. Follow official updates.',
+      '⚡ **Live Automatic Seat Allotment**\nAvailable seats are assigned instantly. Normal bookings do not require manual pending approval. Eligible passengers may receive RAC or Waiting List when confirmed seats are unavailable.',
+      '📋 **Final Reservation Chart**\nRAC and Waiting List are reviewed at chart preparation against available berths. Confirmation is not guaranteed. Check PNR Status and download a fresh PDF after chart preparation. Individual services may stop accepting bookings before the global window closes.',
+      '🌐 **Booking Website:** '+publicBase,
+      '⚠️ **Booking Rules**\n• Use genuine Roblox usernames and accurate journey details.\n• Do not spam or submit duplicate booking requests.\n• Abuse or repeated spam may result in moderation action.\n• Enable Direct Messages in the Swift Rail Discord server for ticket updates and journey reminders.\n• If DMs are unavailable, use **/myticket** in a server channel where application commands are enabled, or check PNR / My Tickets on the website.',
+      '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'
+    ].join('\n\n'):[
+      '**Swift Rail virtual ticket booking is now CLOSED.** 🔒',
+      window?'🕒 **Scheduled closing:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
+      '🎟️ New reservations are currently unavailable. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
+      '🔔 Enable Discord Direct Messages for ticket updates. If unavailable, use **/myticket** in a server channel where application commands are enabled.',
+      '📢 Please follow this channel for the next booking announcement.',
+      '🌐 **Booking Website:** '+publicBase,
+      'Thank you for travelling with Swift Rail!',
+      '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'
+    ].join('\n\n');
+    return {title:isNowOpen?'🟢 BOOKINGS NOW OPEN':'🔴 BOOKINGS NOW CLOSED',description,color:isNowOpen?0x16a34a:0xdc2626,footer:{text:'Swift Rail • Booking Status Announcement'},url:publicBase};
+  }
+  async function postBookingAnnouncement(isNowOpen,channelId,roleId,schedule=null){
+    const embed={...buildBookingAnnouncement(isNowOpen,schedule),timestamp:new Date().toISOString()};
+    const content=roleId?'<@&'+roleId+'>':'';
     const payload={content,embeds:[embed],allowed_mentions:{roles:roleId?[roleId]:[],users:[],replied_user:false}};
-    return discordRequest(`/channels/${encodeURIComponent(channelId)}/messages`,{
+    return discordRequest('/channels/'+encodeURIComponent(channelId)+'/messages',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
     });
   }
@@ -656,7 +674,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const channel=announceSetting('announce_channel_id'),role=announceSetting('announce_role_id');
     if(!snowflake(channel)||!snowflake(role))return;
     scheduleAnnouncing=true;
-    try{await postBookingAnnouncement(open,channel,role);}
+    try{await postBookingAnnouncement(open,channel,role,schedule);}
     catch(error){console.warn('Swift Rail scheduled booking announcement failed: '+String(error.name||'Error'));}
     finally{scheduleAnnouncing=false;}
   }
@@ -1779,6 +1797,18 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       await auth(req,true);
       return send(res,200,{open:isOpen(),schedule:bookingSchedule(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:automationTrains().map(journeyAutomationState)});
     }
+    if(p==='/api/admin/booking-announcement-preview'){
+      if(req.method!=='POST')fail(405,'POST required.');
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);let schedule=null;
+      if(input?.mode==='scheduled'){
+        const openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
+        if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt)fail(400,'Choose valid opening and closing times (IST).');
+        schedule={openAt,closeAt};
+      }else if(input?.mode!=='manual')fail(400,'Choose manual or scheduled preview.');
+      // No setting changes, audit writes or Discord calls.
+      return send(res,200,{opening:buildBookingAnnouncement(true,schedule),closing:buildBookingAnnouncement(false,schedule),roleId:announceSetting('announce_role_id'),channelId:announceSetting('announce_channel_id')});
+    }
     if(p==='/api/admin/booking-schedule'&&req.method==='PUT'){
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req),openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
@@ -1849,7 +1879,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.1-live-ttc-open',
+        backendVersion:'24.1-live-ttc-open-previewfix.1',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
