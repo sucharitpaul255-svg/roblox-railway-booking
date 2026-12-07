@@ -9,7 +9,7 @@ COPY package*.json ./
 RUN npm install --omit=dev --no-audit
 
 # Local text-PDF timetable extraction; no external AI API.
-RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng python3 python3-pil python3-numpy && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng python3 python3-pil python3-numpy fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 
 # Copy backend files
 COPY server.mjs ./
