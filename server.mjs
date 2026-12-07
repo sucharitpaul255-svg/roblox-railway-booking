@@ -284,15 +284,15 @@ function csrf(req, s) {
   }
 }
 
-async function body(req) {
+async function body(req, maxBytes = 6 * 1024 * 1024) {
   let length = 0;
   const chunks = [];
 
   for await (const chunk of req) {
     length += chunk.length;
 
-    if (length > 6 * 1024 * 1024) {
-      fail(413, 'Content is too large (6 MB maximum).');
+    if (length > maxBytes) {
+      fail(413, 'Content is too large (' + Math.floor(maxBytes / 1024 / 1024) + ' MB maximum).');
     }
 
     chunks.push(chunk);
