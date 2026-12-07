@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.2-publish-train-schedule';
+  window.SWIFT_RAIL_UI_VERSION = '25.3-schedule-preview-upload-fix';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2526,9 +2526,13 @@
   async function timetableDiscordPreview(target,item,request){
     target.replaceChildren(el('p','Generating the actual Discord message and PNG timetable images…','sr-note'));
     try{
-      const data=await api('/api/admin/timetable/discord-preview','POST',{historyId:item.id,images:true});
+      let data,warning='';
+      try{data=await api('/api/admin/timetable/discord-preview','POST',{historyId:item.id,images:true});}
+      catch(error){warning=error.message||'Image request failed';data=await api('/api/admin/timetable/discord-preview','POST',{historyId:item.id,images:false});}
+      warning=data.imageWarning||warning;
       if(request!==version||!target.isConnected)return;
       const wrap=el('div');
+      if(warning)wrap.append(el('p',warning+' • Showing complete text preview. PNGs will be generated again when publishing.','sr-note'));
       const backtick=String.fromCharCode(96);
       const inlinePattern=new RegExp('(\\*\\*[^*]+\\*\\*|'+backtick+'[^'+backtick+']+'+backtick+')','g');
       const unescapeMd=value=>value.replace(/\\([\\*_~\x60>|])/g,'$1');
@@ -2582,17 +2586,54 @@
     const journey=field('Date of journey (IST)',new Date(Date.now()+19800000).toISOString().slice(0,10),'date');
     const paste=el('div',undefined,'sr-card');paste.tabIndex=0;paste.setAttribute('role','region');paste.setAttribute('aria-label','Paste timetable screenshot here');
     paste.style.cssText='border:2px dashed #e85d04;padding:20px;text-align:center;cursor:text';
-    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','Paste up to four PNG, JPEG or WebP images, maximum 2 MB combined.','sr-note'));
-    let pasted=[];
+    let pasted=[],pasteSequence=0;
+    function refreshPaste(){
+      paste.replaceChildren(el('strong','Click here, then Ctrl+V / paste image'),el('p','Add UP and DOWN timetable screenshots one after another. Large images are resized automatically before detection.','sr-note'));
+      if(!pasted.length)return;
+      paste.append(el('strong',pasted.length+' image(s) added'));
+      for(const image of pasted){
+        paste.append(row(el('span',image.name),btn('Remove',()=>{pasted=pasted.filter(x=>x!==image);refreshPaste();paste.focus();})));
+      }
+      paste.append(btn('Clear all images',()=>{pasted=[];refreshPaste();paste.focus();}));
+    }
+    refreshPaste();
+    paste.addEventListener('click',event=>{if(!event.target.closest('button'))paste.focus();});
     paste.addEventListener('paste',event=>{
-      const item=[...(event.clipboardData?.items||[])].find(x=>['image/png','image/jpeg','image/webp'].includes(x.type));
-      if(!item)return;
-      event.preventDefault();const blob=item.getAsFile();
-      if(!blob)return;
-      if(pasted.length>=4||pasted.reduce((n,f)=>n+f.size,0)+blob.size>2*1024*1024){paste.append(el('p','Maximum four images and 2 MB combined. Clear images to start again.','sr-error'));return;}
-      pasted.push(new File([blob],'pasted-timetable-'+(pasted.length+1)+'.'+(blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png'),{type:blob.type}));
-      paste.replaceChildren(el('strong',pasted.length+' image(s) pasted successfully'),el('p',Math.ceil(pasted.reduce((n,f)=>n+f.size,0)/1024)+' KB • Paste another image or detect timetable','sr-note'),btn('Clear pasted images',()=>{pasted=[];paste.replaceChildren(el('strong','Click here, then Ctrl+V / paste image'),el('p','Up to four images, maximum 2 MB combined.','sr-note'));}));
+      const clipboard=event.clipboardData;
+      let blobs=[...(clipboard?.items||[])].filter(x=>['image/png','image/jpeg','image/webp'].includes(x.type)).map(x=>x.getAsFile()).filter(Boolean);
+      if(!blobs.length)blobs=[...(clipboard?.files||[])].filter(x=>['image/png','image/jpeg','image/webp'].includes(x.type));
+      if(!blobs.length)return;
+      event.preventDefault();
+      for(const blob of blobs){
+        const ext=blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png';
+        pasted.push(new File([blob],'pasted-timetable-'+(++pasteSequence)+'.'+ext,{type:blob.type}));
+      }
+      refreshPaste();paste.focus();
     });
+    async function preparePublicationFile(original){
+      if(!/^image\/(?:png|jpeg|webp)$/.test(original.type)&&!/\.(png|jpe?g|webp)$/i.test(original.name))return original;
+      const url=URL.createObjectURL(original),image=new Image();
+      try{
+        await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(Error('Cannot decode '+original.name));image.src=url;});
+        const w=image.naturalWidth,h=image.naturalHeight;
+        if(!w||!h)throw Error('Invalid image dimensions.');
+        if(original.size<=2*1024*1024&&w<=5000&&h<=5000&&w*h<=12000000)return original;
+        const scale=Math.min(1,4200/Math.max(w,h),Math.sqrt(11000000/(w*h)));
+        const canvas=document.createElement('canvas');
+        canvas.width=Math.max(1,Math.round(w*scale));canvas.height=Math.max(1,Math.round(h*scale));
+        const ctx=canvas.getContext('2d',{alpha:false});
+        if(!ctx)throw Error('Image resizing is unavailable in this browser.');
+        ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(image,0,0,canvas.width,canvas.height);
+        let blob;
+        for(const quality of [0.94,0.87,0.78,0.67]){
+          blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality));
+          if(blob&&blob.size<=3*1024*1024)break;
+        }
+        canvas.width=1;canvas.height=1;
+        if(!blob||blob.size>12*1024*1024)throw Error('Could not safely resize '+original.name+'.');
+        return new File([blob],original.name.replace(/\.[^.]+$/,'')+'.jpg',{type:'image/jpeg'});
+      }finally{URL.revokeObjectURL(url);}
+    }
     const latestInfo=el('p','Loading latest timetable…','sr-note');
     const note=el('p','');
     const form=el('div');form.append(latestInfo,file.wrapper,paste,journey.wrapper,note);
@@ -2647,19 +2688,24 @@
       }
       const selectedFiles=mode.input.value==='paste'?pasted:[...(file.input.files||[])];
       if(!selectedFiles.length)throw Error('Choose a file or paste an image.');
-      if(selectedFiles.length>4||selectedFiles.reduce((n,f)=>n+f.size,0)>2*1024*1024)throw Error('Maximum four files and 2 MB combined.');
+      if(selectedFiles.length>40)throw Error('Select up to 40 files per publication.');
       if(!journey.input.value)throw Error('Select the journey date.');
       busy=true;detect.disabled=true;
       reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading train numbers, stations and timings…','sr-note'));
       let result;
       try{
-        const files=[];
-        for(const selectedFile of selectedFiles){
+        const date=journey.input.value,stageIds=[];
+        for(const [index,original] of [...selectedFiles].entries()){
+          reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading file '+(index+1)+' of '+selectedFiles.length+': '+original.name,'sr-note'));
+          const selectedFile=await preparePublicationFile(original);
+          if(selectedFile.size>12*1024*1024)throw Error(original.name+' exceeds the 12 MB document processing limit. Split the PDF or workbook.');
           const bytes=new Uint8Array(await selectedFile.arrayBuffer());let binary='';
           for(let i=0;i<bytes.length;i+=16384)binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
-          files.push({name:selectedFile.name,data:btoa(binary)});
+          const part=await api('/api/admin/timetable/publish-detect','POST',{files:[{name:selectedFile.name,data:btoa(binary)}],date,staged:true});
+          if(!part.stageId)throw Error('Detection server is outdated. Redeploy the matching backend.');
+          stageIds.push(part.stageId);
         }
-        result=await api('/api/admin/timetable/publish-detect','POST',{files,date:journey.input.value});
+        result=await api('/api/admin/timetable/publish-detect','POST',{stageIds,date});
         await loadSources();
       }catch(e){reviewPanel.replaceChildren(el('h3','Detection failed'),el('p',e.message||'Could not read the timetable.','sr-error'));return;}
       finally{busy=false;detect.disabled=false;}
