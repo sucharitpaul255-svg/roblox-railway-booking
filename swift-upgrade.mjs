@@ -513,7 +513,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const first=rows.map(r=>r.date).sort()[0],last=rows.map(r=>r.end).sort().at(-1);
     const dateText=first===last?formatJourneyDate(first):formatJourneyDate(first)+' – '+formatJourneyDate(last);
     const escapeMd=v=>String(v).replace(/([\\*_~\x60>|])/g,'\\$1').replace(/@/g,'＠').replace(/[\r\n]/g,' ');
-    const summary=groups.map(g=>'**'+escapeMd(g.from)+' → '+escapeMd(g.to)+'** • '+g.rows.length+' services').join('\n');
+    const summary=groups.map(g=>'**'+escapeMd(g.from)+' → '+escapeMd(g.to)+'** • '+g.rows.length+' train timings').join('\n');
     const description=['**Your next railway adventure awaits!** 🚆','📅 **Date of Journey:** '+dateText,'🕒 **All timings:** 24-hour format (IST)',summary,'📋 **Passenger Timetable**\nOpen the attached direction-wise timetable images to check train numbers, departure, intermediate arrival/departure and destination arrival times. A dash means no scheduled passenger stop; +1 means the next calendar day.','🔁 **Plan your complete journey**\nReserve your onward and return journeys separately and enjoy the full Swift Rail experience. Multiple tickets for distinct journeys are welcome, subject to availability.','🎟️ **Book your free virtual ticket:** '+publicBase,'*Imported timetable snapshot. Check the booking website for live availability, schedule changes and booking status. Roblox roleplay only; no real tickets or payments.*'].join('\n\n');
     if(description.length>4096)fail(400,'Timetable description is too large for Discord.');
     const embed={title:'🚆 SWIFT RAIL | PASSENGER TIMETABLE',description,color:0xe85d04,footer:{text:'Swift Rail • Official Passenger Timetable'}};
@@ -561,8 +561,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         doc.fillColor('#d94f00').font('Helvetica-Bold').fontSize(30).text('SWIFT RAIL',89,16,{lineBreak:false});
         doc.fillColor('#17212c').fontSize(19).text('Passenger Timetable',90,51,{lineBreak:false});
         doc.rect(20,86,total,42).fill('#d94f00');
-        doc.fillColor('#ffffff').fontSize(20).text((page.from+'  →  '+page.to).replace('→','TO'),28,97,{width:total-16,align:'center',lineBreak:false});
-        doc.fillColor('#17212c').font('Helvetica').fontSize(12).text('24-hour format (IST)  |  '+page.rows.length+' services on this page  |  Page '+page.part+' of '+page.parts,20,139,{width:total,align:'center'});
+        const direction=page.from+'  TO  '+page.to;
+        doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(20);
+        while(doc.widthOfString(direction)>total-24&&doc._fontSize>9)doc.fontSize(doc._fontSize-1);
+        doc.text(direction,28,97,{width:total-16,align:'center',lineBreak:false});
+        doc.fillColor('#17212c').font('Helvetica').fontSize(12).text('24-hour format (IST)  |  '+page.rows.length+' train timings on this page  |  Page '+page.part+' of '+page.parts,20,139,{width:total,align:'center'});
         let y=162,x=20;
         for(const col of cols){
           doc.rect(x,y,col.w,headerH).fillAndStroke('#e85d04','#fff8ee');
@@ -611,6 +614,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!choices.channels.some(x=>x.id===job.channel_id)||job.role_id&&!choices.roles.some(x=>x.id===job.role_id))throw Error('Configured timetable channel or role is unavailable.');
       const files=await renderTimetableImages(publication);
       const embeds=[publication.embed,...files.map(f=>({color:0xe85d04,title:f.route.slice(0,256),image:{url:'attachment://'+f.name}}))];
+      if(embeds.reduce((n,e)=>n+(e.title||'').length+(e.description||'').length+(e.footer?.text||'').length,0)>6000)throw Error('Combined Discord embed text exceeds its limit.');
       const payload={content:job.role_id?'<@&'+job.role_id+'>':'',embeds,allowed_mentions:{parse:[],roles:job.role_id?[job.role_id]:[]},attachments:files.map((f,i)=>({id:i,filename:f.name,description:f.route})),nonce:job.history_id.slice(0,24),enforce_nonce:true};
       const form=new FormData();form.append('payload_json',JSON.stringify(payload));
       for(const [i,f] of files.entries())form.append('files['+i+']',new Blob([f.bytes],{type:'image/png'}),f.name);
@@ -2496,7 +2500,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/timetable/preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req),baseDate=String(input.eventDate||'').trim(),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
-      const mode=input.mode==='library'?'library':input.mode==='calendar'?'calendar':'legacy';
+      const mode=input.mode==='library'?'library':['calendar','range'].includes(input.mode)?'calendar':'legacy';
       const endDate=String(input.endDate||baseDate).trim();
       if(mode==='calendar')calendarRange(baseDate,endDate);
       else if(baseDate&&(!validDay(baseDate)||baseDate<istToday()))fail(400,'Choose an event date today or later (IST).');
