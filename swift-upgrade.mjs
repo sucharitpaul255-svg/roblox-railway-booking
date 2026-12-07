@@ -2830,22 +2830,46 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/publish-detect'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
-      const date=String(input.date||''),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
+      const date=String(input.date||'');
       if(!validDay(date))fail(400,'Choose the journey date for this publication.');
-      if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a supported file up to 2 MB.');
-      const bytes=Buffer.from(encoded,'base64');if(!bytes.length||bytes.length>2*1024*1024)fail(400,'Maximum upload size is 2 MB.');
+      const entries=Array.isArray(input.files)?input.files:[input];
+      if(!entries.length||entries.length>4)fail(400,'Select one to four timetable files.');
+      let totalBytes=0;
+      const files=entries.map(file=>{
+        const name=String(file?.name||'').slice(0,180),encoded=String(file?.data||'');
+        if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload supported files up to 2 MB combined.');
+        const bytes=Buffer.from(encoded,'base64');totalBytes+=bytes.length;
+        if(!bytes.length||totalBytes>2*1024*1024)fail(400,'Maximum combined upload size is 2 MB.');
+        return {name,bytes};
+      });
+      const name=files.map(f=>f.name).join(' + ').slice(0,180);
       if(publicationDetectBusy||timetableImportBusy||timetableRendering||timetablePosting)fail(429,'Another timetable operation is in progress.');
       publicationDetectBusy=true;
       try{
-        const catalog=getCatalog(),parsed=await detectPublicationFile(name,bytes,catalog.stations,catalog.trains.map(t=>({id:t.id,name:t.name})));
-        if(!parsed.candidates?.length||parsed.rejectedCount||parsed.rejected?.length)fail(400,'Detection incomplete: '+(parsed.rejected||[]).slice(0,5).map(x=>x.trainId+': '+x.reason).join('; ')+'. Review the original or use a clearer file.');
+        const catalog=getCatalog(),registered=catalog.trains.map(t=>({id:t.id,name:t.name})),unique=new Map(),warnings=[];
+        let ocr=false;
+        for(const file of files){
+          const parsed=await detectPublicationFile(file.name,file.bytes,catalog.stations,registered);
+          if(!parsed.candidates?.length||parsed.rejectedCount||parsed.rejected?.length)fail(400,'Detection incomplete for '+file.name+': '+(parsed.rejected||[]).slice(0,5).map(x=>x.trainId+': '+x.reason).join('; ')+'. Review the original or use a clearer file.');
+          ocr ||= !!parsed.ocr;
+          warnings.push(...(parsed.warnings||[]));
+          for(const candidate of parsed.candidates){
+            const d=addDays(date,candidate.originDay||0);
+            const key=JSON.stringify([candidate.trainId,d,candidate.from,candidate.to,candidate.departure]);
+            const row={...candidate,serviceDate:d,serviceEndDate:d};
+            const previous=unique.get(key);
+            if(previous&&JSON.stringify([previous.minutes,previous.stops])!==JSON.stringify([row.minutes,row.stops]))fail(400,'Conflicting timings for '+candidate.trainId+' across uploaded files.');
+            unique.set(key,row);
+          }
+        }
         if(getCatalog().revision!==catalog.revision)fail(409,'Catalog changed during recognition; detect again.');
-        const candidates=parsed.candidates.map(c=>({...c,serviceDate:addDays(date,c.originDay||0),serviceEndDate:addDays(date,c.originDay||0)}));
+        const candidates=[...unique.values()];
+        if(candidates.length>300)fail(400,'Maximum 300 distinct train timings per publication.');
         const id=crypto.randomBytes(16).toString('hex');
-        db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,JSON.stringify({candidates,ocr:!!parsed.ocr,warnings:parsed.warnings||[]}));
+        db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,JSON.stringify({candidates,ocr,warnings:warnings.slice(0,100)}));
         // This source is intentionally separate from train schedules and bookings.
         audit(admin,'Detected publication-only timetable '+id+' • '+candidates.length+' rows');
-        return send(res,200,{ok:true,historyId:id,trainCount:candidates.length,ocr:!!parsed.ocr,warnings:parsed.warnings||[]});
+        return send(res,200,{ok:true,historyId:id,trainCount:candidates.length,ocr,warnings:warnings.slice(0,100)});
       }catch(error){if(error.status)throw error;fail(400,String(error.message||error).slice(0,500));}
       finally{publicationDetectBusy=false;}
     }
