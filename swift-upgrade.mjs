@@ -705,79 +705,21 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(timetableRendering||publicationDetectBusy)throw Error('Another timetable operation is running. Try again shortly.');
     timetableRendering=true;
     try{
-    // PDFKit and Poppler are already deployed for the existing ticket/import features.
-    const [{default:PDFDocument},fs,os,path,cp,util]=await Promise.all([import('pdfkit'),import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
-    const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-poster-'));
-    const files=[];
-    try{
-      for(const [index,page] of publication.pages.entries()){
-        const cols=[{label:'Train No.',w:76},{label:'Train Name',w:176},{label:'Journey Date (IST)',w:114},{label:page.from+' / DEP',w:100},...page.stations.flatMap(s=>[{label:s.name+' / ARR',w:100},{label:s.name+' / DEP',w:100}]),{label:page.to+' / ARR',w:100}];
-        const total=cols.reduce((n,col)=>n+col.w,0),W=total+40;
-        const doc=new PDFDocument({autoFirstPage:false,margin:0,compress:true});
-        const chunks=[];const done=new Promise((resolve,reject)=>{doc.on('data',x=>chunks.push(x));doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.on('error',reject);});
-        const cellText=(r)=>{
-          const byCode=new Map(r.stops.map(s=>[s.code,s]));
-          return [r.number,r.name,r.date===r.end?r.date:r.date+' to '+r.end,r.departure,...page.stations.flatMap(s=>[byCode.get(s.code)?.arr||'—',byCode.get(s.code)?.dep||'—']),r.arrival];
-        };
-        const values=page.rows.map(cellText);
-        doc.font('Helvetica-Bold').fontSize(12);
-        // Conservative wrapping measure independent of PDFKit's current page.
-        const wrappedHeight=(text,width)=>{
-          let count=1,line='';
-          for(const word of String(text).split(/\s+/)){
-            const next=line?line+' '+word:word;
-            if(doc.widthOfString(next)<=width){line=next;continue;}
-            if(line){count++;line='';}
-            for(const ch of word){if(line&&doc.widthOfString(line+ch)>width){count++;line='';}line+=ch;}
-          }
-          return count*17;
-        };
-        const headerH=Math.max(52,...cols.map(col=>wrappedHeight(col.label,col.w-12)+16));
-        doc.font('Helvetica-Bold').fontSize(12);
-        const rowHeights=values.map(row=>Math.max(30,...row.map((v,i)=>wrappedHeight(v,cols[i].w-12)+12)));
-        const H=162+headerH+rowHeights.reduce((a,b)=>a+b,0)+64;
-        doc.addPage({size:[W,H],margin:0});
-        doc.rect(0,0,W,H).fill('#fff8ee');
-        doc.image(Buffer.from(SWIFT_RAIL_BADGE_PNG,'base64'),20,15,{fit:[58,58],align:'center',valign:'center'});
-        doc.fillColor('#d94f00').font('Helvetica-Bold').fontSize(30).text('SWIFT RAIL',89,16,{lineBreak:false});
-        doc.fillColor('#17212c').fontSize(19).text('Passenger Timetable',90,51,{lineBreak:false});
-        doc.rect(20,86,total,42).fill('#d94f00');
-        const direction=page.from+'  TO  '+page.to;
-        doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(20);
-        while(doc.widthOfString(direction)>total-24&&doc._fontSize>9)doc.fontSize(doc._fontSize-1);
-        doc.text(direction,28,97,{width:total-16,align:'center',lineBreak:false});
-        doc.fillColor('#17212c').font('Helvetica').fontSize(12).text('24-hour format (IST)  |  '+page.rows.length+' train timings on this page  |  Page '+page.part+' of '+page.parts,20,139,{width:total,align:'center'});
-        let y=162,x=20;
-        for(const col of cols){
-          doc.rect(x,y,col.w,headerH).fillAndStroke('#e85d04','#fff8ee');
-          doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(12).text(col.label,x+6,y+8,{width:col.w-12,align:'center'});
-          x+=col.w;
+      const [fs,os,path,cp,util]=await Promise.all([import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
+      const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-poster-'));
+      try{
+        const files=[];
+        for(const [index,page] of publication.pages.entries()){
+          const input=path.join(dir,'page.json'),output=path.join(dir,'poster.png');
+          await fs.writeFile(input,JSON.stringify({page,logo:SWIFT_RAIL_BADGE_PNG}),{mode:0o600});
+          try{await util.promisify(cp.execFile)('python3',['-c',"import sys,json,base64,io,os\nfrom PIL import Image,ImageDraw,ImageFont\np=json.load(open(sys.argv[1],encoding='utf-8'))\npage=p['page']\ncols=[('Train No.',88),('Train Name',210),('Journey Date (IST)',135),(page['from']+' / DEP',120)]\nfor s in page['stations']:\n    cols.extend([(s['name']+' / ARR',120),(s['name']+' / DEP',120)])\ncols.append((page['to']+' / ARR',120))\ndef font(size,bold=False):\n    name='DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'\n    try: return ImageFont.truetype('/usr/share/fonts/truetype/dejavu/'+name,size)\n    except OSError: return ImageFont.truetype(name,size)\nnormal=font(15); bold=font(15,True); small=font(12); big=font(34,True); sub=font(21,True)\nmeasure=ImageDraw.Draw(Image.new('RGB',(1,1)))\ndef wrap(value,f,width):\n    lines=[]; line=''\n    for word in str(value).split():\n        trial=(line+' '+word).strip()\n        if measure.textlength(trial,font=f)<=width:\n            line=trial; continue\n        if line: lines.append(line); line=''\n        for ch in word:\n            if line and measure.textlength(line+ch,font=f)>width:\n                lines.append(line); line=''\n            line+=ch\n    return lines+([line] if line else [''])\ndef height(lines,f):\n    return len(lines)*(f.size+5)\nheaders=[wrap(label,bold,width-12) for label,width in cols]\nheaderH=max(58,max(height(v,bold)+14 for v in headers))\nvalues=[]\nfor r in page['rows']:\n    stops={s['code']:s for s in r['stops']}\n    vals=[r['number'],r['name'],r['date'] if r['date']==r['end'] else r['date']+' to '+r['end'],r['departure']]\n    for st in page['stations']:\n        s=stops.get(st['code'],{})\n        vals.extend([s.get('arr','—'),s.get('dep','—')])\n    vals.append(r['arrival'])\n    values.append([wrap(v,normal if i==1 else bold,cols[i][1]-12) for i,v in enumerate(vals)])\nrh=[max(34,max(height(v,normal)+12 for v in row)) for row in values]\ntotal=sum(w for _,w in cols); W=total+40; H=174+headerH+sum(rh)+76\nim=Image.new('RGB',(W,H),'#fff8ee'); d=ImageDraw.Draw(im)\ntry:\n    logo=Image.open(io.BytesIO(base64.b64decode(p['logo']+'==='))).convert('RGBA');logo.thumbnail((60,60));im.paste(logo,(20,14),logo)\nexcept Exception:\n    d.polygon([(20,14),(80,14),(80,56),(50,78),(20,56)],fill='#e85d04')\n    d.text((50,38),'SR',font=font(24,True),fill='white',anchor='mm')\nd.text((94,10),'SWIFT RAIL',font=big,fill='#d94f00')\nd.text((95,53),'Passenger Timetable',font=sub,fill='#17212c')\nd.rectangle((20,88,W-20,132),fill='#d94f00')\ndirection=page['from']+'  →  '+page['to']; size=22\nwhile size>10 and d.textlength(direction,font=font(size,True))>total-20: size-=1\nd.text((W/2,110),direction,font=font(size,True),fill='white',anchor='mm')\nd.text((W/2,150),'24-hour format (IST)  |  Page '+str(page['part'])+' of '+str(page['parts']),font=normal,fill='#17212c',anchor='mm')\ndef cell(lines,x,y,w,h,f,fill,left=False):\n    yy=y+(h-height(lines,f))/2+1\n    for line in lines:\n        if left: d.text((x+6,yy),line,font=f,fill=fill)\n        else: d.text((x+w/2,yy),line,font=f,fill=fill,anchor='mt')\n        yy+=f.size+5\ny=174;x=20\nfor i,(_,w) in enumerate(cols):\n    d.rectangle((x,y,x+w,y+headerH),fill='#e85d04',outline='#fff8ee')\n    cell(headers[i],x,y,w,headerH,bold,'white');x+=w\ny+=headerH\nfor ri,row in enumerate(values):\n    x=20\n    for ci,lines in enumerate(row):\n        w=cols[ci][1]\n        d.rectangle((x,y,x+w,y+rh[ri]),fill='#fff1de' if ri%2 else '#fffdf9',outline='#b7a89a')\n        cell(lines,x,y,w,rh[ri],normal if ci==1 else bold,'#17212c',ci==1);x+=w\n    y+=rh[ri]\nd.text((W/2,y+16),'— = no passenger stop. +1 = next calendar day. Journey date refers to origin departure.',font=small,fill='#17212c',anchor='mt')\nd.text((W/2,y+37),'For passenger guidance only. Check the Swift Rail booking website for live updates.',font=small,fill='#17212c',anchor='mt')\nd.rectangle((0,H-8,W,H),fill='#e85d04')\nim.thumbnail((2400,2400),Image.Resampling.LANCZOS)\nim.save(sys.argv[2],format='PNG',optimize=True)",input,output],{timeout:20000,maxBuffer:256*1024});}
+          catch(error){throw Error(error.code==='ENOENT'?'PNG renderer is missing; rebuild with the updated Dockerfile.':'PNG renderer failed. Check server logs for details.',{cause:error});}
+          const bytes=await fs.readFile(output);
+          if(bytes.length>8*1024*1024)throw Error('A generated timetable image exceeds Discord’s attachment limit.');
+          files.push({name:'swift-rail-timetable-'+String(index+1).padStart(2,'0')+'.png',bytes,route:page.from+' → '+page.to});
         }
-        y+=headerH;
-        for(const [ri,row] of values.entries()){
-          x=20;const height=rowHeights[ri];
-          for(const [ci,v] of row.entries()){
-            const width=cols[ci].w;
-            doc.rect(x,y,width,height).fillAndStroke(ri%2?'#fff1de':'#fffdf9','#b7a89a');
-            doc.fillColor('#17212c').font(ci===1?'Helvetica':'Helvetica-Bold').fontSize(12).text(v,x+6,y+6,{width:width-12,align:ci===1?'left':'center'});
-            x+=width;
-          }
-          y+=height;
-        }
-        doc.fillColor('#17212c').font('Helvetica-Bold').fontSize(11).text('Note: — = no passenger stop. +1 = next calendar day. Journey date refers to origin departure.',20,y+15,{width:total,align:'center'});
-        doc.font('Helvetica').fontSize(10).text('For passenger guidance only. Check the Swift Rail booking website for live updates.',20,y+32,{width:total,align:'center'});
-        doc.rect(0,H-8,W,8).fill('#e85d04');
-        doc.end();
-        const pdf=path.join(dir,'poster.pdf'),prefix=path.join(dir,'poster');
-        await fs.writeFile(pdf,await done);
-        await util.promisify(cp.execFile)('pdftoppm',['-f','1','-l','1','-singlefile','-png','-scale-to','2000',pdf,prefix],{timeout:15000,maxBuffer:1024*1024});
-        const bytes=await fs.readFile(prefix+'.png');
-        if(bytes.length>8*1024*1024)throw Error('Timetable poster exceeds 8 MB.');
-        files.push({name:'swift-rail-timetable-'+String(index+1).padStart(2,'0')+'.png',bytes,route:page.from+' → '+page.to});
-        if(files.reduce((sum,f)=>sum+f.bytes.length,0)>8*1024*1024)throw Error('Combined timetable images exceed 8 MB. Publish smaller imports.');
-      }
-      return files;
-    }finally{await fs.rm(dir,{recursive:true,force:true});}
+        return files;
+      }finally{await fs.rm(dir,{recursive:true,force:true});}
     }finally{timetableRendering=false;}
   }
   let timetablePosting=false;
