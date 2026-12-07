@@ -298,6 +298,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       rows.push({...legacy,id:crypto.randomUUID(),journeyDate:'',openAttempted:now>=legacy.openAt&&observed===legacy.openAt+':'+legacy.closeAt+':1',closeAttempted:now>=legacy.closeAt&&observed===legacy.openAt+':'+legacy.closeAt+':0'});
     }
     saveBookingSchedules(rows);
+    setSetting('booking_schedule_mode',rows.length?'scheduled':'manual');
     return rows;
   }
   const scheduleMode=()=>{const rows=bookingSchedules();return setting('booking_schedule_mode')|| (rows.length?'scheduled':'manual');};
@@ -387,11 +388,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   function buildBookingAnnouncement(isNowOpen,schedule=null){
     const window=!!schedule&&Number.isFinite(schedule.openAt)&&Number.isFinite(schedule.closeAt)&&schedule.openAt<schedule.closeAt;
     const description=isNowOpen?[
-      '**Your next railway adventure starts here!** 🚆',
+      '**Swift Rail ticket bookings are now OPEN!** 🚆\nYour next railway adventure starts here.',
       '🎟️ Pick your favourite train, choose your coach and reserve your free virtual ticket. Make every journey feel like a real railway adventure!',
-      '🔁 **Plan your round trip**\nBook both Walton → Milindagar and Milindagar → Walton services to enjoy the complete Swift Rail experience. You may book more than one ticket for distinct journeys, subject to availability.',
       window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 **Closing time:** Not scheduled. Follow official updates.',
       '📅 **Select Date of Journey:** '+(schedule?.journeyDate?formatJourneyDate(schedule.journeyDate):'Follow the published timetable.'),
+      '🔁 **Plan your round trip**\nBook both Walton → Milindagar and Milindagar → Walton services to enjoy the complete Swift Rail experience. You may book more than one ticket for distinct journeys, subject to availability.',
       '⚡ **Live Automatic Seat Allotment**\nAvailable seats are assigned instantly. Normal bookings do not require manual pending approval. Eligible passengers may receive RAC or Waiting List when confirmed seats are unavailable.',
       '📋 **Final Reservation Chart**\nRAC and Waiting List are reviewed at chart preparation against available berths. Confirmation is not guaranteed. Check PNR Status and download a fresh PDF after chart preparation. Individual services may stop accepting bookings before the global window closes.',
       '🚉 **Station-wise Booking Cutoff**\nBook from an upcoming station before its scheduled departure, subject to confirmed availability and the global booking window. After chart preparation, only vacant confirmed berths can be booked; RAC and Waiting List are closed.',
@@ -400,7 +401,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'
     ].join('\n\n'):[
       '**Swift Rail virtual ticket booking is now CLOSED.** 🔒',
-      window?'🕒 **Scheduled closing:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
+      window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
       '📅 **Select Date of Journey:** '+(schedule?.journeyDate?formatJourneyDate(schedule.journeyDate):'Follow the published timetable.'),
       '🎟️ New reservations are currently unavailable. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
       '🔔 Enable Discord Direct Messages for ticket updates. If unavailable, use **/myticket** in a server channel where application commands are enabled.',
@@ -1914,6 +1915,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         saveBookingSchedules(rows.filter(row=>row.id!==schedule.id));
       }else fail(400,'Choose cancel or delete.');
       // Never reopen bookings through a stale manual flag. Existing tickets are untouched.
+      if(scheduleMode()==='scheduled')setSetting('booking_schedule_mode','scheduled');
       audit(admin,'Booking schedule '+input.action+': '+schedule.id);
       return send(res,200,{ok:true,open:isOpen()});
     }
