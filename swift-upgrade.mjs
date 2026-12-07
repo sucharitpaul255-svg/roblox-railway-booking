@@ -141,6 +141,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_history_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,start_date TEXT,end_date TEXT,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_calendar_v1(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,profile_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(train_id,journey_date));
     CREATE INDEX IF NOT EXISTS swift_timetable_calendar_date_v1 ON swift_timetable_calendar_v1(journey_date);
+    CREATE TABLE IF NOT EXISTS swift_timetable_publication_stages_v1(id TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,name TEXT NOT NULL,journey_date TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_sources_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,name TEXT NOT NULL,start_date TEXT NOT NULL,end_date TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
@@ -448,6 +449,19 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const timetableRoleIds=value=>[...new Set(String(value||'').split(',').filter(snowflake))].slice(0,10);
   const timetableDiscordConfig=()=>({channelId:announceSetting('timetable_channel_id'),roleId:announceSetting('timetable_role_id'),roleIds:timetableRoleIds(announceSetting('timetable_role_id'))});
   const publicationSource=id=>db.prepare('SELECT * FROM swift_timetable_publication_sources_v1 WHERE id=?').get(id);
+  const publicationStage=id=>db.prepare('SELECT * FROM swift_timetable_publication_stages_v1 WHERE id=?').get(id);
+  function mergePublicationCandidates(groups){
+    const unique=new Map();
+    for(const rows of groups)for(const row of rows){
+      const key=JSON.stringify([row.trainId,row.serviceDate,row.from,row.to,row.departure]);
+      const previous=unique.get(key);
+      const signature=x=>JSON.stringify([x.minutes,x.stops.map(s=>[s.code,s.arrivalOffset,s.departureOffset])]);
+      if(previous&&signature(previous)!==signature(row))fail(400,'Conflicting timings for '+row.trainId+' across uploaded files.');
+      if(!previous)unique.set(key,row);
+    }
+    if(!unique.size||unique.size>300)fail(400,'Publication must contain 1–300 distinct train timings.');
+    return [...unique.values()];
+  }
   const latestPublicationImport=()=>db.prepare("SELECT id,name,start_date,end_date,created_at FROM swift_timetable_history_v1 WHERE kind IN ('calendar','legacy') ORDER BY created_at DESC,rowid DESC LIMIT 1").get();
   const timetableJob=id=>db.prepare('SELECT * FROM swift_timetable_discord_v1 WHERE history_id=?').get(id);
   function timetableEnqueue(id,config){
@@ -659,7 +673,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const ext=name.toLowerCase().split('.').pop();
     if(!['xlsx','pdf','png','jpg','jpeg','webp'].includes(ext))throw Error('Upload Excel, PDF, PNG, JPEG or WebP.');
     if(ext==='xlsx'||ext==='pdf'){
-      try{const parsed=await extractTimetable({name,bytes,stations,trains});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
+      try{const parsed=await extractTimetable({name,bytes,stations,trains,options:{publicationUpload:true}});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
     }
     const [fs,os,path,cp,util]=await Promise.all([import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
     const run=util.promisify(cp.execFile),dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-publication-ocr-'));
@@ -2829,48 +2843,63 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return send(res,200,{latestId:latest?.id||null,items});
     }
     if(p==='/api/admin/timetable/publish-detect'&&req.method==='POST'){
-      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
-      const date=String(input.date||'');
+      const admin=await auth(req,true);csrf(req,admin);
+      // Only this authorized publication endpoint permits a larger JSON body.
+      const input=await body(req,18*1024*1024),date=String(input.date||'');
       if(!validDay(date))fail(400,'Choose the journey date for this publication.');
+      const owner=String(admin.user.id);
+      db.prepare('DELETE FROM swift_timetable_publication_stages_v1 WHERE created_at<?').run(Date.now()-86400000);
+      if(Array.isArray(input.stageIds)){
+        const ids=input.stageIds.map(String);
+        if(!ids.length||ids.length>40||new Set(ids).size!==ids.length||ids.some(id=>!/^[a-f0-9]{32}$/.test(id)))fail(400,'Invalid staged timetable selection.');
+        const stages=ids.map(publicationStage),revision=getCatalog().revision;
+        if(stages.some(x=>!x||x.owner!==owner||x.journey_date!==date||x.revision!==revision))fail(409,'A detected file expired or the catalog changed. Detect all files again.');
+        const parts=stages.map(x=>JSON.parse(x.body)),candidates=mergePublicationCandidates(parts.map(x=>x.candidates));
+        const warnings=parts.flatMap(x=>x.warnings||[]).slice(0,100),ocr=parts.some(x=>x.ocr);
+        const id=crypto.randomBytes(16).toString('hex'),name=stages.map(x=>x.name).join(' + ').slice(0,180);
+        db.exec('BEGIN IMMEDIATE');
+        try{
+          db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,JSON.stringify({candidates,ocr,warnings}));
+          for(const sid of ids)db.prepare('DELETE FROM swift_timetable_publication_stages_v1 WHERE id=?').run(sid);
+          audit(admin,'Detected publication-only timetable '+id+' • '+candidates.length+' rows');
+          db.exec('COMMIT');
+        }catch(error){db.exec('ROLLBACK');throw error;}
+        return send(res,200,{ok:true,historyId:id,trainCount:candidates.length,ocr,warnings});
+      }
       const entries=Array.isArray(input.files)?input.files:[input];
-      if(!entries.length||entries.length>4)fail(400,'Select one to four timetable files.');
+      if(!entries.length||entries.length>12)fail(400,'Select one or more timetable files.');
       let totalBytes=0;
       const files=entries.map(file=>{
         const name=String(file?.name||'').slice(0,180),encoded=String(file?.data||'');
-        if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload supported files up to 2 MB combined.');
+        if(!encoded||encoded.length>16*1024*1024+4||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Invalid or oversized document upload. Images are resized automatically by the browser.');
         const bytes=Buffer.from(encoded,'base64');totalBytes+=bytes.length;
-        if(!bytes.length||totalBytes>2*1024*1024)fail(400,'Maximum combined upload size is 2 MB.');
+        if(!bytes.length||totalBytes>12*1024*1024)fail(400,'One detection request may contain up to 12 MB. Send files individually.');
         return {name,bytes};
       });
       const name=files.map(f=>f.name).join(' + ').slice(0,180);
-      if(publicationDetectBusy||timetableImportBusy||timetableRendering||timetablePosting)fail(429,'Another timetable operation is in progress.');
+      if(publicationDetectBusy||timetableImportBusy||timetableRendering||timetablePosting)fail(429,'Another timetable operation is in progress. Please retry.');
       publicationDetectBusy=true;
       try{
-        const catalog=getCatalog(),registered=catalog.trains.map(t=>({id:t.id,name:t.name})),unique=new Map(),warnings=[];
+        const catalog=getCatalog(),registered=catalog.trains.map(t=>({id:t.id,name:t.name})),groups=[],warnings=[];
         let ocr=false;
         for(const file of files){
-          const parsed=await detectPublicationFile(file.name,file.bytes,catalog.stations,registered);
+          let parsed;
+          try{parsed=await detectPublicationFile(file.name,file.bytes,catalog.stations,registered);}
+          catch(error){console.warn('Publication detection failed:',error.message);fail(400,'Could not detect '+file.name+': '+(error.code==='ENOENT'?'Required OCR software is unavailable. Rebuild using the current Dockerfile.':String(error.message||error).split('\n')[0].slice(0,240)));}
           if(!parsed.candidates?.length||parsed.rejectedCount||parsed.rejected?.length)fail(400,'Detection incomplete for '+file.name+': '+(parsed.rejected||[]).slice(0,5).map(x=>x.trainId+': '+x.reason).join('; ')+'. Review the original or use a clearer file.');
-          ocr ||= !!parsed.ocr;
-          warnings.push(...(parsed.warnings||[]));
-          for(const candidate of parsed.candidates){
-            const d=addDays(date,candidate.originDay||0);
-            const key=JSON.stringify([candidate.trainId,d,candidate.from,candidate.to,candidate.departure]);
-            const row={...candidate,serviceDate:d,serviceEndDate:d};
-            const previous=unique.get(key);
-            if(previous&&JSON.stringify([previous.minutes,previous.stops])!==JSON.stringify([row.minutes,row.stops]))fail(400,'Conflicting timings for '+candidate.trainId+' across uploaded files.');
-            unique.set(key,row);
-          }
+          ocr ||= !!parsed.ocr;warnings.push(...(parsed.warnings||[]));
+          groups.push(parsed.candidates.map(row=>{const d=addDays(date,row.originDay||0);return {...row,serviceDate:d,serviceEndDate:d};}));
         }
         if(getCatalog().revision!==catalog.revision)fail(409,'Catalog changed during recognition; detect again.');
-        const candidates=[...unique.values()];
-        if(candidates.length>300)fail(400,'Maximum 300 distinct train timings per publication.');
-        const id=crypto.randomBytes(16).toString('hex');
-        db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,JSON.stringify({candidates,ocr,warnings:warnings.slice(0,100)}));
-        // This source is intentionally separate from train schedules and bookings.
+        const candidates=mergePublicationCandidates(groups),id=crypto.randomBytes(16).toString('hex'),payload=JSON.stringify({candidates,ocr,warnings:warnings.slice(0,100)});
+        if(input.staged===true){
+          db.prepare('INSERT INTO swift_timetable_publication_stages_v1(id,owner,created_at,name,journey_date,revision,body) VALUES(?,?,?,?,?,?,?)').run(id,owner,Date.now(),name,date,catalog.revision,payload);
+          return send(res,200,{ok:true,stageId:id,trainCount:candidates.length,ocr});
+        }
+        db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,payload);
         audit(admin,'Detected publication-only timetable '+id+' • '+candidates.length+' rows');
         return send(res,200,{ok:true,historyId:id,trainCount:candidates.length,ocr,warnings:warnings.slice(0,100)});
-      }catch(error){if(error.status)throw error;fail(400,String(error.message||error).slice(0,500));}
+      }catch(error){if(error.status)throw error;console.error('Timetable detection:',error);fail(400,'Detection failed: '+String(error.message||error).split('\n')[0].slice(0,240));}
       finally{publicationDetectBusy=false;}
     }
 
@@ -2896,9 +2925,15 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/discord-preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
-      const publication=timetablePublication(String(input.historyId||''));
-      const images=input.images===true?(await renderTimetableImages(publication)).map(f=>({name:f.name,route:f.route,data:f.bytes.toString('base64')})):null;
-      return send(res,200,{...publication,images,config:timetableDiscordConfig()});
+      try{
+        const publication=timetablePublication(String(input.historyId||''));
+        let images=null,imageWarning='';
+        if(input.images===true){
+          try{images=(await renderTimetableImages(publication)).map(f=>({name:f.name,route:f.route,data:f.bytes.toString('base64')}));}
+          catch(error){console.error('Timetable image preview:',error);imageWarning='PNG preview unavailable: '+String(error.message||error).split('\n')[0].slice(0,200);}
+        }
+        return send(res,200,{...publication,images,imageWarning,config:timetableDiscordConfig()});
+      }catch(error){if(error.status)throw error;console.error('Timetable text preview:',error);fail(400,'Timetable preview failed: '+String(error.message||error).split('\n')[0].slice(0,240));}
     }
     if(p==='/api/admin/timetable/discord-publish'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req),id=String(input.historyId||'');
