@@ -966,24 +966,27 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const admissionCap=t=>limit(t.id)+RAC_SLOTS_PER_TRAIN+WAITING_SLOTS_PER_TRAIN;
   const admittedCount=(t,date)=>count(t.id,date,liveStatuses);
   const departureEpoch=(t,date)=>t&&validDay(date)&&clock(t.departure)?Date.parse(date+'T'+t.departure+':00+05:30'):NaN;
-  const chartEpoch=(t,date)=>departureEpoch(t,date)-7200000;
+  const chartEpoch=(t,date)=>departureEpoch(t,date)-3600000;
   const journeyControl=(t,date)=>db.prepare('SELECT locked_at,lock_reason,chart_at,chart_result FROM swift_journey_automation WHERE train_id=? AND journey_date=?').get(t.id,date);
   function sealJourney(t,date,reason,now=Date.now()){
     db.prepare('INSERT OR IGNORE INTO swift_journey_automation(train_id,journey_date,locked_at,lock_reason) VALUES(?,?,?,?)').run(t.id,date,new Date(now).toISOString(),reason);
+    if(reason==='CAPACITY_REACHED')db.prepare("UPDATE swift_journey_automation SET lock_reason='CAPACITY_REACHED' WHERE train_id=? AND journey_date=? AND lock_reason<>'CAPACITY_REACHED'").run(t.id,date);
   }
   function journeyLocked(t,date,now=Date.now()){
     if(!t||!validDay(date))return false;
-    if(journeyControl(t,date))return true;
-    const cutoff=chartEpoch(t,date);
-    return (Number.isFinite(cutoff)&&now>=cutoff)||admittedCount(t,date)>=admissionCap(t);
+    // Chart preparation is distinct from a full-capacity seal.
+    return journeyControl(t,date)?.lock_reason==='CAPACITY_REACHED'||admittedCount(t,date)>=admissionCap(t);
   }
   const publicRegret=(t,date)=>manualRegret(t.id)||journeyLocked(t,date);
+  const chartQueueClosed=(t,date,now=Date.now())=>!!journeyControl(t,date)?.chart_at||now>=chartEpoch(t,date);
+  const legDepartureEpoch=(t,date,leg)=>leg?departureEpoch(t,date)+routePoints(t)[leg.start].offsetDeparture*60000:NaN;
+  const legDeparted=(t,date,leg,now=Date.now())=>{const dep=legDepartureEpoch(t,date,leg);return Number.isFinite(dep)&&now>=dep;};
   // Existing queued passengers have first claim on a newly freed berth in
   // their overlapping class/route. No new passenger can jump that queue.
   function publicSeats(t,date,code,from=t.from,to=t.to){
     if(publicRegret(t,date))return 0;
     const leg=routeLeg(t,from,to);
-    if(!leg)return 0;
+    if(!leg||legDeparted(t,date,leg))return 0;
     if(relevantTickets(t,date,['RAC','Waitlisted'],code).some(b=>{const prior=ticketLeg(t,b);return prior&&overlap(prior,leg);}))return 0;
     return available(t,date,code,from,to);
   }
@@ -1086,28 +1089,28 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   function routeAvailability(t,date,from,to){
     const leg=routeLeg(t,from,to);
     if(!leg)return null;
-    const classes={};
+    const classes={},queueClosed=chartQueueClosed(t,date),departed=legDeparted(t,date,leg);
     for(const item of plan(t)){
       const code=item.code, seats=publicSeats(t,date,code,from,to);
       const q=queueLimits(t,code);
       const racUsed=queueCount(t,date,leg,null,'RAC');
       const waitUsed=queueCount(t,date,leg,null,'Waitlisted');
-      const racRemaining=RAC_CLASSES.has(code)?Math.max(0,q.racSlots-racUsed):0;
-      const waitRemaining=Math.max(0,q.waitlistSlots-waitUsed);
+      const racRemaining=!queueClosed&&RAC_CLASSES.has(code)?Math.max(0,q.racSlots-racUsed):0;
+      const waitRemaining=queueClosed?0:Math.max(0,q.waitlistSlots-waitUsed);
       classes[code]={seats,queue:seats>0?'AVAILABLE':racRemaining>0?'RAC':waitRemaining>0?'WAITLIST':'REGRET',
         racRemaining,waitRemaining,nextRac:racUsed+1,nextWl:waitUsed+1};
     }
     const isRegretManual=publicRegret(t,date);
-    if(isRegretManual){
+    if(isRegretManual||departed){
       // Keep confirmed physical berth occupancy intact for existing staff ops.
       // Show REGRET to all new customers regardless of real free seats.
       for(const item of Object.values(classes)){
-        item.seats=0;item.queue='REGRET';item.racRemaining=0;item.waitRemaining=0;
+        item.seats=0;item.queue=departed?'DEPARTED':'REGRET';item.racRemaining=0;item.waitRemaining=0;
         // Public API intentionally does not reveal whether REGRET was
         // automatic or manually activated by Swift Rail administration.
       }
     }
-    return {...leg,classes,remaining:isRegretManual?0:Math.max(0,limit(t.id)-count(t.id,date))};
+    return {...leg,classes,departureAt:legDepartureEpoch(t,date,leg),stationStatus:departed?'DEPARTED':'AVAILABLE',chartPrepared:!!journeyControl(t,date)?.chart_at,remaining:isRegretManual||departed?0:Math.max(0,limit(t.id)-count(t.id,date))};
   }
   function update(b){db.prepare('UPDATE bookings SET coach=?,seat=?,status=?,body=? WHERE pnr=?').run(b.coach,Number(b.seat||0),b.status,JSON.stringify(b),b.pnr);}
   function assign(b, coachId, seatNumber) {
@@ -2153,11 +2156,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const date=String(url.searchParams.get('date')||'');
       if(!/^\d{4}-\d{2}-\d{2}$/.test(date))fail(400,'Select a valid journey date.');
       const matches=trainsForDate(date).filter(t=>t.active).map(t=>({train:t,leg:routeAvailability(t,date,from,to)})).filter(x=>x.leg);
-      return send(res,200,{trains:matches.map(({train:t,leg})=>({
+      return send(res,200,{serverNow:Date.now(),trains:matches.map(({train:t,leg})=>({
         id:t.id,name:t.name,trainFrom:t.from,trainTo:t.to,
         from:leg.from,to:leg.to,departure:leg.departure,arrival:leg.arrival,minutes:leg.minutes,
         stops:leg.stops,route:leg.route,classes:leg.classes,capacityRemaining:leg.remaining,
-        journeyDate:date,active:t.active
+        journeyDate:date,active:t.active,departureAt:leg.departureAt,stationStatus:leg.stationStatus,chartPrepared:leg.chartPrepared
       }))});
     }
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
@@ -2407,6 +2410,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
       const selectedLeg=routeLeg(t,data.from||t.from,data.to||t.to);
       if(!selectedLeg)fail(400,'Select two different stations in the correct order on this train route.');
+      if(legDeparted(t,data.date,selectedLeg))fail(409,'TRAIN DEPARTED: This train has left the selected departure station.');
       const boardingStops=boardableStops(t,selectedLeg.from,selectedLeg.to);
       const desiredBoarding=String(data.boardingAt||selectedLeg.from).trim();
       const selectedBoarding=boardingStops.find(x=>x.name===desiredBoarding);
@@ -2441,6 +2445,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!isOpen()&&(data.quota!=='DP'||scheduledClosure()))fail(423,'Bookings are closed. Please wait for the next booking window.');
         if(publicRegret(t,data.date))
           fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
+        if(legDeparted(t,data.date,selectedLeg))fail(409,'TRAIN DEPARTED: This train has left the selected departure station.');
         // Persistent, transactional duplicate protection. The same signed-in
         // Discord user cannot book the same Roblox passenger twice on the same
         // train/date, including different route segments or coach classes.
@@ -2467,6 +2472,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           fail(409,'Duty Pass auto-confirmation requires an available berth and train capacity. No ticket was booked.');
         }
         if(!seatOpen){
+          if(chartQueueClosed(t,data.date))fail(409,'REGRET: Final chart cutoff reached; only available confirmed berths can be booked.');
           if(RAC_CLASSES.has(data.coach) && queueCount(t,data.date,selectedLeg,null,'RAC')<queues.racSlots){
             assignedStatus='RAC';queueNumber=newQueueNumber(t,data.date,selectedLeg,data.coach,'RAC');
           }else if(queueCount(t,data.date,selectedLeg,null,'Waitlisted')<queues.waitlistSlots){
