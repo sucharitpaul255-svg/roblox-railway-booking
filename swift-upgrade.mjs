@@ -282,11 +282,36 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const setting=key=>db.prepare('SELECT value FROM swift_settings WHERE key=?').get(key)?.value;
   const setSetting=(key,value)=>db.prepare('INSERT INTO swift_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
-  const bookingSchedule=()=>{
-    try{const x=JSON.parse(setting('booking_schedule')||'null');return x&&Number.isFinite(x.openAt)&&Number.isFinite(x.closeAt)&&x.openAt<x.closeAt?x:null;}
-    catch{return null;}
-  };
-  const isOpen=(now=Date.now())=>{const schedule=bookingSchedule();return schedule?now>=schedule.openAt&&now<schedule.closeAt:setting('booking_open')==='1';};
+  // Additive schedule registry; old single-window settings remain readable.
+  function scheduleStore(){
+    const raw=setting('booking_schedule_registry_v1');
+    if(raw!==undefined&&raw!==null){
+      const x=JSON.parse(raw);
+      if(!x||typeof x.scheduled!=='boolean'||!Array.isArray(x.rows))throw Error('Invalid schedule registry');
+      return x;
+    }
+    let old=null;try{old=JSON.parse(setting('booking_schedule')||'null');}catch{}
+    if(!old||!Number.isFinite(old.openAt)||!Number.isFinite(old.closeAt)||old.openAt>=old.closeAt)return {scheduled:false,rows:[]};
+    const observed=setting('booking_schedule_observed'),now=Date.now();
+    return {scheduled:true,rows:[{...old,id:'legacy-'+old.openAt,journeyDate:'',createdAt:new Date(old.openAt).toISOString(),phase:now>=old.closeAt?'closed':observed===old.openAt+':'+old.closeAt+':1'?'opened':'pending',messages:{},legacy:true}]};
+  }
+  function saveScheduleStore(store){setSetting('booking_schedule_registry_v1',JSON.stringify(store));}
+  function scheduleStatus(x,now=Date.now()){
+    return x.cancelledAt?'Cancelled':now>=x.closeAt?'Completed':now>=x.openAt?'Active':'Scheduled';
+  }
+  function bookingSchedule(now=Date.now()){
+    const store=scheduleStore();if(!store.scheduled)return null;
+    const rows=store.rows.filter(x=>!x.cancelledAt).sort((a,b)=>a.openAt-b.openAt);
+    // A scheduled mode with no remaining window stays closed, including Duty Pass.
+    return rows.find(x=>now>=x.openAt&&now<x.closeAt)||rows.find(x=>now<x.openAt)||rows.at(-1)||{cancelledAt:true};
+  }
+  const isScheduled=()=>scheduleStore().scheduled;
+  const isOpen=(now=Date.now())=>{const s=bookingSchedule(now);return s?now>=s.openAt&&now<s.closeAt:setting('booking_open')==='1';};
+  function actualSchedule(){const s=bookingSchedule();return s&&Number.isFinite(s.openAt)?s:null;}
+  function scheduleRows(){return scheduleStore().rows.map(x=>({...x,status:scheduleStatus(x)})).sort((a,b)=>b.openAt-a.openAt);}
+  function journeyDateText(date){
+    return validDay(date)?new Intl.DateTimeFormat('en-GB',{timeZone:'UTC',day:'2-digit',month:'long',year:'numeric'}).format(new Date(date+'T00:00:00Z')):'';
+  }
   function parseISTDateTime(value){
     const v=String(value||'');
     if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v)||!validDay(v.slice(0,10))||!clock(v.slice(11)))return NaN;
@@ -362,21 +387,23 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       '**Swift Rail virtual ticket booking is now OPEN!** 🚆',
       '🎟️ Choose your train, travel date and coach to reserve your free virtual ticket.',
       window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 **Closing time:** Not scheduled. Follow official updates.',
+      schedule?.journeyDate?'📅 **Select Date of Journey:** '+journeyDateText(schedule.journeyDate):'',
       '⚡ **Live Automatic Seat Allotment**\nAvailable seats are assigned instantly. Normal bookings do not require manual pending approval. Eligible passengers may receive RAC or Waiting List when confirmed seats are unavailable.',
-      '📋 **Final Reservation Chart**\nRAC and Waiting List are reviewed at chart preparation against available berths. Confirmation is not guaranteed. Check PNR Status and download a fresh PDF after chart preparation. Individual services may stop accepting bookings before the global window closes.',
+      '📋 **Final Reservation Chart**\nThe final reservation chart is currently prepared 2 hours before originating departure. Confirmed reservations remain confirmed; RAC and Waiting List are reviewed in existing priority order against vacant berths. Confirmation is not guaranteed. Check PNR Status and download a fresh PDF after chart preparation.\n\n🚉 **Train-wise Booking Restrictions**\nIndividual services may enter REGRET or stop accepting reservations before the global booking window closes. Check live availability, your selected departure station and journey date before booking. All times follow IST.',
       '🌐 **Booking Website:** '+publicBase,
       '⚠️ **Booking Rules**\n• Use genuine Roblox usernames and accurate journey details.\n• Do not spam or submit duplicate booking requests.\n• Abuse or repeated spam may result in moderation action.\n• Enable Direct Messages in the Swift Rail Discord server for ticket updates and journey reminders.\n• If DMs are unavailable, use **/myticket** in a server channel where application commands are enabled, or check PNR / My Tickets on the website.',
       '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'
-    ].join('\n\n'):[
+    ].filter(Boolean).join('\n\n'):[
       '**Swift Rail virtual ticket booking is now CLOSED.** 🔒',
       window?'🕒 **Scheduled closing:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
+      schedule?.journeyDate?'📅 **Select Date of Journey:** '+journeyDateText(schedule.journeyDate):'',
       '🎟️ New reservations are currently unavailable. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
       '🔔 Enable Discord Direct Messages for ticket updates. If unavailable, use **/myticket** in a server channel where application commands are enabled.',
       '📢 Please follow this channel for the next booking announcement.',
       '🌐 **Booking Website:** '+publicBase,
       'Thank you for travelling with Swift Rail!',
       '*Swift Rail is a Roblox roleplay railway. No real tickets or payments.*'
-    ].join('\n\n');
+    ].filter(Boolean).join('\n\n');
     return {title:isNowOpen?'🟢 BOOKINGS NOW OPEN':'🔴 BOOKINGS NOW CLOSED',description,color:isNowOpen?0x16a34a:0xdc2626,footer:{text:'Swift Rail • Booking Status Announcement'},url:publicBase};
   }
   async function postBookingAnnouncement(isNowOpen,channelId,roleId,schedule=null){
@@ -386,6 +413,44 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return discordRequest('/channels/'+encodeURIComponent(channelId)+'/messages',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
     });
+  }
+  // Edit only an existing message authored by this bot in the configured guild.
+  // No new message, no content/role changes, and no mention parsing on edits.
+  function announcementLink(value){
+    const m=/^https:\/\/(?:discord\.com|discordapp\.com)\/channels\/(\d{16,22})\/(\d{16,22})\/(\d{16,22})\/?$/.exec(String(value||'').trim());
+    if(!m||m[1]!==String(env.DISCORD_GUILD_ID))fail(400,'Paste a Discord message link from the Swift Rail server.');
+    return {channelId:m[2],messageId:m[3]};
+  }
+  async function editExistingAnnouncement(ref,journeyDate,schedule=null,expectedKind=null,customDescription=null){
+    if(!validDay(journeyDate))fail(400,'Choose a valid date of journey.');
+    if(!snowflake(ref?.channelId)||!snowflake(ref?.messageId))fail(400,'Invalid Discord message reference.');
+    const path='/channels/'+ref.channelId+'/messages/'+ref.messageId;
+    const [channel,me,message]=await Promise.all([discordRequest('/channels/'+ref.channelId),discordRequest('/users/@me'),discordRequest(path)]);
+    if(String(channel.guild_id)!==String(env.DISCORD_GUILD_ID)||!me.id||message.author?.id!==me.id)fail(403,'Only this bot’s own Swift Rail server messages may be edited.');
+    const original=message.embeds?.[0],title=String(original?.title||''),footer=String(original?.footer?.text||'');
+    const kind=title.includes('BOOKINGS NOW OPEN')?'open':title.includes('BOOKINGS NOW CLOSED')?'close':null;
+    if(!kind||footer!=='Swift Rail • Booking Status Announcement'||message.embeds.length!==1||expectedKind&&kind!==expectedKind)fail(400,'Select a matching Swift Rail booking announcement.');
+    let embed;
+    if(schedule){
+      embed={...buildBookingAnnouncement(kind==='open',schedule)};
+    }else{
+      // Preserve historical text and original times; insert/update only the date line.
+      let desc=customDescription===null?String(original.description||''):String(customDescription);
+      desc=desc.replace(/^[^\n]*\*\*Select Date of Journey:\*\*[^\n]*(?:\n|$)/gmi,'').trim();
+      const line='📅 **Select Date of Journey:** '+journeyDateText(journeyDate);
+      const marker=/(^.*\*\*(?:Booking closes|Scheduled closing|Closing time):\*\*.*$)/mi;
+      desc=marker.test(desc)?desc.replace(marker,m=>m+'\n'+line):line+'\n\n'+desc;
+      embed={title,description:desc,color:original.color|| (kind==='open'?0x16a34a:0xdc2626),footer:{text:footer}};
+      if(original.url)embed.url=original.url;
+    }
+    if(original.timestamp)embed.timestamp=original.timestamp;
+    if(embed.description.length>4096)fail(400,'Discord announcement description is too long (maximum 4096 characters).');
+    await discordRequest(path,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({embeds:[embed],allowed_mentions:{parse:[],users:[],roles:[],replied_user:false}})});
+    return kind;
+  }
+  function updateScheduleRecord(id,fn){
+    const store=scheduleStore(),row=store.rows.find(x=>x.id===id);
+    if(row){fn(row);saveScheduleStore(store);}
   }
   const limit=id=>db.prepare('SELECT max_bookings FROM swift_train_limits WHERE train_id=?').get(id)?.max_bookings??10;
   const manualRegret=id=>!!db.prepare('SELECT 1 AS enabled FROM swift_manual_regret WHERE train_id=?').get(id);
@@ -666,17 +731,28 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   let scheduleAnnouncing=false;
   async function tickBookingWindow(){
     if(scheduleAnnouncing)return;
-    const schedule=bookingSchedule();if(!schedule)return;
-    const open=isOpen(),key=schedule.openAt+':'+schedule.closeAt+':'+(open?'1':'0');
-    if(setting('booking_schedule_observed')===key)return;
-    setSetting('booking_schedule_observed',key);
-    audit({user:{id:'SYSTEM'}},'Scheduled booking '+(open?'OPEN':'CLOSED'));
+    const store=scheduleStore();if(!store.scheduled)return;
+    const now=Date.now();
+    // Never send an opening announcement after its window already ended.
+    const due=store.rows.filter(x=>!x.cancelledAt&&((x.phase==='opened'&&now>=x.closeAt)||(x.phase==='pending'&&now>=x.openAt))).sort((a,b)=>(a.phase==='opened'?a.closeAt:a.openAt)-(b.phase==='opened'?b.closeAt:b.openAt));
+    if(!due.length)return;
+    const x=due[0],open=x.phase==='pending'&&now<x.closeAt;
+    const skipped=x.phase==='pending'&&!open;
+    x.phase=open?'opened':'closed';
+    x.announcementStatus=skipped?'Missed window; no stale announcement':'Sending';
+    saveScheduleStore(store);
+    if(skipped)return;
+    audit({user:{id:'SYSTEM'}},'Scheduled booking '+(open?'OPEN':'CLOSED')+' • '+x.id);
     const channel=announceSetting('announce_channel_id'),role=announceSetting('announce_role_id');
-    if(!snowflake(channel)||!snowflake(role))return;
+    if(!snowflake(channel)||!snowflake(role)){updateScheduleRecord(x.id,y=>{y.announcementStatus='Discord channel or role not configured';});return;}
     scheduleAnnouncing=true;
-    try{await postBookingAnnouncement(open,channel,role,schedule);}
-    catch(error){console.warn('Swift Rail scheduled booking announcement failed: '+String(error.name||'Error'));}
-    finally{scheduleAnnouncing=false;}
+    try{
+      const posted=await postBookingAnnouncement(open,channel,role,x);
+      updateScheduleRecord(x.id,y=>{y.messages={...y.messages,[open?'open':'close']:{channelId:channel,messageId:String(posted.id)}};y.announcementStatus='Sent';});
+    }catch(error){
+      updateScheduleRecord(x.id,y=>{y.announcementStatus='Send failed: '+String(error.message).slice(0,180);});
+      console.warn('Swift Rail scheduled booking announcement failed: '+String(error.name||'Error'));
+    }finally{scheduleAnnouncing=false;}
   }
   function automationTick(){
     try{runJourneyCharts();}catch(error){console.warn('Swift Rail journey automation:',String(error.name||'Error'));}
@@ -1792,10 +1868,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       audit(s,channelId?'Discord booking announcement settings updated':'Discord booking announcements disabled');
       return send(res,200,{ok:true,channelId,roleId});
     }
-    if(p==='/api/booking-status'&&req.method==='GET')return send(res,200,{open:isOpen(),scheduled:!!bookingSchedule()});
+    if(p==='/api/booking-status'&&req.method==='GET')return send(res,200,{open:isOpen(),scheduled:isScheduled()});
     if(p==='/api/admin/automation'&&req.method==='GET'){
       await auth(req,true);
-      return send(res,200,{open:isOpen(),schedule:bookingSchedule(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:automationTrains().map(journeyAutomationState)});
+      return send(res,200,{open:isOpen(),schedule:actualSchedule(),scheduled:isScheduled(),schedules:scheduleRows(),timezone:'Asia/Kolkata',chartMinutes:120,revision:getCatalog().revision,trains:automationTrains().map(journeyAutomationState)});
     }
     if(p==='/api/admin/booking-announcement-preview'){
       if(req.method!=='POST')fail(405,'POST required.');
@@ -1804,7 +1880,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(input?.mode==='scheduled'){
         const openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
         if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt)fail(400,'Choose valid opening and closing times (IST).');
-        schedule={openAt,closeAt};
+        if(input.journeyDate&&!validDay(input.journeyDate))fail(400,'Choose a valid date of journey.');
+        schedule={openAt,closeAt,journeyDate:input.journeyDate||''};
       }else if(input?.mode!=='manual')fail(400,'Choose manual or scheduled preview.');
       // No setting changes, audit writes or Discord calls.
       return send(res,200,{opening:buildBookingAnnouncement(true,schedule),closing:buildBookingAnnouncement(false,schedule),roleId:announceSetting('announce_role_id'),channelId:announceSetting('announce_channel_id')});
@@ -1813,15 +1890,69 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req),openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
       if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt||closeAt<=Date.now())fail(400,'Choose a valid IST opening and future closing date/time. Closing must follow opening.');
-      const schedule={opens:String(input.opens),closes:String(input.closes),openAt,closeAt};
+      if(!validDay(input.journeyDate))fail(400,'Select Date of Journey.');
+      if(scheduleAnnouncing)fail(409,'An announcement is being sent. Retry shortly.');
+      const store=scheduleStore(),prior=input.id?store.rows.find(x=>x.id===input.id):null;
+      if(input.id&&(!prior||prior.cancelledAt||prior.closeAt<=Date.now()))fail(409,'Only scheduled or active windows can be edited here.');
+      if(prior?.phase==='opened'&&(openAt!==prior.openAt||openAt>Date.now()))fail(400,'An already opened window must keep its original opening time.');
+      if(store.rows.some(x=>x.id!==prior?.id&&!x.cancelledAt&&openAt<x.closeAt&&closeAt>x.openAt))fail(409,'Booking windows cannot overlap. Edit or cancel the existing schedule.');
+      if(!prior&&store.rows.length>=250)fail(409,'Delete older completed schedule records before adding another.');
+      const schedule={...prior,id:prior?.id||crypto.randomBytes(12).toString('hex'),opens:String(input.opens),closes:String(input.closes),openAt,closeAt,journeyDate:input.journeyDate,createdAt:prior?.createdAt||new Date().toISOString(),phase:prior?.phase||'pending',messages:prior?.messages||{}};
+      if(prior)store.rows[store.rows.indexOf(prior)]=schedule;else store.rows.push(schedule);
+      store.scheduled=true;
       db.exec('BEGIN IMMEDIATE');
       try{
-        setSetting('booking_schedule',JSON.stringify(schedule));
-        setSetting('booking_schedule_observed',openAt+':'+closeAt+':'+(isOpen()?'1':'0'));
-        audit(admin,'Scheduled booking window (IST): '+schedule.opens+' to '+schedule.closes);
+        saveScheduleStore(store);
+        audit(admin,(prior?'Edited':'Created')+' booking window (IST): '+schedule.opens+' to '+schedule.closes+' / journey '+schedule.journeyDate);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,schedule,open:isOpen()});
+      // Edits never post a second announcement. Existing linked messages are patched.
+      const errors=[];let edited=0;
+      if(prior)for(const [kind,ref] of Object.entries(schedule.messages||{})){
+        try{await editExistingAnnouncement(ref,schedule.journeyDate,schedule,kind);edited++;}
+        catch(e){errors.push(kind+': '+String(e.message).slice(0,180));}
+      }
+      return send(res,200,{ok:true,schedule,open:isOpen(),edited,errors});
+    }
+    if(p==='/api/admin/booking-schedule/manage'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
+      if(scheduleAnnouncing)fail(409,'An announcement is being sent. Retry shortly.');
+      const store=scheduleStore(),x=store.rows.find(s=>s.id===input.id);
+      if(!x)fail(404,'Schedule not found.');
+      if(input.action==='cancel'){
+        if(x.cancelledAt||Date.now()>=x.closeAt)fail(409,'Only active or upcoming schedules can be cancelled.');
+        x.cancelledAt=new Date().toISOString();x.phase='closed';saveScheduleStore(store);
+        audit(admin,'Cancelled booking window '+x.id);
+        return send(res,200,{ok:true,open:isOpen()});
+      }
+      if(input.action==='delete'){
+        if(!x.cancelledAt&&Date.now()<x.closeAt)fail(409,'Cancel this schedule before deleting it.');
+        store.rows=store.rows.filter(s=>s.id!==x.id);saveScheduleStore(store);
+        audit(admin,'Deleted booking schedule history '+x.id);
+        return send(res,200,{ok:true,open:isOpen()});
+      }
+      if(input.action==='edit-message'){
+        if(!validDay(input.journeyDate))fail(400,'Select Date of Journey.');
+        const kind=input.kind;if(kind!=='open'&&kind!=='close')fail(400,'Choose opening or closing message.');
+        const ref=input.link?announcementLink(input.link):x.messages?.[kind];
+        if(!ref)fail(400,'Paste the original Discord message link.');
+        // For a legacy link, preserve its original text and timing. For tracked
+        // messages, regenerate from the saved schedule, including journey date.
+        await editExistingAnnouncement(ref,input.journeyDate,input.link?null:{...x,journeyDate:input.journeyDate},kind);
+        updateScheduleRecord(x.id,y=>{y.journeyDate=input.journeyDate;y.messages={...y.messages,[kind]:ref};});
+        audit(admin,'Edited existing Discord '+kind+' announcement for '+x.id);
+        return send(res,200,{ok:true,message:'Existing announcement edited. No new message sent.'});
+      }
+      fail(400,'Unknown schedule action.');
+    }
+    if(p==='/api/admin/booking-announcement-edit'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
+      const ref=announcementLink(input.link);
+      const custom=input.description===undefined||input.description===''?null:String(input.description);
+      if(custom!==null&&custom.length>3950)fail(400,'Keep custom description under 3950 characters.');
+      await editExistingAnnouncement(ref,input.journeyDate,null,null,custom);
+      audit(admin,'Edited historical Swift Rail announcement '+ref.messageId);
+      return send(res,200,{ok:true,message:'Original Discord embed edited. No new message sent.'});
     }
 
     if(p==='/api/admin/booking-status'&&req.method==='PUT'){
@@ -1829,10 +1960,14 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const b=await body(req);
       if(typeof b.open!=='boolean')fail(400,'Expected boolean open.');
       const changed=isOpen()!==b.open;
-      const wasScheduled=!!bookingSchedule();
+      const wasScheduled=isScheduled();
+      if(scheduleAnnouncing)fail(409,'An announcement is being sent. Retry shortly.');
       db.exec('BEGIN IMMEDIATE');
       try{
         setSetting('booking_open',b.open?'1':'0');
+        const store=scheduleStore();store.scheduled=false;
+        for(const x of store.rows)if(!x.cancelledAt&&x.closeAt>Date.now()){x.cancelledAt=new Date().toISOString();x.phase='closed';}
+        saveScheduleStore(store);
         setSetting('booking_schedule','null');
         setSetting('booking_schedule_observed','');
         if(changed||wasScheduled)audit(s,(b.open?'Bookings opened':'Bookings closed')+' • manual mode');
@@ -1879,7 +2014,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.1-live-ttc-open-previewfix.1',
+        backendVersion:'24.1-live-ttc-open-schedules.1',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
