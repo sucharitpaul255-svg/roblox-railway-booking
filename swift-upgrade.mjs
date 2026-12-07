@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import {deflateRawSync} from 'node:zlib';
 import {PassThrough} from 'node:stream';
-import {extractTimetable} from './swift-timetable.mjs';
+import {extractTimetable,parseScheduleSheets} from './swift-timetable.mjs';
 
 const API = 'https://discord.com/api/v10';
 const PNR = /^SR[A-F0-9]{8}$/;
@@ -141,6 +141,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_history_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,start_date TEXT,end_date TEXT,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_calendar_v1(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,profile_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(train_id,journey_date));
     CREATE INDEX IF NOT EXISTS swift_timetable_calendar_date_v1 ON swift_timetable_calendar_v1(journey_date);
+    CREATE TABLE IF NOT EXISTS swift_timetable_publication_sources_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,name TEXT NOT NULL,start_date TEXT NOT NULL,end_date TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
     CREATE INDEX IF NOT EXISTS swift_onboard_eft_service_v1 ON swift_onboard_eft_v1(train_id,journey_date);
@@ -444,7 +445,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
 
   // Independent timetable announcement settings and durable, one-post-per-import outbox.
-  const timetableDiscordConfig=()=>({channelId:announceSetting('timetable_channel_id'),roleId:announceSetting('timetable_role_id'),automatic:setting('timetable_auto_publish')==='1'});
+  const timetableRoleIds=value=>[...new Set(String(value||'').split(',').filter(snowflake))].slice(0,10);
+  const timetableDiscordConfig=()=>({channelId:announceSetting('timetable_channel_id'),roleId:announceSetting('timetable_role_id'),roleIds:timetableRoleIds(announceSetting('timetable_role_id'))});
+  const publicationSource=id=>db.prepare('SELECT * FROM swift_timetable_publication_sources_v1 WHERE id=?').get(id);
+  const latestPublicationImport=()=>db.prepare("SELECT id,name,start_date,end_date,created_at FROM swift_timetable_history_v1 WHERE kind IN ('calendar','legacy') ORDER BY created_at DESC,rowid DESC LIMIT 1").get();
   const timetableJob=id=>db.prepare('SELECT * FROM swift_timetable_discord_v1 WHERE history_id=?').get(id);
   function timetableEnqueue(id,config){
     if(!snowflake(config.channelId))return false;
@@ -452,16 +456,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return true;
   }
   function timetableAutoEnqueue(id){
-    const config=timetableDiscordConfig();
-    if(config.automatic)timetableEnqueue(id,config);
+    // Publication is now initiated exclusively from its own admin tab.
   }
   function timetableJobStatus(id,status,detail='',messageId=null){
     db.prepare('UPDATE swift_timetable_discord_v1 SET status=?,detail=?,message_id=?,updated_at=? WHERE history_id=?').run(status,String(detail).slice(0,300),messageId,Date.now(),id);
   }
   function timetablePublication(id){
-    const history=db.prepare('SELECT * FROM swift_timetable_history_v1 WHERE id=?').get(id);
+    const uploaded=publicationSource(id);
+    const history=uploaded?{...uploaded,kind:'publication'}:db.prepare('SELECT * FROM swift_timetable_history_v1 WHERE id=?').get(id);
     if(!history)fail(404,'Timetable import not found.');
-    if(!['calendar','legacy'].includes(history.kind))fail(400,'Only applied timetable imports can be published.');
+    if(!['calendar','legacy','publication'].includes(history.kind))fail(400,'Only applied imports or reviewed publication sources can be published.');
     const data=JSON.parse(history.body),candidates=data.candidates;
     if(!Array.isArray(candidates)||!candidates.length||candidates.length>300)fail(400,'No supported applied train timings in this snapshot.');
     // Use actual dates recorded at apply; older fixed-date snapshots retain their origin-day offsets.
@@ -550,6 +554,135 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     return {embed,pages,textPages,trainCount:rows.length,dateText};
   }
+
+  // Dedicated publication-only recognition. The original booking timetable
+  // import is deliberately not modified. Tesseract runs locally with bounds.
+  let publicationDetectBusy=false;
+  function publicationImageSize(bytes,ext){
+    let w=0,h=0;
+    if(ext==='png'){
+      if(bytes.length<24||bytes.readUInt32BE(0)!==0x89504e47||bytes.toString('ascii',12,16)!=='IHDR')throw Error('Invalid PNG image.');
+      w=bytes.readUInt32BE(16);h=bytes.readUInt32BE(20);
+    }else{
+      if(bytes.length<4||bytes.readUInt16BE(0)!==0xffd8)throw Error('Invalid JPEG image.');
+      let p=2;
+      while(p+4<bytes.length){
+        if(bytes[p++]!==0xff)break;
+        while(bytes[p]===0xff)p++;
+        const marker=bytes[p++];
+        if(marker===0xda||marker===0xd9||p+2>bytes.length)break;
+        const size=bytes.readUInt16BE(p);
+        if(size<2||p+size>bytes.length)break;
+        if([0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf].includes(marker)&&size>=7){h=bytes.readUInt16BE(p+3);w=bytes.readUInt16BE(p+5);break;}
+        p+=size;
+      }
+    }
+    if(!w||!h||w>5000||h>5000||w*h>12000000)throw Error('Image must be at most 12 megapixels and 5000 pixels per side.');
+  }
+  function publicationOCRSheets(tsv,stations){
+    const words=String(tsv).split(/\r?\n/).slice(1).map(line=>{
+      const a=line.split('\t'),value=a.slice(11).join('\t').trim();
+      if(a[0]!=='5'||!value)return null;
+      const [x,y,w,h]=a.slice(6,10).map(Number);
+      return {value,x:x+w/2,y:y+h/2,h,bottom:y+h,conf:Number(a[10])};
+    }).filter(Boolean);
+    if(!words.length)throw Error('No readable image text.');
+    const key=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'').replace(/ludhiyana/g,'ludhiana').replace(/walton/g,'waltan').replace(/suliver/g,'sulivar');
+    const matchStation=value=>{
+      const k=key(value);if(k.length<3)return null;
+      const matches=stations.filter(st=>[st.code,st.name,st.fullName].filter(Boolean).some(n=>{const v=key(n);return v===k||k.length>=6&&v.length>=6&&(v.startsWith(k)||k.startsWith(v));}));
+      return matches.length===1?matches[0]:null;
+    };
+    const median=arr=>{const a=[...arr].sort((a,b)=>a-b);return a[Math.floor(a.length/2)]||12;};
+    const h=median(words.map(w=>w.h)),tol=Math.max(5,h*.65);
+    const bands=[];
+    for(const w of words.sort((a,b)=>a.y-b.y||a.x-b.x)){
+      const last=bands.at(-1);
+      if(last&&Math.abs(w.y-last.y)<=tol){last.words.push(w);last.y=last.words.reduce((n,v)=>n+v.y,0)/last.words.length;}
+      else bands.push({y:w.y,words:[w]});
+    }
+    const labels=[],isLabel=w=>/^(arr|arrival|dep|departure)$/i.test(w.value.replace(/[.:]/g,''));
+    for(const band of bands){
+      if(!band.words.some(isLabel))continue;
+      const nearby=words.filter(w=>Math.abs(w.y-band.y)<=h*2.2&&isLabel(w)).sort((a,b)=>a.x-b.x);
+      const cols=[];for(const w of nearby)if(!cols.some(v=>Math.abs(v.x-w.x)<h*1.1))cols.push(w);
+      if(cols.length<2||!/^dep/i.test(cols[0].value)||!/^arr/i.test(cols.at(-1).value))continue;
+      if(labels.some(old=>Math.abs(old.y-band.y)<h*5))continue;
+      const top=Math.min(...cols.map(x=>x.y)),bottom=Math.max(...cols.map(x=>x.bottom));
+      const headerWords=words.filter(w=>w.y<bottom&&w.y>=top-h*5);
+      const gap=median(cols.slice(1).map((x,j)=>x.x-cols[j].x)),left=cols[0].x-gap/2;
+      const trainLabel=headerWords.filter(w=>/^train$/i.test(w.value)&&w.x<left).sort((a,b)=>a.x-b.x)[0];
+      if(!trainLabel)continue;
+      const mapped=cols.map((col,j)=>{
+        const lo=j?(cols[j-1].x+col.x)/2:left,hi=j===cols.length-1?col.x+gap/2:(cols[j+1].x+col.x)/2;
+        const tokens=headerWords.filter(w=>w.x>=lo&&w.x<hi&&w.y<col.y-tol*.35&&!isLabel(w)).sort((a,b)=>a.y-b.y||a.x-b.x);
+        let station=matchStation(tokens.map(w=>w.value).join(' '));
+        // A route banner can sit above a short header; try contiguous suffixes.
+        for(let start=1;!station&&start<tokens.length;start++)station=matchStation(tokens.slice(start).map(w=>w.value).join(' '));
+        return {...col,station,kind:/^arr/i.test(col.value)?'ARR':'DEP'};
+      });
+      if(mapped.some(x=>!x.station)||mapped[0].station.code===mapped.at(-1).station.code)continue;
+      labels.push({y:band.y,bottom,cols:mapped,trainX:trainLabel.x,left,gap});
+    }
+    if(!labels.length)throw Error('Could not map station headers. Upload a clear Train No. / station ARR/DEP table or Excel.');
+    const timePattern=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+    const sheets=[];
+    for(const [li,label] of labels.entries()){
+      const {cols,left,gap,trainX}=label,end=labels[li+1]?.y-h*5||Infinity;
+      const rows=[['Train No.','Train Name',...cols.map(x=>x.station.code+' '+x.kind)]];
+      for(const band of bands){
+        if(band.y<=label.bottom||band.y>=end)continue;
+        const ids=band.words.filter(w=>w.x<left&&Math.abs(w.x-trainX)<gap*.65&&/^\d{3,8}$/.test(w.value));
+        const timingWords=band.words.filter(w=>w.x>=left&&w.x<=cols.at(-1).x+gap/2&&(/[0-9]/.test(w.value)||/^[-–—]+$/.test(w.value)));
+        if(!ids.length){if(timingWords.filter(w=>timePattern.test(w.value)).length>=2)throw Error('A timing row has an unreadable train number.');continue;}
+        if(ids.length!==1||ids[0].conf<55)throw Error('Unreadable or ambiguous train number.');
+        const cells=Array(cols.length).fill(''),seen=new Set();
+        for(const w of timingWords){
+          let best=0;for(let j=1;j<cols.length;j++)if(Math.abs(w.x-cols[j].x)<Math.abs(w.x-cols[best].x))best=j;
+          if(Math.abs(w.x-cols[best].x)>gap*.48||seen.has(best))throw Error('Ambiguous timing column for train '+ids[0].value);
+          seen.add(best);
+          if(/^[-–—]+$/.test(w.value))continue;
+          if(!timePattern.test(w.value)||w.conf<55)throw Error('Unreadable time for train '+ids[0].value);
+          cells[best]=w.value;
+        }
+        if(!cells[0]||!cells.at(-1))throw Error('Missing terminal time for train '+ids[0].value);
+        for(let j=1;j<cols.length-1;j++)if(cols[j].station.code===cols[j+1].station.code&&Boolean(cells[j])!==Boolean(cells[j+1]))throw Error('Incomplete ARR/DEP for train '+ids[0].value);
+        rows.push([ids[0].value,'',...cells]);
+      }
+      if(rows.length>1)sheets.push({name:'OCR table '+(li+1),rows});
+    }
+    if(!sheets.length)throw Error('No complete train timing rows detected.');
+    return sheets;
+  }
+  async function detectPublicationFile(name,bytes,stations,trains){
+    const ext=name.toLowerCase().split('.').pop();
+    if(!['xlsx','pdf','png','jpg','jpeg'].includes(ext))throw Error('Upload Excel, PDF, PNG or JPEG.');
+    if(ext==='xlsx'||ext==='pdf'){
+      try{const parsed=await extractTimetable({name,bytes,stations,trains});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
+    }
+    const [fs,os,path,cp,util]=await Promise.all([import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
+    const run=util.promisify(cp.execFile),dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-publication-ocr-'));
+    try{
+      const file=path.join(dir,'input.'+ext);await fs.writeFile(file,bytes,{mode:0o600});
+      let images=[file];
+      if(ext==='pdf'){
+        if(!bytes.subarray(0,5).equals(Buffer.from('%PDF-')))throw Error('Invalid PDF.');
+        const {stdout}=await run('pdfinfo',[file],{timeout:6000,maxBuffer:128*1024});
+        const count=Number(stdout.match(/^Pages:\s+(\d+)/m)?.[1]);
+        if(!count||count>4)throw Error('Scanned PDFs must contain 1–4 pages.');
+        const prefix=path.join(dir,'page');
+        await run('pdftoppm',['-png','-scale-to','2600',file,prefix],{timeout:15000,maxBuffer:128*1024});
+        images=Array.from({length:count},(_,i)=>prefix+'-'+(i+1)+'.png');
+      }else publicationImageSize(bytes,ext);
+      const sheets=[];
+      for(const image of images){
+        const {stdout}=await run('tesseract',[image,'stdout','-l','eng','--psm','6','tsv'],{timeout:15000,maxBuffer:3*1024*1024,env:{...process.env,OMP_THREAD_LIMIT:'1'}});
+        sheets.push(...publicationOCRSheets(stdout,stations));
+      }
+      const parsed=parseScheduleSheets(sheets,stations,trains);return {...parsed,ocr:true};
+    }finally{await fs.rm(dir,{recursive:true,force:true});}
+  }
+
   let timetableRendering=false;
   async function renderTimetableImages(publication){
     if(timetableRendering)throw Error('Another timetable poster is rendering. Try again shortly.');
@@ -632,7 +765,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   let timetablePosting=false;
   async function tickTimetableDiscord(){
-    if(timetablePosting||timetableRendering)return;
+    if(timetablePosting||timetableRendering||publicationDetectBusy)return;
     const job=db.prepare("SELECT * FROM swift_timetable_discord_v1 WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
     if(!job)return;
     timetablePosting=true;let dispatched=false;
@@ -642,7 +775,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const config=timetableDiscordConfig();
       if(config.channelId!==job.channel_id||config.roleId!==job.role_id)throw Error('Announcement settings changed. Queue again with the new settings.');
       const choices=await announcementChoices();
-      if(!choices.channels.some(x=>x.id===job.channel_id)||job.role_id&&!choices.roles.some(x=>x.id===job.role_id))throw Error('Configured timetable channel or role is unavailable.');
+      if(!choices.channels.some(x=>x.id===job.channel_id)||timetableRoleIds(job.role_id).some(id=>!choices.roles.some(x=>x.id===id)))throw Error('Configured timetable channel or role is unavailable.');
       const files=await renderTimetableImages(publication);
       // One Discord message per text page; attach the matching direction poster
       // to its final text page. Only the first message can ping the selected role.
@@ -652,8 +785,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const textEmbed={...entry.embed,...(file?{image:{url:'attachment://'+file.name}}:{})};
         const embeds=i===0?[publication.embed,textEmbed]:[textEmbed];
         if(embeds.some(e=>e.description.length>4096)||embeds.reduce((n,e)=>n+(e.title||'').length+(e.description||'').length+(e.footer?.text||'').length,0)>6000)throw Error('Combined Discord embed text exceeds its limit.');
-        const role=i===0?job.role_id:'';
-        const payload={content:role?'<@&'+role+'>':'',embeds,allowed_mentions:{parse:[],roles:role?[role]:[]},attachments:file?[{id:0,filename:file.name,description:file.route.slice(0,1024)}]:[],nonce:crypto.createHash('sha256').update(job.history_id+':'+i).digest('hex').slice(0,24),enforce_nonce:true};
+        const roles=i===0?timetableRoleIds(job.role_id):[];
+        const payload={content:roles.map(role=>'<@&'+role+'>').join(' '),embeds,allowed_mentions:{parse:[],roles},attachments:file?[{id:0,filename:file.name,description:file.route.slice(0,1024)}]:[],nonce:crypto.createHash('sha256').update(job.history_id+':'+i).digest('hex').slice(0,24),enforce_nonce:true};
         return {payload,file};
       });
       let firstMessageId=null,sentCount=0;
@@ -2655,7 +2788,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           let services=0;
           if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId);
           recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services});
-          if(preview.mode==='calendar'){db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);if(!choices.some(c=>c.haltEdited))timetableAutoEnqueue(historyId);}
+          if(preview.mode==='calendar'){db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);}
           db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
           audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services');
           db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,revision:getCatalog().revision});
@@ -2675,10 +2808,43 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         }
         db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
         recordTimetable(admin,historyId,preview.name||'Timetable / halt adjustment','legacy',preview.baseDate,preview.baseDate,{candidates:choices.map(c=>({...calendarSnapshot(c),serviceDate:importDate(c,preview.baseDate,train(c.trainId))})),services:choices.length});
-        if(!choices.some(c=>c.haltEdited))timetableAutoEnqueue(historyId);
+
         audit(admin,'Imported timetable • '+choices.length+' trains updated • '+choices.map(c=>c.trainId).join(', ').slice(0,240));
         db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,historyId,revision:getCatalog().revision});
       }catch(error){db.exec('ROLLBACK');throw error;}
+    }
+
+
+    if(p==='/api/admin/timetable/publish-sources'&&req.method==='GET'){
+      await auth(req,true);
+      const latest=latestPublicationImport();
+      const uploads=db.prepare('SELECT id,name,start_date,end_date,created_at,body FROM swift_timetable_publication_sources_v1 ORDER BY created_at DESC LIMIT 50').all();
+      const items=[...(latest?[{...latest,source:'latest'}]:[]),...uploads.map(x=>({...x,source:'upload',trainCount:JSON.parse(x.body).candidates.length}))].map(x=>{
+        const job=timetableJob(x.id);const {body:unused,...rest}=x;
+        return {...rest,discord:job?{status:job.status,detail:job.detail,messageId:job.message_id}:null};
+      });
+      return send(res,200,{latestId:latest?.id||null,items});
+    }
+    if(p==='/api/admin/timetable/publish-detect'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
+      const date=String(input.date||''),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
+      if(!validDay(date))fail(400,'Choose the journey date for this publication.');
+      if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a supported file up to 2 MB.');
+      const bytes=Buffer.from(encoded,'base64');if(!bytes.length||bytes.length>2*1024*1024)fail(400,'Maximum upload size is 2 MB.');
+      if(publicationDetectBusy||timetableImportBusy||timetableRendering||timetablePosting)fail(429,'Another timetable operation is in progress.');
+      publicationDetectBusy=true;
+      try{
+        const catalog=getCatalog(),parsed=await detectPublicationFile(name,bytes,catalog.stations,catalog.trains.map(t=>({id:t.id,name:t.name})));
+        if(!parsed.candidates?.length||parsed.rejectedCount||parsed.rejected?.length)fail(400,'Detection incomplete: '+(parsed.rejected||[]).slice(0,5).map(x=>x.trainId+': '+x.reason).join('; ')+'. Review the original or use a clearer file.');
+        if(getCatalog().revision!==catalog.revision)fail(409,'Catalog changed during recognition; detect again.');
+        const candidates=parsed.candidates.map(c=>({...c,serviceDate:addDays(date,c.originDay||0),serviceEndDate:addDays(date,c.originDay||0)}));
+        const id=crypto.randomBytes(16).toString('hex');
+        db.prepare('INSERT INTO swift_timetable_publication_sources_v1(id,created_at,name,start_date,end_date,body) VALUES(?,?,?,?,?,?)').run(id,new Date().toISOString(),name,date,date,JSON.stringify({candidates,ocr:!!parsed.ocr,warnings:parsed.warnings||[]}));
+        // This source is intentionally separate from train schedules and bookings.
+        audit(admin,'Detected publication-only timetable '+id+' • '+candidates.length+' rows');
+        return send(res,200,{ok:true,historyId:id,trainCount:candidates.length,ocr:!!parsed.ocr,warnings:parsed.warnings||[]});
+      }catch(error){if(error.status)throw error;fail(400,String(error.message||error).slice(0,500));}
+      finally{publicationDetectBusy=false;}
     }
 
     if(p==='/api/admin/timetable/discord-config'&&req.method==='GET'){
@@ -2688,14 +2854,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/discord-config'&&req.method==='PUT'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
-      const channelId=String(input.channelId||''),roleId=String(input.roleId||''),automatic=input.automatic===true;
-      if((automatic||roleId)&&!channelId)fail(400,'Select a timetable channel.');
+      const channelId=String(input.channelId||''),roles=Array.isArray(input.roleIds)?input.roleIds.map(String):[];
+      if(roles.length>10||roles.some(id=>!snowflake(id))||new Set(roles).size!==roles.length)fail(400,'Select up to ten distinct valid roles.');
+      const roleId=roles.join(',');
+      if(roleId&&!channelId)fail(400,'Select a timetable channel.');
       if(channelId){
         const choices=await announcementChoices();
-        if(!choices.channels.some(x=>x.id===channelId)||roleId&&!choices.roles.some(x=>x.id===roleId))fail(400,'Select a valid channel and optional role from the Swift Rail server.');
+        if(!choices.channels.some(x=>x.id===channelId)||roles.some(id=>!choices.roles.some(x=>x.id===id)))fail(400,'Select a valid channel and optional roles from the Swift Rail server.');
       }
       db.exec('BEGIN IMMEDIATE');
-      try{setSetting('timetable_channel_id',channelId);setSetting('timetable_role_id',roleId);setSetting('timetable_auto_publish',automatic?'1':'0');audit(admin,'Timetable Discord publication settings updated');db.exec('COMMIT');}
+      try{setSetting('timetable_channel_id',channelId);setSetting('timetable_role_id',roleId);setSetting('timetable_auto_publish','0');audit(admin,'Timetable Discord publication settings updated');db.exec('COMMIT');}
       catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true});
     }
@@ -2707,6 +2875,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/discord-publish'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req),id=String(input.historyId||'');
+      if(input.reviewed!==true)fail(400,'Review the detected timings and confirm before publishing.');
       timetablePublication(id);
       const config=timetableDiscordConfig();
       if(!snowflake(config.channelId))fail(400,'Save a timetable Discord channel first.');
