@@ -557,7 +557,8 @@ async function readPDF(bytes,stations){
   }finally{await rm(dir,{recursive:true,force:true});}
 }
 export async function extractTimetable({name,bytes,stations,trains,options={}}){
-  if(!bytes?.length||bytes.length>MAX_BYTES)throw Error('Maximum file size is 2 MB');
+  const maxBytes=options.publicationUpload===true?12*1024*1024:MAX_BYTES;
+  if(!bytes?.length||bytes.length>maxBytes)throw Error('Maximum file size is '+(maxBytes/1024/1024)+' MB');
   const ext=text(name).toLowerCase().split('.').pop();
   if(ext!=='xlsx'&&ext!=='pdf')throw Error('Upload .xlsx or text-based .pdf only');
   return await new Promise((resolve,reject)=>{
