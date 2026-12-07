@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.3-schedule-preview-upload-fix';
+  window.SWIFT_RAIL_UI_VERSION = '25.4-schedule-publish-top-roles';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2503,12 +2503,33 @@
     const channel=selectField('Send schedule to',channels,data.channelId||'');
     const ping=selectField('Mention preferences',[{value:'none',label:'No ping — just send the message'},{value:'roles',label:'Ping selected roles'}],data.roleIds?.length?'roles':'none');
     const roleBox=el('div',undefined,'sr-card');
-    roleBox.style.cssText='max-height:240px;overflow:auto';
+    const roleSearch=field('Search Discord roles','','text');
+    roleSearch.input.placeholder='Search by role name…';
+    const count=el('p','','sr-note'),roleList=el('div');
+    roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px;max-height:280px;overflow:auto;padding:3px';
     const roles=[];
-    for(const role of data.roles||[]){
-      const f=field(role.name,(data.roleIds||[]).includes(role.id),'checkbox');
-      roles.push({id:role.id,input:f.input});roleBox.append(f.wrapper);
+    function refreshRoles(){
+      count.textContent=roles.filter(r=>r.input.checked).length+' / 10 roles selected';
+      const query=roleSearch.input.value.trim().toLowerCase();
+      for(const r of roles){
+        r.wrapper.style.display=r.name.toLowerCase().includes(query)?'flex':'none';
+        r.wrapper.style.borderColor=r.input.checked?'#ed9750':'var(--sr-ui-line,#596b83)';
+        r.wrapper.style.background=r.input.checked?'var(--sr-ui-control,#26374b)':'transparent';
+        r.wrapper.setAttribute('data-selected',String(r.input.checked));
+      }
     }
+    for(const role of data.roles||[]){
+      const wrapper=el('label'),input=el('input'),name=el('span',role.name);
+      input.type='checkbox';input.checked=(data.roleIds||[]).includes(role.id);
+      input.style.cssText='appearance:auto;width:18px;height:18px;flex:0 0 18px;margin:0;accent-color:#ed9750;cursor:pointer';
+      name.style.cssText='min-width:0;flex:1;overflow-wrap:anywhere;line-height:1.35;font-size:13px';
+      wrapper.style.cssText='display:flex;align-items:center;gap:10px;border:1px solid var(--sr-ui-line,#596b83);border-radius:10px;padding:10px;min-height:44px;box-sizing:border-box;cursor:pointer';
+      wrapper.append(input,name);roleList.append(wrapper);roles.push({id:role.id,name:role.name,input,wrapper});
+      input.addEventListener('change',()=>{if(roles.filter(r=>r.input.checked).length>10){input.checked=false;}refreshRoles();});
+    }
+    roleSearch.input.addEventListener('input',refreshRoles);
+    roleBox.append(roleSearch.wrapper,count,roleList,btn('Clear selected roles',()=>{for(const r of roles)r.input.checked=false;refreshRoles();}));
+    refreshRoles();
     function toggle(){roleBox.style.display=ping.input.value==='roles'?'':'none';}
     ping.input.addEventListener('change',toggle);toggle();
     const status=el('p','','sr-note');
@@ -2578,7 +2599,14 @@
     const out=page('Publish Train Schedule');
     out.append(el('p','Publish the complete train-by-train timetable as readable Discord text and direction-wise images. This section never edits the live booking timetable, existing tickets or train timings.','sr-note'));
     const source=el('div',undefined,'sr-card'),settingsPanel=el('div',undefined,'sr-card'),reviewPanel=el('div',undefined,'sr-card'),historyPanel=el('div',undefined,'sr-card');
-    out.append(source,settingsPanel,reviewPanel,historyPanel);
+    const publishPanel=el('div',undefined,'sr-card');
+    publishPanel.style.cssText='border:1px solid #ed9750;position:relative';
+    function resetPublish(message='Detect a timetable and review its preview below to enable publishing.'){
+      publishPanel.replaceChildren(el('h3','Publish Train Schedule'),el('p',message,'sr-note'));
+      const disabled=btn('Publish Train Schedule to Discord',()=>{},'primary');disabled.disabled=true;publishPanel.append(disabled);
+    }
+    resetPublish();
+    out.append(publishPanel,source,settingsPanel,reviewPanel,historyPanel);
     void timetableDiscordSettings(settingsPanel,request).catch(e=>{if(request===version)settingsPanel.replaceChildren(el('p',e.message||'Discord settings unavailable.','sr-error'),btn('Retry',()=>timetableDiscordSettings(settingsPanel,request)));});
     source.append(el('h3','Choose timetable source'));
     const mode=selectField('Source',[{value:'latest',label:'Import from latest timetable'},{value:'upload',label:'Upload image / PDF / Excel'},{value:'paste',label:'Paste image from clipboard'}],'latest');
@@ -2638,7 +2666,7 @@
     const note=el('p','');
     const form=el('div');form.append(latestInfo,file.wrapper,paste,journey.wrapper,note);
     const syncMode=()=>{const m=mode.input.value;latestInfo.style.display=m==='latest'?'':'none';file.wrapper.style.display=m==='upload'?'':'none';paste.style.display=m==='paste'?'':'none';journey.wrapper.style.display=m==='latest'?'none':'';note.textContent=m==='latest'?'Uses the most recent applied timetable snapshot.':'Recognition requires a clear table with train numbers and station ARR/DEP columns. Review every train before sending.';};
-    mode.input.addEventListener('change',syncMode);syncMode();
+    mode.input.addEventListener('change',()=>{syncMode();resetPublish();});syncMode();
     let items=[],latestId=null,selected=null,busy=false;
     async function loadSources(){
       const data=await api('/api/admin/timetable/publish-sources');if(request!==version)return;
@@ -2658,26 +2686,38 @@
     }
     async function selectSource(id,detected=null){
       if(busy)return;
-      busy=true;selected=id;
+      busy=true;selected=id;resetPublish('Loading timetable preview…');
       const item=items.find(x=>x.id===id)||{id};
       reviewPanel.replaceChildren(el('h3','Review & publish'),el('p',detected?detected.trainCount+' train timings detected'+(detected.ocr?' using image recognition.':' from the file.'):'Loading the selected timetable.','sr-note'));
       if(detected?.warnings?.length)reviewPanel.append(el('p',detected.warnings.join('\n'),'sr-note'));
       const preview=el('div');reviewPanel.append(preview);
       try{
         const result=await timetableDiscordPreview(preview,item,request);
-        if(!result||request!==version||selected!==id)return;
+        if(!result||request!==version||selected!==id){resetPublish('Preview unavailable. Detect again before publishing.');return;}
         const current=items.find(x=>x.id===id)?.discord;
-        reviewPanel.append(el('p','Verify all '+result.trainCount+' detected train timings against the original schedule. The preview includes the actual Discord text and generated images.','sr-note'));
-        if(current&&!['failed'].includes(current.status)){reviewPanel.append(el('p','This source already has a '+current.status+' publication. Refresh status to check it.','sr-note'));return;}
-        const reviewed=field('I have checked all train numbers, routes, dates and times against the original timetable.',false,'checkbox');
-        const send=btn('Publish Train Schedule to Discord',async()=>{
-          if(!reviewed.input.checked)throw Error('Confirm the timing review before publishing.');
-          if(!confirm('Send this timetable to the saved Discord channel with the saved ping preferences?'))return;
+        const summary='Review all '+result.trainCount+' train timings in the preview below.';
+        reviewPanel.prepend(el('p',summary,'sr-note'));
+        publishPanel.replaceChildren(el('h3','Publish Train Schedule'),el('p',summary,'sr-note'));
+        if(current&&!['failed','sent'].includes(current.status)){
+          resetPublish('Publication status: '+current.status+'. Refresh history before attempting another send.');return;
+        }
+        const repeat=current?.status==='sent';
+        if(repeat)publishPanel.append(el('p','Already published. You may explicitly publish a new copy. Previous Discord messages will remain unchanged.','sr-note'));
+        const reviewed=el('input');reviewed.type='checkbox';reviewed.style.cssText='appearance:auto;width:18px;height:18px;flex:0 0 18px;margin:0;accent-color:#ed9750';
+        const check=el('label');check.style.cssText='display:flex;align-items:center;gap:10px;padding:8px 0;cursor:pointer';
+        check.append(reviewed,el('span','I have checked all train numbers, routes, dates and times.'));
+        const send=btn(repeat?'Publish Again to Discord':'Publish Train Schedule to Discord',async()=>{
+          if(!reviewed.checked)throw Error('Confirm the timing review before publishing.');
+          if(!confirm(repeat?'Publish a NEW copy to the saved Discord channel? Previous messages remain unchanged and selected roles will be pinged again.':'Send this timetable to the saved Discord channel with the saved ping preferences?'))return;
           send.disabled=true;
-          try{const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:id,reviewed:true});showMessage(reviewPanel,'Publication '+result.status+'. Refresh delivery history to check the result.',true);await loadSources();}
-          catch(e){send.disabled=false;throw e;}
+          try{
+            const result=await api('/api/admin/timetable/discord-publish','POST',{historyId:id,reviewed:true,republish:repeat,expectedMessageId:repeat?current.messageId:undefined});
+            resetPublish('Publication '+result.status+'. Refresh delivery history to check the result.');
+            await loadSources();
+          }catch(e){send.disabled=!reviewed.checked;throw e;}
         },'primary');
-        reviewPanel.append(reviewed.wrapper,send);
+        send.disabled=true;reviewed.addEventListener('change',()=>{send.disabled=!reviewed.checked;});
+        publishPanel.append(check,send,btn('View timetable preview',()=>reviewPanel.scrollIntoView({behavior:'smooth',block:'start'})));
       }finally{busy=false;}
     }
     const detect=btn('Detect timetable & preview',async()=>{
@@ -2690,7 +2730,7 @@
       if(!selectedFiles.length)throw Error('Choose a file or paste an image.');
       if(selectedFiles.length>40)throw Error('Select up to 40 files per publication.');
       if(!journey.input.value)throw Error('Select the journey date.');
-      busy=true;detect.disabled=true;
+      busy=true;detect.disabled=true;resetPublish('Detecting timetable…');
       reviewPanel.replaceChildren(el('h3','Detecting timetable'),el('p','Reading train numbers, stations and timings…','sr-note'));
       let result;
       try{
