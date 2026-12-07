@@ -2509,7 +2509,7 @@
       const f=field(role.name,(data.roleIds||[]).includes(role.id),'checkbox');
       roles.push({id:role.id,input:f.input});roleBox.append(f.wrapper);
     }
-    function toggle(){roleBox.hidden=ping.input.value!=='roles';}
+    function toggle(){roleBox.style.display=ping.input.value==='roles'?'':'none';}
     ping.input.addEventListener('change',toggle);toggle();
     const status=el('p','','sr-note');
     const save=btn('Save channel & ping settings',async()=>{
@@ -2578,25 +2578,25 @@
     void timetableDiscordSettings(settingsPanel,request).catch(e=>{if(request===version)settingsPanel.replaceChildren(el('p',e.message||'Discord settings unavailable.','sr-error'),btn('Retry',()=>timetableDiscordSettings(settingsPanel,request)));});
     source.append(el('h3','Choose timetable source'));
     const mode=selectField('Source',[{value:'latest',label:'Import from latest timetable'},{value:'upload',label:'Upload image / PDF / Excel'},{value:'paste',label:'Paste image from clipboard'}],'latest');
-    const file=field('Upload timetable','','file');file.input.accept='.png,.jpg,.jpeg,.pdf,.xlsx,image/png,image/jpeg,application/pdf';
+    const file=field('Upload timetable','','file');file.input.accept='.png,.jpg,.jpeg,.webp,.pdf,.xlsx,image/png,image/jpeg,image/webp,application/pdf';
     const journey=field('Date of journey (IST)',new Date(Date.now()+19800000).toISOString().slice(0,10),'date');
     const paste=el('div',undefined,'sr-card');paste.tabIndex=0;paste.setAttribute('role','region');paste.setAttribute('aria-label','Paste timetable screenshot here');
     paste.style.cssText='border:2px dashed #e85d04;padding:20px;text-align:center;cursor:text';
-    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','PNG or JPEG, maximum 2 MB.','sr-note'));
+    paste.append(el('strong','Click here, then Ctrl+V / paste image'),el('p','PNG, JPEG or WebP, maximum 2 MB.','sr-note'));
     let pasted=null;
     paste.addEventListener('paste',event=>{
-      const item=[...(event.clipboardData?.items||[])].find(x=>['image/png','image/jpeg'].includes(x.type));
+      const item=[...(event.clipboardData?.items||[])].find(x=>['image/png','image/jpeg','image/webp'].includes(x.type));
       if(!item)return;
       event.preventDefault();const blob=item.getAsFile();
       if(!blob)return;
       if(blob.size>2*1024*1024){pasted=null;paste.replaceChildren(el('p','Image exceeds 2 MB. Use a smaller screenshot.','sr-error'));return;}
-      pasted=new File([blob],'pasted-timetable.'+(blob.type==='image/jpeg'?'jpg':'png'),{type:blob.type});
+      pasted=new File([blob],'pasted-timetable.'+(blob.type==='image/jpeg'?'jpg':blob.type==='image/webp'?'webp':'png'),{type:blob.type});
       paste.replaceChildren(el('strong','Image pasted successfully'),el('p',Math.ceil(blob.size/1024)+' KB • Ready to detect','sr-note'));
     });
     const latestInfo=el('p','Loading latest timetable…','sr-note');
     const note=el('p','');
     const form=el('div');form.append(latestInfo,file.wrapper,paste,journey.wrapper,note);
-    const syncMode=()=>{const m=mode.input.value;latestInfo.hidden=m!=='latest';file.wrapper.hidden=m!=='upload';paste.hidden=m!=='paste';journey.wrapper.hidden=m==='latest';note.textContent=m==='latest'?'Uses the most recent applied timetable snapshot.':'Recognition requires a clear table with train numbers and station ARR/DEP columns. Review every train before sending.';};
+    const syncMode=()=>{const m=mode.input.value;latestInfo.style.display=m==='latest'?'':'none';file.wrapper.style.display=m==='upload'?'':'none';paste.style.display=m==='paste'?'':'none';journey.wrapper.style.display=m==='latest'?'none':'';note.textContent=m==='latest'?'Uses the most recent applied timetable snapshot.':'Recognition requires a clear table with train numbers and station ARR/DEP columns. Review every train before sending.';};
     mode.input.addEventListener('change',syncMode);syncMode();
     let items=[],latestId=null,selected=null,busy=false;
     async function loadSources(){
