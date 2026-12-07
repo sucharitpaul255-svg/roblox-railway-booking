@@ -519,7 +519,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const embed={title:'🚆 SWIFT RAIL | PASSENGER TIMETABLE',description,color:0xe85d04,footer:{text:'Swift Rail • Official Passenger Timetable'}};
     return {embed,pages,trainCount:rows.length,dateText};
   }
+  let timetableRendering=false;
   async function renderTimetableImages(publication){
+    if(timetableRendering)throw Error('Another timetable poster is rendering. Try again shortly.');
+    timetableRendering=true;
+    try{
     // PDFKit and Poppler are already deployed for the existing ticket/import features.
     const [{default:PDFDocument},fs,os,path,cp,util]=await Promise.all([import('pdfkit'),import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
     const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-poster-'));
@@ -536,14 +540,24 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         };
         const values=page.rows.map(cellText);
         doc.font('Helvetica-Bold').fontSize(12);
-        const headerH=Math.max(52,...cols.map(col=>doc.heightOfString(col.label,{width:col.w-12})+16));
-        doc.font('Helvetica').fontSize(12);
-        const rowHeights=values.map(row=>Math.max(30,...row.map((v,i)=>doc.heightOfString(v,{width:cols[i].w-12})+12)));
+        // Conservative wrapping measure independent of PDFKit's current page.
+        const wrappedHeight=(text,width)=>{
+          let count=1,line='';
+          for(const word of String(text).split(/\s+/)){
+            const next=line?line+' '+word:word;
+            if(doc.widthOfString(next)<=width){line=next;continue;}
+            if(line){count++;line='';}
+            for(const ch of word){if(line&&doc.widthOfString(line+ch)>width){count++;line='';}line+=ch;}
+          }
+          return count*17;
+        };
+        const headerH=Math.max(52,...cols.map(col=>wrappedHeight(col.label,col.w-12)+16));
+        doc.font('Helvetica-Bold').fontSize(12);
+        const rowHeights=values.map(row=>Math.max(30,...row.map((v,i)=>wrappedHeight(v,cols[i].w-12)+12)));
         const H=162+headerH+rowHeights.reduce((a,b)=>a+b,0)+64;
         doc.addPage({size:[W,H],margin:0});
         doc.rect(0,0,W,H).fill('#fff8ee');
-        doc.rect(20,18,55,55).fill('#e85d04');
-        doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(25).text('SR',20,31,{width:55,align:'center',lineBreak:false});
+        doc.image(Buffer.from(SWIFT_RAIL_BADGE_PNG,'base64'),20,15,{fit:[58,58],align:'center',valign:'center'});
         doc.fillColor('#d94f00').font('Helvetica-Bold').fontSize(30).text('SWIFT RAIL',89,16,{lineBreak:false});
         doc.fillColor('#17212c').fontSize(19).text('Passenger Timetable',90,51,{lineBreak:false});
         doc.rect(20,86,total,42).fill('#d94f00');
@@ -576,13 +590,15 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const bytes=await fs.readFile(prefix+'.png');
         if(bytes.length>8*1024*1024)throw Error('Timetable poster exceeds 8 MB.');
         files.push({name:'swift-rail-timetable-'+String(index+1).padStart(2,'0')+'.png',bytes,route:page.from+' → '+page.to});
+        if(files.reduce((sum,f)=>sum+f.bytes.length,0)>8*1024*1024)throw Error('Combined timetable images exceed 8 MB. Publish smaller imports.');
       }
       return files;
     }finally{await fs.rm(dir,{recursive:true,force:true});}
+    }finally{timetableRendering=false;}
   }
   let timetablePosting=false;
   async function tickTimetableDiscord(){
-    if(timetablePosting)return;
+    if(timetablePosting||timetableRendering)return;
     const job=db.prepare("SELECT * FROM swift_timetable_discord_v1 WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
     if(!job)return;
     timetablePosting=true;let dispatched=false;
@@ -594,7 +610,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const choices=await announcementChoices();
       if(!choices.channels.some(x=>x.id===job.channel_id)||job.role_id&&!choices.roles.some(x=>x.id===job.role_id))throw Error('Configured timetable channel or role is unavailable.');
       const files=await renderTimetableImages(publication);
-      const embeds=[publication.embed,...files.map(f=>({color:0xe85d04,title:f.route,image:{url:'attachment://'+f.name}}))];
+      const embeds=[publication.embed,...files.map(f=>({color:0xe85d04,title:f.route.slice(0,256),image:{url:'attachment://'+f.name}}))];
       const payload={content:job.role_id?'<@&'+job.role_id+'>':'',embeds,allowed_mentions:{parse:[],roles:job.role_id?[job.role_id]:[]},attachments:files.map((f,i)=>({id:i,filename:f.name,description:f.route})),nonce:job.history_id.slice(0,24),enforce_nonce:true};
       const form=new FormData();form.append('payload_json',JSON.stringify(payload));
       for(const [i,f] of files.entries())form.append('files['+i+']',new Blob([f.bytes],{type:'image/png'}),f.name);
@@ -2632,7 +2648,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/admin/timetable/discord-preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req);
       const publication=timetablePublication(String(input.historyId||''));
-      return send(res,200,{...publication,config:timetableDiscordConfig()});
+      const images=input.images===true?(await renderTimetableImages(publication)).map(f=>({name:f.name,route:f.route,data:f.bytes.toString('base64')})):null;
+      return send(res,200,{...publication,images,config:timetableDiscordConfig()});
     }
     if(p==='/api/admin/timetable/discord-publish'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);const input=await body(req),id=String(input.historyId||'');
