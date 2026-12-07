@@ -2222,27 +2222,80 @@
     const state=await api('/api/admin/automation');if(request!==version)return;
     const out=page('Booking OPEN/CLOSED');
     out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',state.open?'sr-good':'sr-error'));
-    out.append(el('p',state.schedule?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
+    out.append(el('p',state.scheduleMode==='scheduled'?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
+    const manualJourney=field('Select date of journey',state.schedule?.journeyDate||'','date');
     const panel=el('div',undefined,'sr-card');
-    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button disables the saved schedule. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
+    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button cancels all upcoming and active scheduled windows; history is retained. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
     const manual=async open=>{
-      if(state.schedule&&!confirm('Switch to manual mode and disable the current booking schedule?'))return;
-      const result=await api('/api/admin/booking-status','PUT',{open});
+      if(state.scheduleMode==='scheduled'&&!confirm('Switch to manual mode and cancel all upcoming and active booking schedules?'))return;
+      const result=await api('/api/admin/booking-status','PUT',{open,journeyDate:manualJourney.input.value});
       await changeTab('booking-status');
       showMessage($('sr-content'),result.message||(result.announcement==='sent'?'Booking status saved and Discord announcement sent.':'Manual booking mode saved.'),true);
     };
-    panel.append(row(btn('Open bookings now',()=>manual(true),'primary'),btn('Close bookings now',()=>manual(false),'danger')));
+    panel.append(manualJourney.wrapper,row(btn('Open bookings now',()=>manual(true),'primary'),btn('Close bookings now',()=>manual(false),'danger')));
     out.append(panel);
     const scheduled=el('div',undefined,'sr-card');
-    const opens=field('Opening date & time (IST)',state.schedule?.opens||'','datetime-local');
-    const closes=field('Closing date & time (IST)',state.schedule?.closes||'','datetime-local');
-    scheduled.append(el('h3','Automatic booking window'),el('p','The website automatically opens and closes at the chosen date and time, including after a server restart. During scheduled closure, both General and Duty Pass bookings are blocked.','sr-note'),grid(opens.wrapper,closes.wrapper),btn('Save booking schedule',async()=>{
-      if(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)throw Error('Enter a closing date and time after opening.');
-      await api('/api/admin/booking-schedule','PUT',{opens:opens.input.value,closes:closes.input.value});
-      await changeTab('booking-status');showMessage($('sr-content'),'IST booking schedule saved.',true);
-    },'primary'));
-    if(state.schedule)scheduled.append(el('p','Current window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
+    const opens=field('Opening date & time (IST)','','datetime-local');
+    const closes=field('Closing date & time (IST)','','datetime-local');
+    const journey=field('Select date of journey','','date');
+    let editingId=null;
+    const formTitle=el('h3','Create booking schedule');
+    const saveButton=btn('Save new booking schedule',async()=>{
+      if(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value||!journey.input.value)throw Error('Enter valid opening, closing and journey dates.');
+      await api('/api/admin/booking-schedule','PUT',{id:editingId,opens:opens.input.value,closes:closes.input.value,journeyDate:journey.input.value});
+      await changeTab('booking-status');showMessage($('sr-content'),'Schedule saved. Use Edit sent embeds to update existing Discord messages.',true);
+    },'primary');
+    const resetForm=()=>{
+      editingId=null;opens.input.value='';closes.input.value='';journey.input.value='';
+      formTitle.textContent='Create booking schedule';saveButton.textContent='Save new booking schedule';
+      previewMode.input.value='scheduled';schedulePreview();
+    };
+    scheduled.append(formTitle,el('p','Create multiple non-overlapping IST booking windows. Booking automatically opens and closes even after a restart. Journey date is displayed in Discord announcements.','sr-note'),grid(opens.wrapper,closes.wrapper,journey.wrapper),row(saveButton,btn('New / clear form',resetForm)));
+    if(state.schedule)scheduled.append(el('p','Current / next window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
     out.append(scheduled);
+    const history=el('div',undefined,'sr-card');
+    history.append(el('h3','Saved booking schedules'),el('p','Edit a schedule or cancel/delete a single window. Edit sent embeds changes the original Discord messages without posting again.','sr-note'));
+    const rows=(state.schedules||[]).slice().sort((a,b)=>b.openAt-a.openAt);
+    if(!rows.length)history.append(el('p','No saved booking schedules.','sr-note'));
+    for(const item of rows){
+      const entry=el('div',undefined,'sr-card');
+      entry.append(el('strong',item.status+' • '+(item.journeyDate||'Journey date not set')),el('p',item.opens.replace('T',' ')+' → '+item.closes.replace('T',' ')+' IST','sr-note'));
+      for(const kind of ['open','close']){
+        const message=item[kind+'Message'],error=item[kind+'Error'];
+        entry.append(el('p',(kind==='open'?'Opening':'Closing')+' embed: '+(message?'Saved message ID '+message.messageId:error?'Failed: '+error:item[kind+'Attempted']?'No stored message ID (use legacy link below).':'Not sent yet'),'sr-note'));
+      }
+      const actions=row(btn('Edit schedule',()=>{
+        editingId=item.id;opens.input.value=item.opens;closes.input.value=item.closes;journey.input.value=item.journeyDate||'';
+        formTitle.textContent='Edit '+item.status.toLowerCase()+' schedule';saveButton.textContent='Save changes';
+        previewMode.input.value='scheduled';schedulePreview();scheduled.scrollIntoView({block:'start',behavior:'smooth'});
+      }));
+      if(!item.cancelledAt&&(item.openMessage||item.closeMessage))actions.append(btn('Edit sent embeds',async()=>{
+        if(!confirm('Update the original Discord embed(s) using the saved schedule and journey date? No new message will be sent.'))return;
+        const result=await api('/api/admin/booking-schedule-message','POST',{id:item.id});
+        showMessage(out,result.ok?'Updated '+result.edited+' existing Discord embed(s).':'Updated '+result.edited+' embed(s). '+(result.errors||[]).join('; '),!!result.ok);
+      },'primary'));
+      if(['Active','Upcoming'].includes(item.status))actions.append(btn('Cancel schedule',async()=>{
+        if(!confirm('Cancel this booking window? Existing tickets and Discord messages will not be deleted.'))return;
+        await api('/api/admin/booking-schedule','DELETE',{id:item.id,action:'cancel'});
+        await changeTab('booking-status');showMessage($('sr-content'),'Schedule cancelled. Existing tickets unchanged.',true);
+      },'danger'));
+      if(item.status!=='Active')actions.append(btn('Delete schedule',async()=>{
+        if(!confirm('Permanently remove this saved schedule? Existing tickets and Discord messages will not be deleted.'))return;
+        await api('/api/admin/booking-schedule','DELETE',{id:item.id,action:'delete'});
+        await changeTab('booking-status');showMessage($('sr-content'),'Schedule deleted.',true);
+      },'danger'));
+      entry.append(actions);history.append(entry);
+    }
+    out.append(history);
+    const legacy=el('div',undefined,'sr-card');
+    const oldLink=field('Discord message link','','url'),oldDate=field('Select date of journey','','date');
+    legacy.append(el('h3','Edit an older Discord announcement'),el('p','For messages sent before this upgrade, copy the original Discord message link. Its original booking times are preserved; the new template and journey date are applied in place. No new message or role ping is sent.','sr-note'),oldLink.wrapper,oldDate.wrapper,btn('Update original embed',async()=>{
+      if(!oldLink.input.value||!oldDate.input.value)throw Error('Enter the original message link and journey date.');
+      if(!confirm('Edit this original Discord booking announcement without sending a new message?'))return;
+      await api('/api/admin/booking-schedule-message','POST',{legacy:true,link:oldLink.input.value,journeyDate:oldDate.input.value});
+      showMessage(out,'Original Discord announcement updated in place.',true);
+    },'primary'));
+    out.append(legacy);
     const preview=el('div',undefined,'sr-card');
     preview.append(el('h3','Discord announcement preview'),el('p','Preview the exact opening and closing message templates. No Discord messages are sent from this panel. Scheduled previews update as you change the dates.','sr-note'));
     const previewMode=selectField('Preview mode',[{value:'scheduled',label:'Automatic booking window'},{value:'manual',label:'Manual opening / closing'}],'scheduled');
@@ -2270,7 +2323,7 @@
     async function refreshPreview(){
       if(request!==version||!preview.isConnected)return;
       const id=++previewRequest,mode=previewMode.input.value;
-      const payload={mode,opens:opens.input.value,closes:closes.input.value};
+      const payload={mode,opens:opens.input.value,closes:closes.input.value,journeyDate:mode==='manual'?manualJourney.input.value:journey.input.value};
       if(mode==='scheduled'&&(!payload.opens||!payload.closes||payload.opens>=payload.closes)){
         previewPending=false;
         previewArea.replaceChildren(el('p','Choose a valid opening and closing date/time to preview the scheduled messages.','sr-note'));return;
@@ -2305,7 +2358,8 @@
       previewArea.replaceChildren(el('p','Updating preview…','sr-note'));
       previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},800);
     }
-    for(const input of [opens.input,closes.input])input.addEventListener('input',()=>{previewMode.input.value='scheduled';schedulePreview();});
+    for(const input of [opens.input,closes.input,journey.input])input.addEventListener('input',()=>{previewMode.input.value='scheduled';schedulePreview();});
+    manualJourney.input.addEventListener('input',()=>{previewMode.input.value='manual';schedulePreview();});
     previewMode.input.addEventListener('change',schedulePreview);
     const refreshButton=btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();});
     preview.append(previewMode.wrapper,refreshButton,previewArea);
