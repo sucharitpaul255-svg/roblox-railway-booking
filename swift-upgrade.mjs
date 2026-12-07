@@ -455,9 +455,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     db.prepare("INSERT OR IGNORE INTO swift_timetable_discord_v1(history_id,channel_id,role_id,status,updated_at) VALUES(?,?,?,'pending',?)").run(id,config.channelId,config.roleId||'',Date.now());
     return true;
   }
-  function timetableAutoEnqueue(id){
-    // Publication is now initiated exclusively from its own admin tab.
-  }
   function timetableJobStatus(id,status,detail='',messageId=null){
     db.prepare('UPDATE swift_timetable_discord_v1 SET status=?,detail=?,message_id=?,updated_at=? WHERE history_id=?').run(status,String(detail).slice(0,300),messageId,Date.now(),id);
   }
@@ -560,6 +557,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   let publicationDetectBusy=false;
   function publicationImageSize(bytes,ext){
     let w=0,h=0;
+    if(ext==='webp'){
+      if(bytes.length<12||bytes.toString('ascii',0,4)!=='RIFF'||bytes.toString('ascii',8,12)!=='WEBP')throw Error('Invalid WebP image.');
+      return; // Pillow independently verifies dimensions before decoding.
+    }
     if(ext==='png'){
       if(bytes.length<24||bytes.readUInt32BE(0)!==0x89504e47||bytes.toString('ascii',12,16)!=='IHDR')throw Error('Invalid PNG image.');
       w=bytes.readUInt32BE(16);h=bytes.readUInt32BE(20);
@@ -601,12 +602,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(last&&Math.abs(w.y-last.y)<=tol){last.words.push(w);last.y=last.words.reduce((n,v)=>n+v.y,0)/last.words.length;}
       else bands.push({y:w.y,words:[w]});
     }
-    const labels=[],isLabel=w=>/^(arr|arrival|dep|departure)$/i.test(w.value.replace(/[.:]/g,''));
+    const labels=[],isLabel=w=>/^(arr|are|arh|arrival|dep|departure)$/i.test(w.value.replace(/[.:]/g,''));
     for(const band of bands){
       if(!band.words.some(isLabel))continue;
       const nearby=words.filter(w=>Math.abs(w.y-band.y)<=h*2.2&&isLabel(w)).sort((a,b)=>a.x-b.x);
       const cols=[];for(const w of nearby)if(!cols.some(v=>Math.abs(v.x-w.x)<h*1.1))cols.push(w);
-      if(cols.length<2||!/^dep/i.test(cols[0].value)||!/^arr/i.test(cols.at(-1).value))continue;
+      if(cols.length<2||!/^dep/i.test(cols[0].value)||!/^ar[reh]/i.test(cols.at(-1).value))continue;
       if(labels.some(old=>Math.abs(old.y-band.y)<h*5))continue;
       const top=Math.min(...cols.map(x=>x.y)),bottom=Math.max(...cols.map(x=>x.bottom));
       const headerWords=words.filter(w=>w.y<bottom&&w.y>=top-h*5);
@@ -615,11 +616,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!trainLabel)continue;
       const mapped=cols.map((col,j)=>{
         const lo=j?(cols[j-1].x+col.x)/2:left,hi=j===cols.length-1?col.x+gap/2:(cols[j+1].x+col.x)/2;
-        const tokens=headerWords.filter(w=>w.x>=lo&&w.x<hi&&w.y<col.y-tol*.35&&!isLabel(w)).sort((a,b)=>a.y-b.y||a.x-b.x);
+        const tokens=headerWords.filter(w=>w.x>=lo&&w.x<hi&&w.y<col.y-tol*.35&&!isLabel(w)&&/[a-z]{2,}/i.test(w.value)).sort((a,b)=>a.y-b.y||a.x-b.x);
         let station=matchStation(tokens.map(w=>w.value).join(' '));
         // A route banner can sit above a short header; try contiguous suffixes.
-        for(let start=1;!station&&start<tokens.length;start++)station=matchStation(tokens.slice(start).map(w=>w.value).join(' '));
-        return {...col,station,kind:/^arr/i.test(col.value)?'ARR':'DEP'};
+        for(let length=tokens.length-1;!station&&length>0;length--)for(let start=0;!station&&start+length<=tokens.length;start++)station=matchStation(tokens.slice(start,start+length).map(w=>w.value).join(' '));
+        return {...col,station,kind:/^ar[reh]/i.test(col.value)?'ARR':'DEP'};
       });
       if(mapped.some(x=>!x.station)||mapped[0].station.code===mapped.at(-1).station.code)continue;
       labels.push({y:band.y,bottom,cols:mapped,trainX:trainLabel.x,left,gap});
@@ -633,7 +634,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       for(const band of bands){
         if(band.y<=label.bottom||band.y>=end)continue;
         const ids=band.words.filter(w=>w.x<left&&Math.abs(w.x-trainX)<gap*.65&&/^\d{3,8}$/.test(w.value));
-        const timingWords=band.words.filter(w=>w.x>=left&&w.x<=cols.at(-1).x+gap/2&&(/[0-9]/.test(w.value)||/^[-–—]+$/.test(w.value)));
+        const timingWords=band.words.filter(w=>w.x>=left&&w.x<=cols.at(-1).x+gap/2&&(/[0-9]/.test(w.value)||/^[-–—_=]+$/.test(w.value)));
         if(!ids.length){if(timingWords.filter(w=>timePattern.test(w.value)).length>=2)throw Error('A timing row has an unreadable train number.');continue;}
         if(ids.length!==1||ids[0].conf<55)throw Error('Unreadable or ambiguous train number.');
         const cells=Array(cols.length).fill(''),seen=new Set();
@@ -641,7 +642,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           let best=0;for(let j=1;j<cols.length;j++)if(Math.abs(w.x-cols[j].x)<Math.abs(w.x-cols[best].x))best=j;
           if(Math.abs(w.x-cols[best].x)>gap*.48||seen.has(best))throw Error('Ambiguous timing column for train '+ids[0].value);
           seen.add(best);
-          if(/^[-–—]+$/.test(w.value))continue;
+          if(/^[-–—_=]+$/.test(w.value))continue;
           if(!timePattern.test(w.value)||w.conf<55)throw Error('Unreadable time for train '+ids[0].value);
           cells[best]=w.value;
         }
@@ -656,7 +657,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   async function detectPublicationFile(name,bytes,stations,trains){
     const ext=name.toLowerCase().split('.').pop();
-    if(!['xlsx','pdf','png','jpg','jpeg'].includes(ext))throw Error('Upload Excel, PDF, PNG or JPEG.');
+    if(!['xlsx','pdf','png','jpg','jpeg','webp'].includes(ext))throw Error('Upload Excel, PDF, PNG, JPEG or WebP.');
     if(ext==='xlsx'||ext==='pdf'){
       try{const parsed=await extractTimetable({name,bytes,stations,trains});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
     }
@@ -675,8 +676,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         images=Array.from({length:count},(_,i)=>prefix+'-'+(i+1)+'.png');
       }else publicationImageSize(bytes,ext);
       const sheets=[];
-      for(const image of images){
-        const {stdout}=await run('tesseract',[image,'stdout','-l','eng','--psm','6','tsv'],{timeout:15000,maxBuffer:3*1024*1024,env:{...process.env,OMP_THREAD_LIMIT:'1'}});
+      for(const [index,image] of images.entries()){
+        const cleaned=path.join(dir,'clean-'+index+'.png');
+        await run('python3',['-c',"from PIL import Image\nimport numpy as np,sys\nim=Image.open(sys.argv[1])\nw,h=im.size\nif not w or not h or w>5000 or h>5000 or w*h>12000000:\n    raise ValueError('Image exceeds safe dimensions')\nim.thumbnail((2400,2400))\na=np.asarray(im.convert('RGB')).astype(np.int16)\nr,g,b=a.transpose(2,0,1)\norange=(r>g+40)&(r>b+50)&(r>105)\nheader=orange.mean(axis=1)>.40\nblack=(r+g+b<390)&~orange\nblack[header]=((r[header]>210)&(g[header]>200)&(b[header]>180))\nline=(r+g+b<650)&(abs(r-b)<80)\ndef groups(a):\n    if not len(a): return []\n    out=[[a[0]]]\n    for v in a[1:]:\n        if v-out[-1][-1]<=3: out[-1].append(v)\n        else: out.append([v])\n    return [int(np.median(x)) for x in out]\nys=groups(np.flatnonzero(line.mean(axis=1)>.65))\nxs=groups(np.flatnonzero(line.mean(axis=0)>.30))\n# Grid removal applies only when a plausible table is present.\nif len(xs)>=4 and len(ys)>=3:\n    for y in ys: black[max(0,y-3):y+4,:]=False\n    for x in xs: black[:,max(0,x-3):x+4]=False\n    for y0,y1 in zip(ys,ys[1:]):\n        if y1-y0<14 or y1-y0>120: continue\n        for x0,x1 in zip(xs,xs[1:]):\n            if x1-x0<28 or x0==xs[1]: continue\n            cell=black[y0+5:y1-4,x0+5:x1-4].copy()\n            if not cell.size or not cell.any(): continue\n            iy,ix=np.nonzero(cell)\n            crop=cell[iy.min():iy.max()+1,ix.min():ix.max()+1]\n            black[y0+4:y1-3,x0+4:x1-3]=False\n            yy=(y0+y1-crop.shape[0])//2\n            xx=(x0+x1-crop.shape[1])//2\n            black[yy:yy+crop.shape[0],xx:xx+crop.shape[1]]=crop\nImage.fromarray(np.where(black,0,255).astype('uint8')).save(sys.argv[2])",image,cleaned],{timeout:12000,maxBuffer:256*1024});
+        const {stdout}=await run('tesseract',[cleaned,'stdout','-l','eng','--psm','6','tsv'],{timeout:15000,maxBuffer:3*1024*1024,env:{...process.env,OMP_THREAD_LIMIT:'1'}});
         sheets.push(...publicationOCRSheets(stdout,stations));
       }
       const parsed=parseScheduleSheets(sheets,stations,trains);return {...parsed,ocr:true};
@@ -685,7 +688,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
 
   let timetableRendering=false;
   async function renderTimetableImages(publication){
-    if(timetableRendering)throw Error('Another timetable poster is rendering. Try again shortly.');
+    if(timetableRendering||publicationDetectBusy)throw Error('Another timetable operation is running. Try again shortly.');
     timetableRendering=true;
     try{
     // PDFKit and Poppler are already deployed for the existing ticket/import features.
