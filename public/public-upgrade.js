@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.0-discord-timetable-publisher';
+  window.SWIFT_RAIL_UI_VERSION = '25.1-discord-timetable-text-and-images';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2496,7 +2496,7 @@
   async function timetableDiscordSettings(target,request){
     target.replaceChildren(el('h3','Discord timetable announcements'),el('p','Loading Discord channel and role choices…','sr-note'));
     const data=await api('/api/admin/timetable/discord-config');if(request!==version)return;
-    target.replaceChildren(el('h3','Discord timetable announcements'),el('p','Automatically publish a professional passenger announcement with direction-wise PNG timetables after a successful timetable import. Booking OPEN/CLOSED announcement settings are independent.','sr-note'));
+    target.replaceChildren(el('h3','Discord timetable announcements'),el('p','Automatically publish every train number, name and station timing as mobile-friendly Discord text, with direction-wise PNG timetables after a successful import. Booking OPEN/CLOSED announcement settings are independent.','sr-note'));
     if(data.error){target.append(el('p',data.error,'sr-error'),btn('Retry Discord settings',()=>timetableDiscordSettings(target,request)));return;}
     const channels=[{value:'',label:'Select a Discord channel'},...(data.channels||[]).map(x=>({value:x.id,label:'# '+x.name}))];
     const roles=[{value:'',label:'No role ping'},...(data.roles||[]).map(x=>({value:x.id,label:x.name}))];
@@ -2510,34 +2510,51 @@
       try{await api('/api/admin/timetable/discord-config','PUT',{channelId:channel.input.value,roleId:role.input.value,automatic:automatic.input.checked});status.textContent='Settings saved. '+(automatic.input.checked?'Automatic announcements enabled.':'Automatic announcements disabled.');}
       finally{save.disabled=false;}
     },'primary');
-    target.append(grid(channel.wrapper,role.wrapper),automatic.wrapper,save,status,el('p','One announcement per applied import, not one daily post for every date of a range. Preview and manually publish from Saved Timetables below. Existing timetable imports will not be posted automatically.','sr-note'));
+    target.append(grid(channel.wrapper,role.wrapper),automatic.wrapper,save,status,el('p','One announcement batch per applied import, not one daily post for each date. Long timetables are split into readable Discord messages; only the first can ping a role. Preview and manually publish from Saved Timetables below. Existing imports will not be posted automatically.','sr-note'));
   }
   async function timetableDiscordPreview(target,item,request){
     target.replaceChildren(el('p','Generating the actual Discord message and PNG timetable images…','sr-note'));
     try{
       const data=await api('/api/admin/timetable/discord-preview','POST',{historyId:item.id,images:true});
       if(request!==version||!target.isConnected)return;
-      const card=el('div',undefined,'sr-card');card.style.borderLeft='4px solid #e85d04';
-      card.append(el('h3',data.embed.title));
-      if(data.config.roleId)card.append(el('p','Role ping: '+data.config.roleId,'sr-note'));
-      else card.append(el('p','No role ping','sr-note'));
-      for(const line of data.embed.description.split('\n')){
-        const p=el('p');
-        for(const part of line.split(/(\*\*[^*]+\*\*)/g)){
-          if(part.startsWith('**')&&part.endsWith('**'))p.append(el('strong',part.slice(2,-2)));
-          else p.append(document.createTextNode(part));
+      const wrap=el('div');
+      const backtick=String.fromCharCode(96);
+      const inlinePattern=new RegExp('(\\*\\*[^*]+\\*\\*|'+backtick+'[^'+backtick+']+'+backtick+')','g');
+      const unescapeMd=value=>value.replace(/\\([\\*_~\x60>|])/g,'$1');
+      function embedCard(embed){
+        const card=el('div',undefined,'sr-card');
+        card.style.cssText='border-left:4px solid #e85d04;overflow-wrap:anywhere;max-width:100%';
+        card.append(el('h3',embed.title));
+        for(const block of embed.description.split('\n\n')){
+          const p=el('p');p.style.cssText='white-space:pre-wrap;line-height:1.55;margin:9px 0';
+          for(const part of block.split(inlinePattern)){
+            if(part.startsWith('**')&&part.endsWith('**'))p.append(el('strong',unescapeMd(part.slice(2,-2))));
+            else if(part.startsWith(backtick)&&part.endsWith(backtick)){
+              const code=el('code',part.slice(1,-1));code.style.cssText='font-family:ui-monospace,monospace;white-space:nowrap';p.append(code);
+            }else p.append(document.createTextNode(unescapeMd(part)));
+          }
+          card.append(p);
         }
-        if(line)card.append(p);
+        card.append(el('p',embed.footer.text,'sr-note'));
+        return card;
       }
-      for(const image of data.images||[]){
-        const figure=el('div',undefined,'sr-card');
-        figure.append(el('strong',image.route));
-        const img=el('img');img.alt=image.route+' passenger timetable';img.style.cssText='display:block;width:100%;height:auto;border-radius:6px;margin-top:8px';img.src='data:image/png;base64,'+image.data;
-        const download=el('a','Download PNG');download.href=img.src;download.download=image.name;download.style.display='block';
-        figure.append(img,download);card.append(figure);
+      const entries=data.textPages||[];
+      for(const [index,entry] of entries.entries()){
+        const message=el('div',undefined,'sr-card');
+        message.append(el('strong','Discord message '+(index+1)+' of '+entries.length));
+        if(index===0){
+          message.append(el('p',data.config.roleId?'Role ping: '+data.config.roleId:'No role ping','sr-note'),embedCard(data.embed));
+        }else message.append(el('p','No repeated role ping','sr-note'));
+        const timetable=embedCard(entry.embed);
+        const image=entry.imageIndex===null?null:data.images?.[entry.imageIndex];
+        if(image){
+          const img=el('img');img.alt=image.route+' passenger timetable';img.style.cssText='display:block;width:100%;height:auto;border-radius:6px;margin-top:8px';img.src='data:image/png;base64,'+image.data;
+          const download=el('a','Download PNG');download.href=img.src;download.download=image.name;download.style.display='block';
+          timetable.append(img,download);
+        }
+        message.append(timetable);wrap.append(message);
       }
-      card.append(el('p',data.embed.footer.text,'sr-note'));
-      target.replaceChildren(card);
+      target.replaceChildren(wrap);
     }catch(e){if(request===version&&target.isConnected)target.replaceChildren(el('p',e.message||'Discord preview unavailable.','sr-error'));}
   }
 
