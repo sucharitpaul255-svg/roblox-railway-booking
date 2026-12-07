@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '24.5-theme-contrast';
+  window.SWIFT_RAIL_UI_VERSION = '24.5-theme-contrast-previewfix.1';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -557,7 +557,9 @@
       if (response.status === 404 && (url === '/api/admin/faq' || url === '/api/admin/ttc-role')) {
         throw Error(`Backend API ${url} is missing (HTTP 404). Upload the matching full swift-upgrade.mjs backend file to the repository root and redeploy InjectCloud. Do NOT use the old catalog-wide FAQ save.`);
       }
-      throw Error(result.error || `Request failed (${response.status}).`);
+      const error=Error(result.error || `Request failed (${response.status}).`);
+      error.status=response.status;error.retryAfter=Number(response.headers.get('Retry-After'))||60;
+      throw error;
     }
     return result;
   }
@@ -2245,7 +2247,7 @@
     preview.append(el('h3','Discord announcement preview'),el('p','Preview the exact opening and closing message templates. No Discord messages are sent from this panel. Scheduled previews update as you change the dates.','sr-note'));
     const previewMode=selectField('Preview mode',[{value:'scheduled',label:'Automatic booking window'},{value:'manual',label:'Manual opening / closing'}],'scheduled');
     const previewArea=el('div');
-    let previewRequest=0,previewTimer;
+    let previewRequest=0,previewTimer,previewBusy=false,previewPending=false,previewCache=null,previewRetryAt=0;
     function embedCard(label,embed){
       const box=el('div');
       Object.assign(box.style,{background:'#24272e',color:'#f3f4f6',borderLeft:'4px solid #'+embed.color.toString(16).padStart(6,'0'),borderRadius:'8px',padding:'16px',marginTop:'12px',overflowWrap:'anywhere'});
@@ -2262,27 +2264,51 @@
       const footer=el('small',embed.footer.text);footer.style.color='#c5c9d2';
       box.append(content,footer);return box;
     }
+    function renderPreview(data){
+      previewArea.replaceChildren(el('p',data.roleId&&data.channelId?'Configured Discord announcement role: '+data.roleId+' • Channel: '+data.channelId:'Discord announcement channel or role is not configured. Set both in Settings to send messages.','sr-note'),embedCard('Opening message',data.opening),embedCard('Closing message',data.closing));
+    }
     async function refreshPreview(){
+      if(request!==version||!preview.isConnected)return;
       const id=++previewRequest,mode=previewMode.input.value;
-      if(mode==='scheduled'&&(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)){
+      const payload={mode,opens:opens.input.value,closes:closes.input.value};
+      if(mode==='scheduled'&&(!payload.opens||!payload.closes||payload.opens>=payload.closes)){
+        previewPending=false;
         previewArea.replaceChildren(el('p','Choose a valid opening and closing date/time to preview the scheduled messages.','sr-note'));return;
       }
+      const key=JSON.stringify(payload);
+      if(previewBusy){previewPending=true;return;}
+      if(Date.now()<previewRetryAt){
+        if(previewCache?.key===key)renderPreview(previewCache.data);
+        else previewArea.replaceChildren();
+        previewArea.append(el('p','Preview rate limited. Retry in '+Math.ceil((previewRetryAt-Date.now())/1000)+' seconds. Saved schedule unchanged.','sr-error'));return;
+      }
+      if(previewCache?.key===key&&Date.now()-previewCache.at<15000){renderPreview(previewCache.data);return;}
+      previewBusy=true;previewPending=false;refreshButton.disabled=true;
       previewArea.replaceChildren(el('p','Loading announcement preview…','sr-note'));
       try{
-        const data=await api('/api/admin/booking-announcement-preview','POST',{mode,opens:opens.input.value,closes:closes.input.value});
-        if(id!==previewRequest||request!==version)return;
-        previewArea.replaceChildren(el('p',data.roleId&&data.channelId?'Configured Discord announcement role: '+data.roleId+' • Channel: '+data.channelId:'Discord announcement channel or role is not configured. Set both in Settings to send messages.','sr-note'),embedCard('Opening message',data.opening),embedCard('Closing message',data.closing));
-      }catch(e){if(id===previewRequest&&request===version)previewArea.replaceChildren(el('p',e.message||'Could not load preview.','sr-error'));}
+        const data=await api('/api/admin/booking-announcement-preview','POST',payload);
+        previewCache={key,data,at:Date.now()};
+        if(id===previewRequest&&request===version&&preview.isConnected)renderPreview(data);
+      }catch(e){
+        if(e.status===429)previewRetryAt=Date.now()+Math.max(1,e.retryAfter||60)*1000;
+        if(id===previewRequest&&request===version&&preview.isConnected){
+          const message=e.status===404?'Announcement preview API is missing. Deploy the matching backend.':e.status===429?'Preview rate limited. Retry in '+Math.ceil((previewRetryAt-Date.now())/1000)+' seconds. Saved schedule unchanged.':e.message||'Could not load preview.';
+          previewArea.replaceChildren(el('p',message,'sr-error'));
+        }
+      }finally{
+        previewBusy=false;refreshButton.disabled=false;
+        if(previewPending&&request===version&&preview.isConnected){previewPending=false;clearTimeout(previewTimer);previewTimer=setTimeout(()=>void refreshPreview(),800);}
+      }
     }
     function schedulePreview(){
-      previewMode.input.value='scheduled';
       ++previewRequest;clearTimeout(previewTimer);
       previewArea.replaceChildren(el('p','Updating preview…','sr-note'));
-      previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},250);
+      previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},800);
     }
-    for(const input of [opens.input,closes.input])input.addEventListener('input',schedulePreview);
-    previewMode.input.addEventListener('change',()=>{clearTimeout(previewTimer);void refreshPreview();});
-    preview.append(previewMode.wrapper,btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();}),previewArea);
+    for(const input of [opens.input,closes.input])input.addEventListener('input',()=>{previewMode.input.value='scheduled';schedulePreview();});
+    previewMode.input.addEventListener('change',schedulePreview);
+    const refreshButton=btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();});
+    preview.append(previewMode.wrapper,refreshButton,previewArea);
     out.append(preview);void refreshPreview();
   }
   async function chartAutomation(request){
