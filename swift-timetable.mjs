@@ -86,7 +86,14 @@ function headerInfo(row,resolve){
   if(new Set(columns.map(x=>x.station.code)).size>=2){
     const known=new Set(columns.map(x=>x.index));
     const other=h.map((name,index)=>({name,index})).filter(x=>!known.has(x.index)&&x.index!==train&&x.index!==trip&&x.index!==route&&!/^(?:departure|depart|dep|arrival|arr|arrivaltime|departuretime|terminalarrival|terminaldeparture|platformarrival|platformdeparture|scheduledarrival|scheduleddeparture|originarrival|origindeparture|destinationarrival|destinationdeparture|nextdeparture.*|nextarrival.*)$/.test(normalize(x.name)));
-    return {kind:'matrix',train,trip,route,columns,other};
+    // Base-cycle worksheets often pair ARR with a separate "Halt" cell.
+    // Tie it to its immediately preceding ARR column; never assume a dwell.
+    const haltColumns=h.flatMap((value,index)=>{
+      if(!/^(halt|haltmin|haltminutes|dwell|dwellminutes|stopduration)$/.test(normalize(value)))return [];
+      const prior=columns.find(c=>c.index===index-1&&c.kind==='arr');
+      return prior?[{index,station:prior.station}]:[];
+    });
+    return {kind:'matrix',train,trip,route,columns,other,haltColumns};
   }
   const station=h.findIndex(stationHeader),arr=h.findIndex(arrHeader),dep=h.findIndex(depHeader);
   if(station>=0 && arr>=0 && dep>=0)return {kind:'long',train,trip,route,station,arr,dep};
@@ -107,7 +114,11 @@ function cellText(cell){
   return text(value==null?'':typeof value==='object'?(value.text||''):value);
 }
 function readTimes(value){
-  return [...text(value).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*([ap])\.?m\.?)?(?:\s*\(\+([0-9])\))?/gi)].map(m=>{
+  // Only normalize alternate punctuation when the entire cell is an explicit
+  // clock. Never interpret dates, train numbers or prose as alternate clocks.
+  const raw=text(value);
+  const normalized=raw.replace(/^([01]?\d|2[0-3])[-.]([0-5]?\d)(\s*(?:[ap]\.?m\.?)?(?:\s*\(\+\d\))?)$/i,(_,h,m,suffix)=>h+':'+m.padStart(2,'0')+suffix).replace(/^([01]?\d|2[0-3]):(\d)(\s*(?:[ap]\.?m\.?)?(?:\s*\(\+\d\))?)$/i,(_,h,m,suffix)=>h+':0'+m+suffix);
+  return [...normalized.matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)(?:\s*([ap])\.?m\.?)?(?:\s*\(\+([0-9])\))?/gi)].map(m=>{
     let h=Number(m[1]);if(m[3]){if(h<1||h>12)throw Error('Invalid AM/PM clock');h=h%12+(m[3].toLowerCase()==='p'?12:0);}
     return {minute:h*60+Number(m[2]),day:m[4]==null?null:Number(m[4]),clock:String(h).padStart(2,'0')+':'+m[2]};
   });
@@ -118,12 +129,13 @@ function mergeEvent(event,kind,time){
 }
 function ingestCell(event,kind,value){
   const v=text(value);
-  if(!v||/^(?:—|–|-|n\/a|nil)$/i.test(v))return;
+  if(!v||/^(?:[—–-]+|n\/a|nil|skip|skipped|no stop|non-stop)$/i.test(v))return;
   const chunks=v.split(/\r?\n|;|\s+\/\s+/);
   for(const chunk of chunks){
     const times=readTimes(chunk);
     if(!times.length){
-      if(/\bpass(?:ing)?\b/i.test(chunk))event.passOnly=true;
+      if(/^\s*pass(?:ing)?\s*$/i.test(chunk))event.passOnly=true;
+      else if(!/^\s*(?:[—–-]+|n\/a|nil|skip|skipped|no stop|non-stop)?\s*$/i.test(chunk))throw Error('Unreadable timing at '+event.station.name+': '+text(chunk).slice(0,50));
       continue;
     }
     if(/\bpass(?:ing)?\b/i.test(chunk)){
@@ -407,6 +419,16 @@ export function parseScheduleSheets(sheets,stations,trains,options={}){
             if(readTimes(value).length&&(/\b(?:arr(?:ival)?|dep(?:arture)?|pass(?:ing)?)\b/i.test(value)||/[\s/_-]+(?:arr(?:ival)?|dep(?:arture)?)(?:\s+time)?$/i.test(x.name)))throw Error('Unrecognised station timing column: '+x.name.slice(0,80));
           }
           for(const col of info.columns)ingestCell(eventFor(events,col.station),col.kind,row[col.index]);
+          for(const col of info.haltColumns||[]){
+            const event=events.get(col.station.code),rawHalt=text(row[col.index]);
+            if(!event?.arr||event.pass||event.passOnly)continue;
+            if(!rawHalt||/^(?:[—–-]+|skip|n\/a)$/i.test(rawHalt))continue;
+            const match=/^(\d{1,3})\s*(?:m|min|mins|minutes?)?$/i.exec(rawHalt);
+            if(!match||Number(match[1])>120)throw Error('Invalid halt duration at '+col.station.name);
+            const expected=shifted(event.arr,Number(match[1]));
+            if(event.dep&&(event.dep.minute!==expected.minute||event.dep.day!==expected.day))throw Error('Halt duration conflicts with departure at '+col.station.name);
+            if(!event.dep)mergeEvent(event,'dep',expected);
+          }
           endpointEvents(events,route);
           out.push(buildCandidate(train,events,route,trip,source,resolve));
         }else{
