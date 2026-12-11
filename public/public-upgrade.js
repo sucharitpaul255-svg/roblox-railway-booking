@@ -2453,6 +2453,7 @@
             if(c.serviceType||c.cycle)card.append(el('p',[c.serviceType,c.cycle].filter(Boolean).join(' • '),'sr-note'));
             card.append(el('p',(c.trip&&!c.cycle?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
             card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
+            if(c.previous&&!c.previous.same)card.append(el('p','Currently live: '+c.previous.departure+' → '+c.previous.arrival+' ('+c.previous.source+') • New: '+c.departure+' → '+c.arrival,'sr-note'));
             if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
             if(c.blocked)card.append(el('p','Cannot publish: '+c.blocked,'sr-error'));
           }
