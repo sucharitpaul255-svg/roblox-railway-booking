@@ -669,11 +669,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(!sheets.length)throw Error('No complete train timing rows detected.');
     return sheets;
   }
-  async function detectPublicationFile(name,bytes,stations,trains){
+  async function detectPublicationFile(name,bytes,stations,trains,options={}){
     const ext=name.toLowerCase().split('.').pop();
     if(!['xlsx','pdf','png','jpg','jpeg','webp'].includes(ext))throw Error('Upload Excel, PDF, PNG, JPEG or WebP.');
     if(ext==='xlsx'||ext==='pdf'){
-      try{const parsed=await extractTimetable({name,bytes,stations,trains,options:{publicationUpload:true}});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
+      try{const parsed=await extractTimetable({name,bytes,stations,trains,options:{...options,publicationUpload:true}});if(ext==='xlsx'||parsed.candidates.length&&!parsed.rejectedCount)return parsed;}catch(error){if(ext==='xlsx')throw error;}
     }
     const [fs,os,path,cp,util]=await Promise.all([import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
     const run=util.promisify(cp.execFile),dir=await fs.mkdtemp(path.join(os.tmpdir(),'swift-publication-ocr-'));
@@ -696,7 +696,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const {stdout}=await run('tesseract',[cleaned,'stdout','-l','eng','--psm','6','tsv'],{timeout:15000,maxBuffer:3*1024*1024,env:{...process.env,OMP_THREAD_LIMIT:'1'}});
         sheets.push(...publicationOCRSheets(stdout,stations));
       }
-      const parsed=parseScheduleSheets(sheets,stations,trains);return {...parsed,ocr:true};
+      const parsed=parseScheduleSheets(sheets,stations,trains,options);return {...parsed,ocr:true};
     }finally{await fs.rm(dir,{recursive:true,force:true});}
   }
 
@@ -724,7 +724,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   let timetablePosting=false;
   async function tickTimetableDiscord(){
-    if(timetablePosting||timetableRendering||publicationDetectBusy)return;
+    if(timetablePosting||timetableRendering||publicationDetectBusy||timetableImportBusy)return;
     const job=db.prepare("SELECT * FROM swift_timetable_discord_v1 WHERE status='pending' ORDER BY updated_at LIMIT 1").get();
     if(!job)return;
     timetablePosting=true;let dispatched=false;
@@ -2647,34 +2647,44 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/admin/timetable/preview'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
-      const input=await body(req),baseDate=String(input.eventDate||'').trim(),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
-      const mode=input.mode==='library'?'library':['calendar','range'].includes(input.mode)?'calendar':'legacy';
-      const endDate=String(input.endDate||baseDate).trim();
+      const input=await body(req),requestedMode=String(input.mode||'today'),name=String(input.name||'').slice(0,180),encoded=String(input.data||'');
+      if(!['today','range','calendar','library'].includes(requestedMode))fail(400,'Choose One Day or Date Range.');
+      // All live imports use the same authoritative dated storage read by passenger search.
+      const mode=requestedMode==='library'?'library':'calendar';
+      const baseDate=requestedMode==='today'?istToday():String(input.eventDate||'').trim();
+      const endDate=requestedMode==='today'?baseDate:String(input.endDate||baseDate).trim();
       if(mode==='calendar')calendarRange(baseDate,endDate);
       else if(baseDate&&(!validDay(baseDate)||baseDate<istToday()))fail(400,'Choose an event date today or later (IST).');
-      if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a valid .xlsx or .pdf file up to 2 MB.');
+      if(!encoded||encoded.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a valid Excel, PDF or image file up to 2 MB.');
       const bytes=Buffer.from(encoded,'base64');
       if(!bytes.length||bytes.length>2*1024*1024)fail(400,'Maximum upload size is 2 MB.');
-      if(timetableImportBusy)fail(429,'Another timetable is being parsed. Try again shortly.');
+      if(timetableImportBusy||publicationDetectBusy||timetableRendering||timetablePosting)fail(429,'Another timetable operation is in progress. Try again shortly.');
       const current=getCatalog(),signatures=Object.fromEntries(current.trains.map(t=>[t.id,trainSignature(t)]));
-      let parsed;timetableImportBusy=true;
-      try{parsed=await extractTimetable({name,bytes,stations:current.stations,trains:current.trains.map(t=>({id:t.id,name:t.name}))});}
+      let parsed;
+      const terminalCodes=Array.isArray(input.terminalCodes)?input.terminalCodes.map(String):[];
+      if(terminalCodes.length!==0&&(terminalCodes.length!==2||new Set(terminalCodes).size!==2||terminalCodes.some(code=>!current.stations.some(st=>st.code===code))))fail(400,'Choose two different existing terminal stations or automatic detection.');
+      const registered=current.trains.map(t=>({id:t.id,name:t.name,from:t.from,to:t.to}));
+      timetableImportBusy=true;
+      try{parsed=await detectPublicationFile(name,bytes,current.stations,registered,{terminalCodes});}
       catch(error){fail(400,String(error.message||'Could not read timetable').slice(0,240));}
       finally{timetableImportBusy=false;}
       const after=getCatalog();
       if(after.revision!==current.revision||after.trains.some(t=>signatures[t.id]!==trainSignature(t)))fail(409,'Train details changed during upload. Parse the timetable again.');
       const candidates=parsed.candidates.map(c=>{
-        const t=train(c.trainId);
-        return {...c,date:importDate(c,baseDate,t),blocked:previewConflict(c,{mode,baseDate,endDate},t)};
+        const t=train(c.trainId),date=importDate(c,baseDate,t),live=validDay(date)?train(c.trainId,date):null;
+        const previous=live&&journeyDate(live)===date?{date,departure:live.departure,arrival:timeAt(live.departure,Number(live.minutes)),source:live._calendarDate?'Date-wise timetable':'Base timetable',same:sameSchedule(live,c)}:null;
+        return {...c,date,previous,blocked:previewConflict(c,{mode,baseDate,endDate},t)};
       });
+      const sourceTrainNumbers=parsed.sourceTrainNumbers||[...new Set(candidates.map(c=>c.trainId))];
+      const rejectedCount=parsed.rejectedCount||0,fullImport=mode==='calendar';
       const token=crypto.randomBytes(24).toString('hex'),owner=String(admin.user.id);
       db.exec('BEGIN IMMEDIATE');
       try{
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
-        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates}));
+        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,fullImport,sourceTrainNumbers,rejectedCount}));
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,expiresInMinutes:15});
+      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,fullImport,sourceTrainNumbers,rejectedCount,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,ocr:!!parsed.ocr,expiresInMinutes:15});
     }
     if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -2725,7 +2735,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
         db.exec('COMMIT');
-        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:!!preview.fullImport,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
@@ -2738,9 +2748,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const saved=db.prepare('SELECT body FROM swift_timetable_previews WHERE token=? AND owner=? AND expires>?').get(token,String(admin.user.id),Date.now());
         if(!saved)fail(409,'Preview expired or belongs to another administrator. Upload again.');
         const preview=JSON.parse(saved.body),current=getCatalog();
+        if(preview.mode==='legacy'&&preview.candidates.some(c=>c.source!=='Saved timetable'))fail(409,'Old import preview detected. Upload the timetable again using the updated importer.');
         if(preview.revision!==current.revision)fail(409,'Catalog changed after preview. Upload again.');
         const choices=ids.map(id=>preview.candidates.find(c=>c.candidateId===id));
         if(choices.some(c=>!c)||new Set(choices.map(c=>c.trainId)).size!==choices.length)fail(400,'Select only one journey for each existing train number.');
+        if(preview.fullImport&&(preview.rejectedCount||choices.length!==preview.candidates.length||choices.length!==preview.sourceTrainNumbers.length||preview.sourceTrainNumbers.some(id=>!choices.some(c=>c.trainId===id))))fail(409,'Resolve every imported train row before publishing. No schedules changed.');
         for(const c of choices){
           const t=current.trains.find(x=>x.id===c.trainId);
           if(!t||preview.signatures[t.id]!==trainSignature(t))fail(409,'Train '+c.trainId+' changed after preview. Upload again.');
@@ -2753,10 +2765,30 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           let services=0;
           if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId);
           recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services});
-          if(preview.mode==='calendar'){db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1 AND revision=?').run(current.revision);}
+          const verified=[];
+          if(preview.mode==='calendar'){
+            const idsToActivate=new Set(preview.fullImport?choices.map(c=>c.trainId):[]);
+            const next={...current,trains:current.trains.map(t=>idsToActivate.has(t.id)?{...t,active:true}:t)};
+            const written=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?').run(JSON.stringify(next),current.revision);
+            if(written.changes!==1)fail(409,'Catalog changed while publishing.');
+            const expected=new Map();
+            for(const day of calendarRange(preview.baseDate,preview.endDate))for(const candidate of snapshots){
+              const date=addDays(day,candidate.originDay||0);
+              if(!expected.has(date))expected.set(date,[]);
+              expected.get(date).push(candidate);
+            }
+            for(const [date,rows] of expected){
+              const live=new Map(trainsForDate(date).map(t=>[t.id,t]));
+              for(const candidate of rows){
+                const actual=live.get(candidate.trainId);
+                if(!actual||actual._calendarProfile!==historyId||!sameSchedule(actual,candidate)||(preview.fullImport&&!actual.active))fail(409,'Passenger timetable verification failed for '+candidate.trainId+' on '+date+'. No schedules changed.');
+              }
+              verified.push({date,total:rows.length,departures:rows.map(c=>({trainId:c.trainId,from:c.from,to:c.to,departure:c.departure,arrival:c.arrival}))});
+            }
+          }
           db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
           audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services');
-          db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,revision:getCatalog().revision});
+          db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,verified:verified.map((day,i)=>i===0||i===verified.length-1?day:{date:day.date,total:day.total}),revision:getCatalog().revision});
         }
         const selected=new Map(choices.map(c=>[c.trainId,c]));
         const next={...current,trains:current.trains.map(t=>{
