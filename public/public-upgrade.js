@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.4-schedule-publish-top-roles';
+  window.SWIFT_RAIL_UI_VERSION = '25.5-authoritative-timetable-import';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2417,7 +2417,8 @@
   function renderTimetablePreview(resultArea,preview,request,allowEdits=false,priorChoices=new Map(),scanButton=null){
         resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' import notes • preview expires after 15 minutes.','sr-note'));
         if(preview.detectedRows!=null)resultArea.append(el('p',preview.detectedRows+' source rows scanned • '+preview.candidates.length+' valid distinct journeys • '+(preview.rejected||[]).length+' rejected rows','sr-note'));
-        if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. Next-day departures retain their offsets.','sr-note'));
+        if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. The dated timetable replaces previous timings for these train numbers and dates.','sr-note'));
+        if(preview.ocr)resultArea.append(el('p','Image recognition used. Compare every detected time with the original file before publishing.','sr-note'));
 
         if(preview.rejected?.length){
           const rejected=el('details');rejected.open=true;
@@ -2473,7 +2474,14 @@
             if(request!==version)return;
             const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
             resultArea.replaceChildren(el('p',r.mode==='library'?r.updated+' train schedules saved to history.':r.mode==='calendar'?r.updated+' trains • '+r.services+' dated services saved.':r.updated+' train timetables successfully updated.','sr-good'),row(btn('View timetable history',()=>changeTab('timetable')),btn('Manage trains',()=>changeTab('trains'))));
-            for(const day of r.published||[])resultArea.append(el('p',day.date+' — '+day.total+' published services verified'+(day.terminals.length===2?' ('+day.up+' UP / '+day.down+' DOWN / '+day.other+' other)':''),'sr-good'));
+            for(const day of r.verified||[]){
+              resultArea.append(el('p',day.date+' — '+day.total+' train schedules verified against passenger search storage.','sr-good'));
+              if(day.departures?.length){
+                const details=el('details');details.open=true;details.append(el('summary','Verified live timings • '+day.date));
+                for(const t of day.departures)details.append(el('p',t.trainId+' • '+t.from+' '+t.departure+' → '+t.to+' '+t.arrival,'sr-note'));
+                resultArea.append(details);
+              }
+            }
           }finally{if(preview.fullImport)updateCoverage();else apply.disabled=false;if(scanButton)scanButton.disabled=false;editControls.forEach(x=>x.disabled=false);}
         },'primary');
         function updateCoverage(){const n=selectors.filter(s=>s.input.value).length,total=preview.sourceTrainNumbers?.length||groups.size,rejected=preview.rejectedCount??preview.rejected?.length??0;selectionStatus.textContent=n+' of '+total+' source train numbers ready • '+rejected+' unresolved rows';apply.disabled=!n||(preview.fullImport&&(n!==total||!!rejected));}
@@ -2759,11 +2767,11 @@
 
   async function timetableImport(request){
     const out=page('Smart Timetable Import');
-    out.append(el('p','Upload .xlsx or a text-based PDF (maximum 2 MB). The importer recognises train numbers, station columns, ARR/DEP/PASS cells, paired arrival/departure columns and midnight crossings. Passing stations are not passenger stops. No paid AI API is needed.','sr-note'));
-    out.append(el('p','Side-by-side UP and DOWN tables, separate sheets, ARR/DEP and chronological dispatch tables with Type and Cycle are supported. All departure rows are detected. Publishing currently requires one journey per train number per date. Image-only PDFs and ambiguous timings are not guessed.','sr-note'));
+    out.append(el('p','Upload Excel, PDF or a clear PNG/JPEG/WebP timetable (maximum 2 MB). Structured data is read directly; scanned timetables use local OCR. Review detected train numbers, ARR/DEP times and dates before publishing. No paid AI API is needed.','sr-note'));
+    out.append(el('p','Combined UP/DOWN tables, separate sheets, side-by-side tables and chronological dispatch tables are supported. One journey per train number per date is supported. Unresolved or ambiguous train rows must be corrected before publishing; existing tickets remain protected.','sr-note'));
     const panel=el('div',undefined,'sr-card');
-    const file=field('Upload Excel (.xlsx) or PDF (.pdf)','','file');
-    file.input.accept='.xlsx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const file=field('Upload Excel / PDF / timetable image','','file');
+    file.input.accept='.xlsx,.pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     const mode=selectField('Schedule mode',[{value:'today',label:'One Day — Today (IST)'},{value:'range',label:'Date Range — Start to End'}],'today');
     const today=()=>new Date(Date.now()+19800000).toISOString().slice(0,10);
     const eventDate=field('Start date (IST)',today(),'date'),endDate=field('End date (IST)',today(),'date');
