@@ -2671,8 +2671,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const after=getCatalog();
       if(after.revision!==current.revision||after.trains.some(t=>signatures[t.id]!==trainSignature(t)))fail(409,'Train details changed during upload. Parse the timetable again.');
       const candidates=parsed.candidates.map(c=>{
-        const t=train(c.trainId);
-        return {...c,date:importDate(c,baseDate,t),blocked:previewConflict(c,{mode,baseDate,endDate},t)};
+        const t=train(c.trainId),date=importDate(c,baseDate,t),live=validDay(date)?train(c.trainId,date):null;
+        const previous=live&&journeyDate(live)===date?{date,departure:live.departure,arrival:timeAt(live.departure,Number(live.minutes)),source:live._calendarDate?'Date-wise timetable':'Base timetable',same:sameSchedule(live,c)}:null;
+        return {...c,date,previous,blocked:previewConflict(c,{mode,baseDate,endDate},t)};
       });
       const sourceTrainNumbers=parsed.sourceTrainNumbers||[...new Set(candidates.map(c=>c.trainId))];
       const rejectedCount=parsed.rejectedCount||0,fullImport=mode==='calendar';
