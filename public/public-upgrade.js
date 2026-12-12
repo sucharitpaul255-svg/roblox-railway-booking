@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.5-authoritative-timetable-import';
+  window.SWIFT_RAIL_UI_VERSION = '25.6-duty-pass-closure-fix';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -2222,11 +2222,12 @@
     page('Booking OPEN/CLOSED').append(el('p','Loading…','sr-note'));
     const state=await api('/api/admin/automation');if(request!==version)return;
     const out=page('Booking OPEN/CLOSED');
-    out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED',state.open?'sr-good':'sr-error'));
+    out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED — General quota',state.open?'sr-good':'sr-error'));
+    out.append(el('p','Duty Pass: authorized staff can book even when General bookings are closed. Train capacity, manual REGRET and station departure cutoff still apply.','sr-note'));
     out.append(el('p',state.scheduleMode==='scheduled'?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
     const manualJourney=field('Select date of journey',state.schedule?.journeyDate||'','date');
     const panel=el('div',undefined,'sr-card');
-    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button cancels all upcoming and active scheduled windows; history is retained. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. The existing verified Duty Pass testing exception remains available only during manual global closure.','sr-note'));
+    panel.append(el('h3','Manual booking controls'),el('p','Using either manual button cancels all upcoming and active scheduled windows; history is retained. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. Verified Duty Pass staff may book during both manual and scheduled global closures, subject to the existing train capacity, REGRET and departure restrictions.','sr-note'));
     const manual=async open=>{
       if(state.scheduleMode==='scheduled'&&!confirm('Switch to manual mode and cancel all upcoming and active booking schedules?'))return;
       const result=await api('/api/admin/booking-status','PUT',{open,journeyDate:manualJourney.input.value});
