@@ -280,7 +280,34 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       return false;
     }
   }
-  const roleEligible = userId => memberHasRole(userId, dutyRole());
+  // Prefer the explicit multi-role configuration, falling back to the
+  // original single role only when no multi-role setting has ever existed.
+  const dutyRoles=()=>{
+    const stored=setting('duty_pass_role_ids');
+    if(stored===undefined)return snowflake(dutyRole())&&dutyRole()!==env.DISCORD_GUILD_ID?[dutyRole()]:[];
+    try{
+      const ids=JSON.parse(stored);
+      return Array.isArray(ids)&&ids.every(id=>typeof id==='string'&&snowflake(id)&&id!==env.DISCORD_GUILD_ID)?[...new Set(ids)].sort():[];
+    }catch{return [];}
+  };
+  const dutyRevision=()=>JSON.stringify(dutyRoles().slice().sort());
+  async function dutyEligibility(userId){
+    const configured=dutyRoles(),revision=dutyRevision();
+    if(!configured.length)return {eligible:false,configured:false,matchedRoleIds:[],revision,message:'No Duty Pass roles are configured.'};
+    try{
+      const member=await discordRequest('/guilds/'+encodeURIComponent(env.DISCORD_GUILD_ID||'')+'/members/'+encodeURIComponent(userId));
+      if(!Array.isArray(member.roles))throw Error('Discord membership could not be verified.');
+      const matchedRoleIds=configured.filter(id=>member.roles.includes(id));
+      if(revision!==dutyRevision())return {eligible:false,configured:true,matchedRoleIds:[],revision,message:'Duty Pass roles changed. Please try again.'};
+      return {eligible:matchedRoleIds.length>0,configured:true,matchedRoleIds,revision,message:matchedRoleIds.length?'Your Discord account has an authorized Duty Pass role.':'Your Discord account does not hold any configured Duty Pass role.'};
+    }catch(error){
+      return {eligible:false,configured:true,matchedRoleIds:[],revision,message:'Discord membership verification failed. Check server membership or try again.'};
+    }
+  }
+  const roleEligible=async userId=>(await dutyEligibility(userId)).eligible;
+  // Global public booking windows do not restrict authorized Duty Pass.
+  // Actual staff eligibility is verified independently before issuing a ticket.
+  const bookingWindowAllows=(quota,open=isOpen())=>open||quota==='DP';
   const ttcEligible = userId => memberHasRole(userId, ttcRole());
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const setting=key=>db.prepare('SELECT value FROM swift_settings WHERE key=?').get(key)?.value;
@@ -406,7 +433,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       '**Swift Rail virtual ticket booking is now CLOSED.** 🔒',
       window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
       '📅 **Select Date of Journey:** '+(schedule?.journeyDate?formatJourneyDate(schedule.journeyDate):'Follow the published timetable.'),
-      '🎟️ New reservations are currently unavailable. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
+      '🎟️ General reservations are currently unavailable. Authorized staff may still book Duty Pass tickets, subject to train availability and departure cutoff. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
       '🔔 Enable Discord Direct Messages for ticket updates. If unavailable, use **/myticket** in a server channel where application commands are enabled.',
       '📢 Please follow this channel for the next booking announcement.',
       '🌐 **Booking Website:** '+publicBase,
@@ -1482,7 +1509,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       reply.data.allowed_mentions={parse:[]};
       return reply;
     }
-    if((name==='swift'&&sub?.name==='status')||name==='ticket-status'){const open=isOpen();return answer({title:open?'🟢 Swift Rail Bookings Open':'🔴 Swift Rail Bookings Closed',description:open?'Available tickets are instantly confirmed. RAC and waiting list are processed two hours before departure.':'Please wait for bookings to reopen.',color:open?0x16a34a:0xdc2626});}
+    if((name==='swift'&&sub?.name==='status')||name==='ticket-status'){const open=isOpen();return answer({title:open?'🟢 Swift Rail Bookings Open':'🔴 Swift Rail Bookings Closed',description:open?'Available tickets are instantly confirmed. RAC and waiting list are processed two hours before departure.':'General bookings are closed. Authorized staff may still reserve Duty Pass tickets, subject to availability.',color:open?0x16a34a:0xdc2626});}
     if((name==='swift'&&sub?.name==='pnr')||name==='pnr'){const options=name==='swift'?sub.options:i.data.options;const pnr=String(options?.find(x=>x.name==='number'||x.name==='pnr')?.value||'').toUpperCase().trim();const uid=i.member?.user?.id||i.user?.id;const b=PNR.test(pnr)?getTicket(pnr):null;return b?.userId===uid?answer(buildEmbed(b),true):answer({title:'PNR not found',description:'No matching ticket belongs to your Discord account.',color:0xdc2626},true);}
     return null;
   }
@@ -1948,22 +1975,44 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
 
     if(p==='/api/duty-pass-eligibility' && req.method==='GET') {
       const session=await auth(req);
-      const role=dutyRole();
-      return send(res,200,{eligible:await roleEligible(session.user.id),configured:/^\d{16,22}$/.test(role)});
+      const result=await dutyEligibility(session.user.id);
+      return send(res,200,{eligible:result.eligible,configured:result.configured,message:result.message});
+    }
+    if(p==='/api/admin/duty-pass-role/test' && req.method==='GET'){
+      const session=await auth(req,true);
+      const result=await dutyEligibility(session.user.id);
+      return send(res,200,{...result,account:session.user.username});
     }
     if(p==='/api/admin/duty-pass-role' && req.method==='GET') {
       await auth(req,true);
-      return send(res,200,{roleId:dutyRole(),configured:/^\d{16,22}$/.test(dutyRole())});
+      const roleIds=dutyRoles(),configured={roleIds,roleId:roleIds[0]||'',configured:roleIds.length>0,revision:dutyRevision(),guildId:String(env.DISCORD_GUILD_ID||'')};
+      try{
+        const roles=await discordRequest('/guilds/'+encodeURIComponent(env.DISCORD_GUILD_ID||'')+'/roles');
+        if(!Array.isArray(roles))throw Error('Discord role list unavailable.');
+        return send(res,200,{...configured,roles:roles.filter(role=>role.id!==env.DISCORD_GUILD_ID).map(role=>({id:role.id,name:role.name})).sort((a,b)=>a.name.localeCompare(b.name))});
+      }catch(error){return send(res,200,{...configured,roles:[],error:error.message});}
     }
     if(p==='/api/admin/duty-pass-role' && req.method==='PUT') {
       const session=await auth(req,true);csrf(req,session);
       const data=await body(req);
-      const roleId=String(data.roleId??'').trim();
-      if(roleId && !/^\d{16,22}$/.test(roleId))fail(400,'Enter a valid Discord role ID or leave blank to disable Duty Pass.');
-      db.prepare("INSERT INTO swift_settings(key,value) VALUES('duty_pass_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run(roleId);
-      audit(session,roleId?'Duty Pass role configured':'Duty Pass disabled');
-      return send(res,200,{ok:true,roleId,configured:!!roleId});
+      if(!Array.isArray(data.roleIds)||typeof data.revision!=='string')fail(400,'Refresh Settings and select Duty Pass roles.');
+      if(data.revision!==dutyRevision())fail(409,'Duty Pass roles changed. Refresh Settings before saving.');
+      const roleIds=[...new Set(data.roleIds)].sort();
+      if(roleIds.length>250||roleIds.some(id=>typeof id!=='string'||!snowflake(id)||id===env.DISCORD_GUILD_ID))fail(400,'Choose valid staff roles, not @everyone.');
+      if(roleIds.length){
+        const roles=await discordRequest('/guilds/'+encodeURIComponent(env.DISCORD_GUILD_ID||'')+'/roles');
+        if(!Array.isArray(roles)||roleIds.some(id=>!roles.some(role=>role.id===id)))fail(400,'A selected role is no longer available in the configured Discord server.');
+      }
+      if(data.revision!==dutyRevision())fail(409,'Duty Pass roles changed. Refresh Settings before saving.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        setSetting('duty_pass_role_ids',JSON.stringify(roleIds));
+        // Maintain single-role compatibility without granting additional access.
+        setSetting('duty_pass_role_id',roleIds[0]||'');
+        audit(session,roleIds.length?'Duty Pass roles configured: '+roleIds.length:'Duty Pass disabled');
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,roleIds,roleId:roleIds[0]||'',configured:!!roleIds.length,revision:dutyRevision()});
     }
     // TTC role configured from website Settings. This authenticates Discord
     // users on the website. Roblox tablet authorization ALSO requires a secure
@@ -2404,7 +2453,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:trainsForDate(date).filter(t=>t.active).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,publicSeats(t,date,x.code)])),remainingTrainBookings:publicRegret(t,date)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId,data.date);
-      if(!isOpen() && (data.quota!=='DP'||scheduledClosure()))fail(423,'Bookings are closed. Please wait for the next booking window.');
+      if(!bookingWindowAllows(data.quota))fail(423,'Bookings are closed. Please wait for the next booking window.');
       if(!t||!t.active||!plan(t).some(x=>x.code===data.coach))fail(400,'Choose an active train and valid travel class.');
       if(manualRegret(t.id)||(validDay(data.date)&&journeyLocked(t,data.date)))
         fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
@@ -2431,8 +2480,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         fail(400, 'Invalid fictional card design.');
       if (!/^[a-f0-9]{64}$/.test(String(data.paymentToken || ''))) fail(400,'Complete the demo payment step first.');
       const initialTrainSignature=trainSignature(t);
-      if(data.quota==='DP' && !(await roleEligible(s.user.id)))
-        fail(403,'Duty Pass requires the specific Discord staff role configured in Admin Portal.');
+      const dutyPermission=data.quota==='DP'?await dutyEligibility(s.user.id):null;
+      if(dutyPermission&&!dutyPermission.eligible)fail(403,dutyPermission.message);
       let b;db.exec('BEGIN IMMEDIATE');try{
         const paymentHash = crypto.createHash('sha256').update(data.paymentToken).digest('hex');
         const demoPayment = db.prepare('SELECT token_hash FROM swift_demo_payments WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL')
@@ -2442,7 +2491,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         // changes; a newly locked train must never issue a new PNR.
         const currentTrain=train(t.id,data.date);
         if(!currentTrain||!currentTrain.active||trainSignature(currentTrain)!==initialTrainSignature)fail(409,'Train details changed. Search again before booking.');
-        if(!isOpen()&&(data.quota!=='DP'||scheduledClosure()))fail(423,'Bookings are closed. Please wait for the next booking window.');
+        if(!bookingWindowAllows(data.quota))fail(423,'Bookings are closed. Please wait for the next booking window.');
+        if(dutyPermission&&dutyPermission.revision!==dutyRevision())fail(403,'Duty Pass permissions changed. Please try again.');
         if(publicRegret(t,data.date))
           fail(409,'REGRET: New booking is unavailable for this train. No ticket or PNR was issued.');
         if(legDeparted(t,data.date,selectedLeg))fail(409,'TRAIN DEPARTED: This train has left the selected departure station.');
