@@ -3774,7 +3774,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         return send(res,200,{ok:true,service:ttcServiceSummary(matched,date),rows,total:rows.length});
       }
 
-      if(p==='/api/roblox/live-ttc/issue'&&req.method==='POST'){
+      if((p==='/api/roblox/live-ttc/issue'||p==='/api/roblox/live-ttc/issue-berth')&&req.method==='POST'){
         const input=await body(req);
         const date=String(input.date||'').trim();
         const trainNumber=String(input.trainNumber||'').trim();
@@ -3796,7 +3796,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!leg)fail(400,'Invalid From/To station order for this train.');
         if(!plan(matched).some(item=>item.code===travelClass))fail(400,'Selected class is not available on this train.');
 
-        const mode=input.allocateBerth===true;
+        const mode=p.endsWith('/issue-berth');
+        if(mode!== (input.allocateBerth===true))fail(400,'Use the correct EFT issuance endpoint for the selected mode.');
         const coachId=String(input.coach||'').trim(),seat=Number(input.seat||0);
         if(!mode&&(coachId||seat))fail(400,'Select berth allotment explicitly, or issue a fine-only EFT.');
         const physicalCoach=mode?classCoaches(matched,travelClass).find(x=>x.id===coachId):null;
