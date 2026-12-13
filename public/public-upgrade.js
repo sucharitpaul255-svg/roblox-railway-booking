@@ -5,7 +5,7 @@
   'use strict';
   if (window.__swiftIntegratedAdmin) return;
   window.__swiftIntegratedAdmin = true;
-  window.SWIFT_RAIL_UI_VERSION = '25.6-duty-pass-closure-fix';
+  window.SWIFT_RAIL_UI_VERSION = '25.7-legacy-ttc-cleanup';
   window.SWIFT_RAIL_TRAIN_FIX_VERSION = '13.7-one-click-remove';
   document.documentElement.dataset.swiftRailUiVersion = '19.0';
 
@@ -531,9 +531,7 @@
     target.prepend(el('p', message, good ? 'sr-good' : 'sr-error'));
 
   async function api(url, method = 'GET', data, timeoutMs = 0) {
-    // Only TTC role loading opts into a timeout; original booking routes keep
-    // their existing network behaviour. A missing backend route must NEVER
-    // leave the form stuck at "Loading Discord roles…".
+    // Optional request timeout; existing booking requests retain their network behaviour.
     const controller = timeoutMs ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     let response;
@@ -545,7 +543,7 @@
         signal: controller?.signal
       });
     } catch (e) {
-      if (controller?.signal.aborted) throw Error('TTC role request timed out. Check website backend and InjectCloud logs, then press Retry.');
+      if (controller?.signal.aborted) throw Error('Request timed out. Check website backend and InjectCloud logs, then retry.');
       throw e;
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -554,7 +552,7 @@
     try { result = await response.json(); }
     catch { throw Error(`Server returned HTTP ${response.status} instead of JSON.`); }
     if (!response.ok) {
-      if (response.status === 404 && (url === '/api/admin/faq' || url === '/api/admin/ttc-role')) {
+      if (response.status === 404 && url === '/api/admin/faq') {
         throw Error(`Backend API ${url} is missing (HTTP 404). Upload the matching full swift-upgrade.mjs backend file to the repository root and redeploy InjectCloud. Do NOT use the old catalog-wide FAQ save.`);
       }
       const error=Error(result.error || `Request failed (${response.status}).`);
@@ -1584,79 +1582,6 @@
       }catch(e){error(e);}finally{save.disabled=false;}
     });
     out.append(form);
-
-    // TTC permission is website-configured. The Roblox tablet must still
-    // verify Discord-to-Roblox account linking before granting access.
-    const ttcCard=el('section',undefined,'sr-card');
-    ttcCard.append(el('h3','TTC Tablet Access — Discord Role'));
-    ttcCard.append(el('p','Select the TTC Discord role, or paste its Discord Role ID if the bot cannot fetch the role list. Website role settings do not automatically authorize Roblox players until secure account linking is configured.','sr-note'));
-    const ttcPicker=selectField('Authorized TTC Role',[{value:'',label:'Checking backend / Discord roles…'}],'');
-    const ttcManual=field('Or enter TTC Role ID (manual fallback)','');
-    ttcManual.input.placeholder='Discord Role ID — 16 to 22 digits';
-    ttcManual.input.inputMode='numeric';
-    ttcManual.input.maxLength=22;
-    ttcCard.append(ttcPicker.wrapper,ttcManual.wrapper);
-    const ttcInfo=el('p','Connecting to TTC role API…','sr-note');
-    ttcInfo.setAttribute('aria-live','polite');
-    ttcCard.append(ttcInfo);
-    const setTtcMessage=(message,good=false)=>{
-      ttcInfo.textContent=message;
-      ttcInfo.className=good?'sr-good':'sr-note';
-    };
-    ttcPicker.input.addEventListener('change',()=>{
-      ttcManual.input.value=ttcPicker.input.value;
-    });
-    const saveTtc=btn('Save TTC Role',async()=>{
-      const roleId=ttcManual.input.value.trim() || ttcPicker.input.value;
-      if(roleId&&!/^\d{16,22}$/.test(roleId)){
-        setTtcMessage('Invalid Discord Role ID. Paste a 16–22 digit role ID.');
-        return;
-      }
-      saveTtc.disabled=true;
-      try{
-        const saved=await api('/api/admin/ttc-role','PUT',{roleId},12000);
-        setTtcMessage(!saved.configured
-          ? 'TTC access disabled. No role is selected.'
-          : saved.verified===false
-            ? 'Role ID saved, but Discord could not verify that role yet. Check bot token / guild access. Tablet access remains unavailable until membership can be checked.'
-            : 'TTC role saved and verified. Roblox tablet access still requires secure Discord–Roblox account linking.',true);
-      }catch(e){setTtcMessage('Could not save TTC role: '+e.message);}
-      finally{saveTtc.disabled=false;}
-    },'primary');
-    saveTtc.disabled=true;
-    const retryTtc=btn('Retry Load',()=>loadTtcRole());
-    ttcCard.append(row(saveTtc,retryTtc));
-    out.append(ttcCard);
-    async function loadTtcRole(){
-      retryTtc.disabled=true;saveTtc.disabled=true;
-      setTtcMessage('Loading TTC role settings…');
-      try{
-        const data=await api('/api/admin/ttc-role','GET',undefined,12000);
-        if(!ttcPicker.input.isConnected)return;
-        const options=[{value:'',label:'Disable TTC role access'},...(data.roles||[]).map(r=>({value:r.id,label:`@${r.name}`}))];
-        ttcPicker.input.replaceChildren(...options.map(entry=>{
-          const option=el('option',entry.label);option.value=entry.value;
-          if(entry.value===data.roleId)option.selected=true;
-          return option;
-        }));
-        if(data.roleId&&!options.some(x=>x.value===data.roleId)){
-          const option=el('option','Saved TTC Role ID — '+data.roleId);
-          option.value=data.roleId;option.selected=true;ttcPicker.input.prepend(option);
-        }
-        ttcManual.input.value=String(data.roleId||'');
-        if(data.error){
-          setTtcMessage('Role list is unavailable: '+data.error+'. Paste a Discord Role ID manually and Save; the backend will keep permissions fail-closed if Discord membership is unavailable.');
-        }else{
-          setTtcMessage(data.configured?'TTC role loaded. You may select a different role and save.':'No TTC role selected. Choose a role and save.');
-        }
-        saveTtc.disabled=false;
-      }catch(err){
-        setTtcMessage('TTC settings cannot load: '+err.message);
-        ttcPicker.input.replaceChildren(el('option','Backend unavailable — press Retry Load'));
-        saveTtc.disabled=true;
-      }finally{retryTtc.disabled=false;}
-    }
-    void loadTtcRole();
 
     // Discord announcements are server announcements, NOT private DMs.
     const announceSection=el('section',undefined,'sr-card');

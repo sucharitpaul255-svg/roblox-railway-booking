@@ -235,9 +235,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   }
   db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('duty_pass_role_id',?)")
     .run(String(env.DISCORD_STAFF_ROLE_ID || '').trim());
-  // TTC access is configured in Admin Portal, not by a hardcoded inspector ID list.
-  // Default off: no one receives TTC permission until an administrator selects a role.
-  db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('ttc_role_id','')").run();
   // Administrator-managed labels only. Existing booking bodies are NEVER rewritten.
   // Keep labels short and ASCII for the Roblox paper ticket and PDF font.
   db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('food_options',?)")
@@ -264,22 +261,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return values;
   }
   const dutyRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='duty_pass_role_id'").get()?.value || '').trim();
-  const ttcRole = () => String(db.prepare("SELECT value FROM swift_settings WHERE key='ttc_role_id'").get()?.value || '').trim();
-  async function memberHasRole(userId, role) {
-    // Fail closed when Discord cannot verify guild membership or role.
-    if(!/^\d{16,22}$/.test(role) || !env.DISCORD_BOT_TOKEN || !env.DISCORD_GUILD_ID) return false;
-    try {
-      const r=await fetch(`${API}/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID)}/members/${encodeURIComponent(userId)}`,{
-        headers:{Authorization:`Bot ${env.DISCORD_BOT_TOKEN}`},signal:AbortSignal.timeout(9000)
-      });
-      if(!r.ok) return false;
-      const member=await r.json();
-      return Array.isArray(member.roles) && member.roles.includes(role);
-    } catch(e) {
-      console.warn('Swift Rail role permission check failed:',e.message);
-      return false;
-    }
-  }
   // Prefer the explicit multi-role configuration, falling back to the
   // original single role only when no multi-role setting has ever existed.
   const dutyRoles=()=>{
@@ -308,7 +289,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
   // Global public booking windows do not restrict authorized Duty Pass.
   // Actual staff eligibility is verified independently before issuing a ticket.
   const bookingWindowAllows=(quota,open=isOpen())=>open||quota==='DP';
-  const ttcEligible = userId => memberHasRole(userId, ttcRole());
   const send=(res,status,value)=>{json(res,status,value);return true;};
   const setting=key=>db.prepare('SELECT value FROM swift_settings WHERE key=?').get(key)?.value;
   const setSetting=(key,value)=>db.prepare('INSERT INTO swift_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
@@ -2029,56 +2009,6 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true,roleIds,roleId:roleIds[0]||'',configured:!!roleIds.length,revision:dutyRevision()});
-    }
-    // TTC role configured from website Settings. This authenticates Discord
-    // users on the website. Roblox tablet authorization ALSO requires a secure
-    // Discord-to-Roblox account link; username matching is NOT authentication.
-    if(p==='/api/ttc/role-eligibility' && req.method==='GET') {
-      const session=await auth(req);
-      const role=ttcRole();
-      return send(res,200,{eligible:await ttcEligible(session.user.id),configured:snowflake(role)});
-    }
-    if(p==='/api/admin/ttc-role' && req.method==='GET') {
-      await auth(req,true);
-      const roleId=ttcRole();
-      try {
-        const guildId=encodeURIComponent(env.DISCORD_GUILD_ID||'');
-        const roles=await discordRequest(`/guilds/${guildId}/roles`);
-        if(!Array.isArray(roles))throw Error('Discord roles are unavailable.');
-        return send(res,200,{roleId,configured:snowflake(roleId),apiVersion:'ttc-roles-v3',
-          roles:roles.filter(r=>r.id!==env.DISCORD_GUILD_ID).map(r=>({id:r.id,name:r.name})).sort((a,b)=>a.name.localeCompare(b.name))});
-      } catch(error) {
-        // Return existing setting even when the Discord bot cannot list guild
-        // roles. Admin can supply a role ID; actual membership still fails
-        // closed while Discord is unreachable.
-        return send(res,200,{roleId,configured:snowflake(roleId),roles:[],apiVersion:'ttc-roles-v3',error:error.message});
-      }
-    }
-    if(p==='/api/admin/ttc-role' && req.method==='PUT') {
-      const session=await auth(req,true);csrf(req,session);
-      const data=await body(req),roleId=String(data.roleId??'').trim();
-      if(roleId&&!snowflake(roleId))fail(400,'Choose a valid TTC Discord role, or clear the selection.');
-      let verified=!roleId;
-      if(roleId) {
-        try {
-          const roles=await discordRequest(`/guilds/${encodeURIComponent(env.DISCORD_GUILD_ID||'')}/roles`);
-          if(!Array.isArray(roles))throw Error('Discord roles are unavailable.');
-          if(!roles.some(r=>r.id===roleId && r.id!==env.DISCORD_GUILD_ID))
-            fail(400,'Selected TTC role does not belong to this Discord server.');
-          verified=true;
-        }catch(error){
-          // Do not silently accept a role known to be invalid when the guild
-          // was reachable. A hard validation error is handled by the caller.
-          if(error.status===400 || /does not belong to this Discord server/.test(error.message))throw error;
-          // The role ID can be stored while the bot is offline, but no player
-          // is eligible until the server can *actually* verify guild membership.
-          console.warn('TTC Role ID saved while Discord role list is unavailable:',error.message);
-        }
-      }
-      db.prepare("INSERT INTO swift_settings(key,value) VALUES('ttc_role_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run(roleId);
-      audit(session,roleId?'TTC role configured':'TTC role disabled');
-      return send(res,200,{ok:true,roleId,configured:!!roleId,verified});
     }
     // Public readonly list used by the booking wizard.
     if(p==='/api/food-options' && req.method==='GET'){
