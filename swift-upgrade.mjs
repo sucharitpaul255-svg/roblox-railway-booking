@@ -960,6 +960,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return {code:labels[offset][0],label:labels[offset][1],bay:bay+1};
   }
   const classCoaches=(t,code)=>physical(t).filter(x=>x.classCode===code);
+  // EFT allocations are separate from public ticket admission, but occupy
+  // the very same physical berth inventory for their booked route segment.
+  function eftAllocations(t,date,code=null){
+    return db.prepare('SELECT body FROM swift_onboard_eft_v1 WHERE train_id=? AND journey_date=?').all(t.id,date)
+      .map(r=>JSON.parse(r.body)).filter(e=>e.coach&&Number.isInteger(Number(e.seat))&&Number(e.seat)>0&&(!code||e.class===code));
+  }
   function occupied(t,date,code,from=t.from,to=t.to){
     const requested=routeLeg(t,from,to)||routeLeg(t,t.from,t.to);
     const used=new Map();
@@ -969,6 +975,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const coachId=b.coachId || `${TYPES[code]?.prefix||'S'}${b.coachNumber||1}`;
       if(!used.has(coachId))used.set(coachId,new Set());
       used.get(coachId).add(Number(b.seat));
+    }
+    for(const e of eftAllocations(t,date,code)){
+      const assigned=ticketLeg(t,e);
+      if(!assigned||!overlap(requested,assigned))continue;
+      if(!used.has(e.coach))used.set(e.coach,new Set());
+      used.get(e.coach).add(Number(e.seat));
     }
     return used;
   }
@@ -2392,7 +2404,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     if(p==='/api/public/build-version'&&req.method==='GET'){
       return send(res,200,{
         product:'Swift Rail',
-        backendVersion:'24.1-live-ttc-open-previewfix.1',
+        backendVersion:'24.2-eft-live-berths',
         manualSeatAllotment:'physical-vacancy-only',
         publicBookingLimit:'confirmed-cap-plus-4-RAC-plus-6-WL',
         publicVikalp:'RAC-and-Waitlist-only',
@@ -2642,7 +2654,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!validDay(date)||date<istToday()||Date.parse(date+'T'+c.departure+':00+05:30')<=Date.now())return 'Journey has already departed';
       const actual=train(c.trainId,date);
       if(journeyDate(actual)===date&&sameSchedule(actual,c))return null;
-      if(count(c.trainId,date,liveStatuses))return 'Existing active reservations on '+date;
+      if(count(c.trainId,date,liveStatuses)||eftAllocations(base,date).length)return 'Existing active reservations or EFT berth allocations on '+date;
       if(journeyControl(base,date)?.chart_at)return 'Final chart already prepared on '+date;
       if(journeyControl(base,date))return 'Journey already sealed on '+date;
       return null;
@@ -2691,7 +2703,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const existingStops=stopPlan(t).map(x=>[x.code,x.arrivalOffset,x.departureOffset]);
       const nextStops=candidate.stops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]);
       const same=t.from===candidate.from&&t.to===candidate.to&&t.departure===candidate.departure&&Number(t.minutes)===candidate.minutes&&journeyDate(t)===date&&JSON.stringify(existingStops)===JSON.stringify(nextStops);
-      if(countActive&&!same)return 'Existing active tickets: schedule changes would invalidate reserved journey details';
+      if((countActive||eftAllocations(t,date).length)&&!same)return 'Existing active tickets or EFT berth allocations: schedule changes would invalidate reserved journey details';
       if(journeyControl(t,date)?.chart_at&&!same)return 'Final chart already prepared; do not change this journey';
       return null;
     }
@@ -3754,8 +3766,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             boardingAt:String(t.from||''),
             to:String(t.to||''),
             class:String(t.class||''),
-            coach:'',
-            seat:'',
+            coach:String(t.coach||''),
+            seat:t.seat?String(t.seat):'',
             source:'EFT'
           }));
         const rows=[...bookingRows,...eftRows];
@@ -3784,6 +3796,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!leg)fail(400,'Invalid From/To station order for this train.');
         if(!plan(matched).some(item=>item.code===travelClass))fail(400,'Selected class is not available on this train.');
 
+        const mode=input.allocateBerth===true;
+        const coachId=String(input.coach||'').trim(),seat=Number(input.seat||0);
+        if(!mode&&(coachId||seat))fail(400,'Select berth allotment explicitly, or issue a fine-only EFT.');
+        const physicalCoach=mode?classCoaches(matched,travelClass).find(x=>x.id===coachId):null;
+        if(mode&&(!physicalCoach||!integer(seat,1,physicalCoach.seats)))fail(400,'Choose a valid coach and berth in the selected class.');
         const existingBookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND date=? AND status IN ('Confirmed','RAC','Waitlisted','Pending')")
           .all(matched.id,date)
           .map(r=>{try{return JSON.parse(r.body);}catch{return null;}})
@@ -3799,8 +3816,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             .get(matched.id,date,passengerRobloxUserId);
           if(existing){
             ticket=JSON.parse(existing.body);
+            if(Boolean(ticket.coach)!==mode||(mode&&(ticket.coach!==coachId||Number(ticket.seat)!==seat||ticket.from!==leg.from||ticket.to!==leg.to||ticket.class!==travelClass)))fail(409,'An EFT already exists for this passenger and service. Existing allocation unchanged.');
             duplicate=true;
           }else{
+            if(mode&&occupied(matched,date,travelClass,leg.from,leg.to).get(coachId)?.has(seat))fail(409,'Berth already occupied for this journey segment. Refresh Seat Map and choose another berth.');
             const serial='EFT-'+crypto.randomBytes(4).toString('hex').toUpperCase();
             const nowIso=new Date().toISOString();
             ticket={
@@ -3819,8 +3838,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
               issuedAt:nowIso,
               fare:'0.00',
               status:'ONBOARD EFT',
-              coach:'',
-              seat:''
+              reason:String(input.reason||'Without Ticket').slice(0,80),
+              coach:mode?coachId:'',
+              seat:mode?seat:''
+
             };
             db.prepare('INSERT INTO swift_onboard_eft_v1(serial,train_id,journey_date,passenger_roblox_id,passenger_username,body,created_at) VALUES(?,?,?,?,?,?,?)')
               .run(serial,matched.id,date,passengerRobloxUserId,passengerUsername,JSON.stringify(ticket),nowIso);
