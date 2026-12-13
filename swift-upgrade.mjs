@@ -966,6 +966,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return db.prepare('SELECT body FROM swift_onboard_eft_v1 WHERE train_id=? AND journey_date=?').all(t.id,date)
       .map(r=>JSON.parse(r.body)).filter(e=>e.coach&&Number.isInteger(Number(e.seat))&&Number(e.seat)>0&&(!code||e.class===code));
   }
+  function hasCurrentEftAllocations(trainId=null){
+    const rows=trainId===null?db.prepare('SELECT body FROM swift_onboard_eft_v1 WHERE journey_date>=?').all(istToday()):db.prepare('SELECT body FROM swift_onboard_eft_v1 WHERE train_id=? AND journey_date>=?').all(trainId,istToday());
+    return rows.some(({body})=>{const e=JSON.parse(body);return e.coach&&Number(e.seat)>0;});
+  }
   function occupied(t,date,code,from=t.from,to=t.to){
     const requested=routeLeg(t,from,to)||routeLeg(t,t.from,t.to);
     const used=new Map();
@@ -3148,6 +3152,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const current=getCatalog();
         const selected=current.trains.find(t=>t.id===id);
         if(!selected)fail(404,'Train not found. Refresh the train list.');
+        if(hasCurrentEftAllocations(id))fail(409,'Current EFT berth allocations exist on this train. Keep the service until these journeys finish.');
         if(data.expectedSignature!==undefined){
           if(data.expectedSignature!==trainSignature(selected))trainConflict();
         }else if(Number(data.revision)!==current.revision){
@@ -3231,6 +3236,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       // Station/coach/route constraints are independently enforced above.
       const checked=next;
       const priorId=old?orig:merged.id;
+       if(old&&hasCurrentEftAllocations(priorId)){
+         const planKey=p=>JSON.stringify(p.map(x=>[x.code,x.count,x.variant,x.seats]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+         if(orig!==merged.id||old.from!==merged.from||old.to!==merged.to||old.departure!==merged.departure||Number(old.minutes)!==Number(merged.minutes)||journeyDate(old)!==selectedDate||JSON.stringify(stopPlan(old).map(x=>[x.code,x.arrivalOffset,x.departureOffset]))!==JSON.stringify(preparedStops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]))||planKey(plan(old))!==planKey(coachPlan))fail(409,'Current EFT berth allocations exist. Keep the train number, schedule and coach layout unchanged until the journeys finish.');
+       }
       const journeyDates=db.prepare("SELECT DISTINCT date FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(priorId).map(r=>r.date);
       const maxUsed=journeyDates.reduce((largest,date)=>Math.max(largest,count(priorId,date,['Pending','Confirmed','RAC','Waitlisted'])),0);
       // Final chart confirmations may exceed the initial confirmed quota.
@@ -3627,6 +3636,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const remove=p.match(/^\/api\/admin\/remove-all-(trains|stations|destinations|faqs)$/);
     if(remove&&req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);const data=await body(req),kind=remove[1],phrase=`REMOVE ALL ${kind.toUpperCase()}`;if(data.confirm!==phrase)fail(400,`Type ${phrase} to continue.`);
+      if(['trains','stations'].includes(kind)&&hasCurrentEftAllocations())fail(409,'Current EFT berth allocations exist. Finish those journeys before removing all trains or stations.');
       // Catalog cleanup is independent of ticket history. A separate action
       // explicitly deletes booking records if the admin requests it.
       const current=getCatalog();
