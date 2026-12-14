@@ -3461,6 +3461,48 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true,deleted:1,pnr,previousStatus});
     }
+    // Separate destructive admin tools. Never delete public bookings implicitly.
+    const cleanupMatch=p.match(/^\/api\/admin\/clear-all-(timetable|eft)$/);
+    if(cleanupMatch&&(req.method==='GET'||req.method==='POST')){
+      const admin=await auth(req,true);
+      const isTimetable=cleanupMatch[1]==='timetable';
+      const tables=isTimetable?[
+        'swift_timetable_calendar_v1','swift_train_schedules',
+        'swift_timetable_previews','swift_timetable_history_v1',
+        'swift_timetable_publication_stages_v1','swift_timetable_publication_sources_v1',
+        'swift_timetable_discord_v1'
+      ]:['swift_onboard_eft_v1'];
+      const snapshot=()=>{
+        const counts=Object.fromEntries(tables.map(table=>[table,db.prepare('SELECT COUNT(*) AS n FROM '+table).get().n]));
+        const activeBookings=db.prepare("SELECT COUNT(*) AS n FROM bookings WHERE date>=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").get(istToday()).n;
+        const activeEfts=db.prepare('SELECT COUNT(*) AS n FROM swift_onboard_eft_v1 WHERE journey_date>=?').get(istToday()).n;
+        const locks=isTimetable?db.prepare('SELECT COUNT(*) AS n FROM swift_journey_automation WHERE journey_date>=?').get(istToday()).n:0;
+        return {total:Object.values(counts).reduce((a,b)=>a+b,0)+locks,counts,locks,activeBookings,activeEfts,revision:getCatalog().revision};
+      };
+      if(req.method==='GET')return send(res,200,snapshot());
+      csrf(req,admin);
+      const input=await body(req),phrase=isTimetable?'DELETE ALL TIMETABLE DATA':'DELETE ALL EFT';
+      if(input.confirm!==phrase)fail(400,'Type '+phrase+' to confirm.');
+      if(!Number.isSafeInteger(input.expectedCount)||input.expectedCount<0)fail(400,'Invalid cleanup count.');
+      if(isTimetable&&(timetablePosting||timetableRendering||publicationDetectBusy||timetableImportBusy))fail(409,'Another timetable operation is running. Retry when it finishes.');
+      let deleted=0;
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const current=snapshot();
+        if(input.expectedCount!==current.total||(isTimetable&&input.revision!==current.revision))fail(409,'Data changed. Open the cleanup confirmation again.');
+        if(isTimetable&&(current.activeBookings||current.activeEfts))fail(409,'Resolve current/future bookings and EFT records first. No timetable data was deleted.');
+        for(const table of tables)deleted+=db.prepare('DELETE FROM '+table).run().changes;
+        if(isTimetable){
+          // Preserve train catalog, base route/stop configuration, coach plans,
+          // booking limits, manual regret and past chart history.
+          deleted+=db.prepare('DELETE FROM swift_journey_automation WHERE journey_date>=?').run(istToday()).changes;
+          db.prepare('UPDATE catalog SET revision=revision+1 WHERE id=1').run();
+        }
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      audit(admin,'ADMIN CLEANUP: '+phrase+' • '+deleted+' records');
+      return send(res,200,{ok:true,deleted,revision:getCatalog().revision});
+    }
     if(p==='/api/admin/clear-all-bookings' && req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);
       const data=await body(req);
