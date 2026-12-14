@@ -1832,6 +1832,28 @@
     const link=el('a');link.href=address;link.download=name;document.body.append(link);link.click();link.remove();
     setTimeout(()=>URL.revokeObjectURL(address),30000);
   }
+  async function clearAdminData(kind,button) {
+    const timetable=kind==='timetable';
+    const endpoint='/api/admin/clear-all-'+kind;
+    const phrase=timetable?'DELETE ALL TIMETABLE DATA':'DELETE ALL EFT';
+    button.disabled=true;
+    try{
+      const stats=await api(endpoint);
+      if(timetable&&(stats.activeBookings||stats.activeEfts)){
+        throw Error('Timetable reset blocked: '+stats.activeBookings+' current/future bookings and '+stats.activeEfts+' current/future EFTs. Resolve them separately first. Nothing deleted.');
+      }
+      if(!stats.total){showMessage($('sr-content'),'There are no records to clear.',true);return;}
+      const warning=timetable
+        ? 'Remove all saved timetable dates, imports, previews and publication records, including upcoming chart locks. Trains, coach plans, base routes and bookings will remain. Previously posted Discord messages will remain.'
+        : 'Permanently remove all issued EFT records, including fine-only tickets and berth allocations. These berths will be released; ordinary bookings remain. In-game copies restored from separate Roblox storage may require a game-side fix.';
+      if(!confirm(warning+'\nRecords to remove: '+stats.total+'\nContinue?'))return;
+      if(prompt('Type '+phrase+' to confirm:')!==phrase)return;
+      const response=await api(endpoint,'POST',{confirm:phrase,expectedCount:stats.total,revision:stats.revision});
+      await refreshCatalog();
+      await changeTab(timetable?'timetable':'bookings');
+      showMessage($('sr-content'),response.deleted+' records cleared. '+(timetable?'Import a fresh timetable or edit your trains.':'Website EFT records cleared; normal bookings preserved.'),true);
+    }finally{button.disabled=false;}
+  }
   async function clearAllBookings(total) {
     if(!Number.isSafeInteger(total)||total<0)throw Error('Booking count could not be verified. Refresh the page.');
     if(total===0){showMessage($('sr-content'),'There are no bookings to clear.',true);return;}
@@ -1898,6 +1920,8 @@
       },'primary');
       exportButton.setAttribute('aria-expanded','false');
       toolbar.append(btn('Clear All Bookings',()=>clearAllBookings(stats.total),'danger'),exportButton);
+      const clearEft=btn('Delete All EFT',()=>clearAdminData('eft',clearEft),'danger');
+      toolbar.append(clearEft);
       out.append(toolbar,archive,el('p','Export a backup before clearing bookings. Deletion is permanent.','sr-note'));
       const panel=el('div',undefined,'sr-card');
       const filters=el('div');filters.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;align-items:end;';
@@ -2694,6 +2718,8 @@
 
   async function timetableImport(request){
     const out=page('Smart Timetable Import');
+    const clearTimetable=btn('Delete All Timetable Data',()=>clearAdminData('timetable',clearTimetable),'danger');
+    out.append(row(clearTimetable),el('p','Reset saved timetable data without deleting trains or ordinary bookings. Current/future tickets must be resolved first.','sr-note'));
     out.append(el('p','Upload Excel, PDF or a clear PNG/JPEG/WebP timetable (maximum 2 MB). Structured data is read directly; scanned timetables use local OCR. Review detected train numbers, ARR/DEP times and dates before publishing. No paid AI API is needed.','sr-note'));
     out.append(el('p','Combined UP/DOWN tables, separate sheets, side-by-side tables and chronological dispatch tables are supported. One journey per train number per date is supported. Unresolved or ambiguous train rows must be corrected before publishing; existing tickets remain protected.','sr-note'));
     const panel=el('div',undefined,'sr-card');
