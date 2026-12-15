@@ -6,3 +6,35 @@ button,a,input,select,textarea,summary{transition:transform .23s cubic-bezier(.2
 @media(max-width:1000px){.motion-heading{padding:24px 20px}.motion-heading .eyebrow{font-size:9px}.motion-badge{display:none}.motion-copy{padding:10px 24px}.motion-copy strong{font-size:39px}.motion-train{width:100%;left:10%}.motion-sun{width:55px;height:55px;right:25px;top:160px}}
 @media(max-width:720px){.motion-panel{min-height:450px;height:450px}.motion-copy strong{font-size:43px}.motion-heading .eyebrow{font-size:10px}.motion-badge{display:flex}.motion-bottom{left:24px;right:20px}.motion-bottom>span{font-size:9px}.motion-train{bottom:112px}.motion-track{bottom:109px}.faq-item summary{font-size:17px;padding:18px;gap:12px}.faq-answer{padding:0 20px 20px}.faq-answer p{font-size:16px}.faq-mark{font-size:55px}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.motion-control{display:none}.faq-item:hover,.nav-link:hover,.secondary:hover,.small-button:hover{transform:none}}
+
+/* Coach formation editor and passenger dashboard */
+.sr-formation-preview { display:flex;flex-wrap:wrap;gap:6px;margin-top:12px; }
+.sr-formation-preview span { display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:12px;font-weight:700; }
+.sr-formation-engine { background:#c45327;color:white; }
+.sr-formation-passenger { background:#225d87;color:white; }
+.sr-formation-service { background:#6c7381;color:white; }
+#sr-coach-positions { width:min(940px,calc(100% - 24px));max-height:88vh;overflow:auto;border:1px solid var(--line);border-radius:18px;padding:clamp(16px,3vw,30px);background:var(--surface);color:var(--ink);box-shadow:0 20px 80px #0005; }
+#sr-coach-positions::backdrop { background:#081018a8; }
+#sr-coach-positions h2 { margin:0;font-size:clamp(22px,4vw,30px); }
+.sr-cp-head { display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:18px; }
+.sr-cp-controls { display:grid;grid-template-columns:minmax(130px,1fr) minmax(180px,2fr) auto;align-items:end;gap:12px; }
+.sr-cp-controls label { display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px;font-weight:700; }
+.sr-cp-controls input,.sr-cp-controls select { min-width:0;width:100%;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);font:inherit; }
+.sr-cp-warning { border:1px solid #c68a31;border-radius:10px;background:#d99c271c;color:var(--ink);padding:12px 14px;font-size:13px;line-height:1.5;margin:16px 0; }
+.sr-cp-summary { margin:20px 0 8px; }
+.sr-cp-summary h3 { margin:0 0 4px; }
+.sr-cp-meta { color:var(--muted);font-size:13px;margin:5px 0; }
+.sr-cp-rake { display:flex;gap:8px;align-items:stretch;overflow-x:auto;padding:14px 4px 21px;scrollbar-width:thin; }
+.sr-cp-car { position:relative;flex:0 0 96px;min-height:85px;padding:12px 5px 16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border-radius:11px;border:1px solid #ffffff42;background:#225d87;color:white;text-align:center; }
+.sr-cp-car::after { content:'';position:absolute;bottom:-7px;left:14px;right:14px;height:9px;background:radial-gradient(circle at 5px 4px,#495360 4px,transparent 4.5px),radial-gradient(circle at calc(100% - 5px) 4px,#495360 4px,transparent 4.5px); }
+.sr-cp-car strong { font-size:17px; }
+.sr-cp-car small { font-size:10px;line-height:1.25; }
+.sr-cp-car.engine { background:#b84e22;flex-basis:110px;border-radius:18px 7px 7px 18px; }
+.sr-cp-car.engine.rear { border-radius:7px 18px 18px 7px; }
+.sr-cp-car.service { background:#56616c; }
+.sr-cp-positions-list { display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:7px;margin:8px 0 18px; }
+.sr-cp-positions-list span { border:1px solid var(--line);border-radius:8px;padding:8px;color:var(--ink);font-size:12px; }
+@media(max-width:600px){.sr-cp-controls{grid-template-columns:1fr}.sr-cp-controls button{width:100%}.sr-cp-car{flex-basis:85px}.sr-cp-controls select{max-width:100%}}
+
+#coachPositionsButton { white-space:normal; }
+@media(max-width:720px) { .search-tabs { flex-wrap:wrap;gap:6px 14px; } .search-tabs button { font-size:13px; } .search-tabs>span { display:none; } }

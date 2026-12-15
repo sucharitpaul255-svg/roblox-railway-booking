@@ -28,6 +28,23 @@ const TYPES = {
   GR3A: {name:'Garib Rath AC 3 Tier',prefix:'G',variants:[['Garib Rath 81',81,'nine'],['Garib Rath 78',78,'nine']]},
   GRCC: {name:'Garib Rath Chair Car',prefix:'J',variants:[['Chair Car 78 (verify rake)',78,'chair5']]}
 };
+const SERVICE_TYPES = {
+  EOG:{name:'End-on Generation Power Car',prefix:'EOG',variants:[['LHB Power Car',0,'service']],nonPassenger:true},
+  SCBP:{name:'LHB Parcel Coach',prefix:'SCBP',variants:[['LHB Parcel Van',0,'service']],nonPassenger:true}
+};
+function formationCoaches(passengerPlan,serviceCoaches={},order=[]){
+  const groups=[{code:'EOG',count:Number(serviceCoaches.EOG)||0},...passengerPlan,{code:'SCBP',count:Number(serviceCoaches.SCBP)||0}];
+  const coaches=groups.flatMap(group=>{
+    const type=TYPES[group.code]||SERVICE_TYPES[group.code];
+    return Array.from({length:group.count},(_,i)=>({
+      id:type.prefix+(i+1),code:group.code,name:type.name,passenger:!type.nonPassenger
+    }));
+  });
+  const byId=new Map(coaches.map(c=>[c.id,c]));
+  const result=[];
+  for(const id of Array.isArray(order)?order:[])if(byId.has(id)){result.push(byId.get(id));byId.delete(id);}
+  return [...result,...byId.values()];
+}
 const clean = x => String(x ?? '—').replace(/[@`]/g,'').slice(0,160);
 const integer = (x,min,max) => Number.isInteger(Number(x)) && Number(x)>=min && Number(x)<=max;
 const clock = x => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(x));
@@ -141,6 +158,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_history_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,owner TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,start_date TEXT,end_date TEXT,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_calendar_v1(train_id TEXT NOT NULL,journey_date TEXT NOT NULL,profile_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(train_id,journey_date));
     CREATE INDEX IF NOT EXISTS swift_timetable_calendar_date_v1 ON swift_timetable_calendar_v1(journey_date);
+    CREATE TABLE IF NOT EXISTS swift_public_timetable_dates_v1(journey_date TEXT PRIMARY KEY,train_ids TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_stages_v1(id TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,name TEXT NOT NULL,journey_date TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_sources_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,name TEXT NOT NULL,start_date TEXT NOT NULL,end_date TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
@@ -351,6 +369,31 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const byId=new Map(entries.map(x=>[x.train_id,x]));
     return getCatalog().trains.map(t=>calendarOverlay(t,date,byId.get(t.id))).filter(t=>journeyDate(t)===date);
   }
+  // A full import is the authoritative passenger roster for each covered date.
+  // Keep old schedules for existing PNRs/EFTs and staff chart operations.
+  function publicRoster(date){
+    const row=db.prepare('SELECT train_ids FROM swift_public_timetable_dates_v1 WHERE journey_date=?').get(date);
+    return row?new Set(JSON.parse(row.train_ids)):null;
+  }
+  function isPublicService(t,date){
+    if(!t||!t.active||journeyDate(t)!==date)return false;
+    const roster=publicRoster(date);
+    return !roster||roster.has(t.id);
+  }
+  function publicTrainsForDate(date){
+    const roster=publicRoster(date);
+    return trainsForDate(date).filter(t=>t.active&&(!roster||roster.has(t.id)));
+  }
+  function savePublicRoster(days,choices){
+    const wanted=new Map(days.map(d=>[d,new Set()]));
+    for(const day of days)for(const c of choices){
+      const date=addDays(day,c.originDay||0);
+      if(!wanted.has(date))wanted.set(date,new Set());
+      wanted.get(date).add(c.trainId);
+    }
+    const write=db.prepare('INSERT INTO swift_public_timetable_dates_v1 VALUES(?,?) ON CONFLICT(journey_date) DO UPDATE SET train_ids=excluded.train_ids');
+    for(const [date,ids] of wanted)write.run(date,JSON.stringify([...ids]));
+  }
   function calendarUsesStation(station){
     const rows=db.prepare('SELECT body FROM swift_timetable_calendar_v1 WHERE journey_date>=?').all(istToday());
     return rows.some(row=>{const c=JSON.parse(row.body);return c.from===station.name||c.to===station.name||c.stops.some(x=>x.code===station.code);});
@@ -370,6 +413,25 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const day=Date.parse(`${value}T00:00:00Z`);
     return Number.isFinite(day) && new Date(day).toISOString().slice(0,10)===value;
   };
+  // Recover authoritative dates from older full file imports on first upgrade.
+  // Later imports update the roster atomically; partial corrections never replace it.
+  if(!db.prepare("SELECT 1 FROM swift_settings WHERE key='public_roster_migrated_v1'").get()){
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const histories=db.prepare("SELECT name,start_date,end_date,body FROM swift_timetable_history_v1 WHERE kind='calendar' ORDER BY created_at,rowid").all();
+      for(const h of histories){
+        if(!/\.(xlsx|pdf|png|jpe?g|webp)$/i.test(h.name)||!validDay(h.start_date)||!validDay(h.end_date)||h.start_date>h.end_date)continue;
+        const choices=JSON.parse(h.body).candidates;
+        if(!Array.isArray(choices)||!choices.length||choices.some(c=>typeof c.trainId!=='string'||!Number.isInteger(c.originDay||0)||(c.originDay||0)<0||(c.originDay||0)>7))continue;
+        const days=[];
+        for(let d=h.start_date;d<=h.end_date&&days.length<366;d=addDays(d,1))days.push(d);
+        if(days.at(-1)!==h.end_date||addDays(h.end_date,7)<istToday())continue;
+        savePublicRoster(days,choices);
+      }
+      db.prepare("INSERT INTO swift_settings(key,value) VALUES('public_roster_migrated_v1','1')").run();
+      db.exec('COMMIT');
+    }catch(error){db.exec('ROLLBACK');throw error;}
+  }
   const announceSetting=key=>String(db.prepare('SELECT value FROM swift_settings WHERE key=?').get(key)?.value||'').trim();
   const snowflake=value=>/^\d{16,22}$/.test(String(value||''));
   async function discordRequest(route,options={}){
@@ -1234,7 +1296,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       pref.includes('lower')?'Lower berth':pref.includes('middle')?'Middle berth':
       pref.includes('upper')?'Upper berth':pref.includes('window')?'Window':
       pref.includes('aisle')?'Aisle':'';
-    return trainsForDate(b.date).filter(candidate=>candidate.id!==b.trainId&&candidate.active&&
+    return publicTrainsForDate(b.date).filter(candidate=>candidate.id!==b.trainId&&
       journeyDate(candidate)===b.date&&plan(candidate).some(c=>c.code===b.coach))
       .map(candidate=>{
         const leg=routeLeg(candidate,b.from,b.to);
@@ -2154,7 +2216,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const from=String(url.searchParams.get('from')||''),to=String(url.searchParams.get('to')||'');
       const date=String(url.searchParams.get('date')||'');
       if(!/^\d{4}-\d{2}-\d{2}$/.test(date))fail(400,'Select a valid journey date.');
-      const matches=trainsForDate(date).filter(t=>t.active).map(t=>({train:t,leg:routeAvailability(t,date,from,to)})).filter(x=>x.leg);
+      const matches=publicTrainsForDate(date).map(t=>({train:t,leg:routeAvailability(t,date,from,to)})).filter(x=>x.leg);
       return send(res,200,{serverNow:Date.now(),trains:matches.map(({train:t,leg})=>({
         id:t.id,name:t.name,trainFrom:t.from,trainTo:t.to,
         from:leg.from,to:leg.to,departure:leg.departure,arrival:leg.arrival,minutes:leg.minutes,
@@ -2162,7 +2224,16 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         journeyDate:date,active:t.active,departureAt:leg.departureAt,stationStatus:leg.stationStatus,chartPrepared:leg.chartPrepared
       }))});
     }
-    if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:TYPES});
+    if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:{...TYPES,...SERVICE_TYPES}});
+    if(p==='/api/public/coach-positions'&&req.method==='GET'){
+      const date=String(url.searchParams.get('date')||istToday());
+      if(!validDay(date))fail(400,'Choose a valid journey date.');
+      const trains=publicTrainsForDate(date).map(t=>({
+        id:t.id,name:t.name,from:t.from,to:t.to,departure:t.departure,pushPull:t.pushPull===true,
+        coaches:formationCoaches(plan(t),t.serviceCoaches,t.coachOrder)
+      }));
+      return send(res,200,{date,trains,updatedAt:new Date().toISOString(),notice:'Coach positions reflect the latest configured rake, not GPS. Actual coach positions may differ or be reversed. Please check the coach-position display at the station before boarding.'});
+    }
     if(p==='/api/catalog'&&req.method==='GET'){
       const source=getCatalog();const trains=source.trains.map(t=>({...t,journeyDate:journeyDate(t),classes:plan(t).map(p=>p.code),stops:routePoints(t).slice(1,-1).map(p=>p.station)}));
       return send(res,200,{...source,trains});
@@ -2360,7 +2431,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!id||id.length>50||!/^\d{4}-\d{2}-\d{2}$/.test(date)||from.length>90||to.length>90)
         fail(400,'Choose a train, journey date and stations.');
       const t=train(id,date);
-      if(!t||!t.active||journeyDate(t)!==date)
+      if(!isPublicService(t,date))
         fail(404,'Train or journey date is unavailable.');
       const leg=routeLeg(t,from||t.from,to||t.to);
       if(!leg)fail(400,'These stations are not in travel order on this train.');
@@ -2395,12 +2466,12 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         fail(400,'Train and booked route are required.');
       const date=String(url.searchParams.get('date')||'');
       const t=train(id,date);
-      if(!t||!t.active||(date&&journeyDate(t)!==date))fail(404,'Train unavailable.');
+      if(!t||!t.active||(date&&!isPublicService(t,date)))fail(404,'Train unavailable.');
       const stops=boardableStops(t,from,to);
       if(!stops.length)fail(400,'No valid boarding stations on this route.');
       return send(res,200,{trainId:t.id,from,to,stops});
     }
-    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:trainsForDate(date).filter(t=>t.active).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,publicSeats(t,date,x.code)])),remainingTrainBookings:publicRegret(t,date)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
+    if(p==='/api/availability'&&req.method==='GET'){const date=url.searchParams.get('date');if(!/^\d{4}-\d{2}-\d{2}$/.test(date||''))fail(400,'Invalid date.');return send(res,200,{date,trains:publicTrainsForDate(date).map(t=>({trainId:t.id,coaches:Object.fromEntries(plan(t).map(x=>[x.code,publicSeats(t,date,x.code)])),remainingTrainBookings:publicRegret(t,date)?0:Math.max(0,limit(t.id)-count(t.id,date))}))});}
     if(p==='/api/bookings'&&req.method==='POST'){
       const s=await auth(req);csrf(req,s);const data=await body(req),t=train(data.trainId,data.date);
       if(!bookingWindowAllows(data.quota))fail(423,'Bookings are closed. Please wait for the next booking window.');
@@ -2416,7 +2487,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!selectedBoarding)
         fail(400,'Boarding station must be the booked-from station or a later scheduled stop before destination.');
       if(!validDay(data.date)||data.date<new Date(Date.now()-86400000).toISOString().slice(0,10))fail(400,'Invalid journey date.');
-      if(journeyDate(t)!==data.date)fail(409,'This train is not scheduled for the selected journey date. Search again for an available service.');
+      if(!isPublicService(t,data.date))fail(409,'This train is not scheduled for the selected journey date. Search again for an available service.');
       if(data.quota==='TQ')fail(400,'Tatkal quota has been removed from Swift Rail. Please use General quota.');
       if(!['GN','DP'].includes(data.quota))fail(400,'Invalid booking quota.');
       if(!/^[\s\S]{2,40}$/.test(String(data.passenger||'').trim())||!/^[A-Za-z0-9_]{3,20}$/.test(String(data.robloxUsername||'')))fail(400,'Invalid passenger or Roblox username.');
@@ -2440,7 +2511,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         // Under BEGIN IMMEDIATE, re-check admin override against concurrent
         // changes; a newly locked train must never issue a new PNR.
         const currentTrain=train(t.id,data.date);
-        if(!currentTrain||!currentTrain.active||trainSignature(currentTrain)!==initialTrainSignature)fail(409,'Train details changed. Search again before booking.');
+        if(!isPublicService(currentTrain,data.date)||trainSignature(currentTrain)!==initialTrainSignature)fail(409,'Train details changed. Search again before booking.');
         if(!bookingWindowAllows(data.quota))fail(423,'Bookings are closed. Please wait for the next booking window.');
         if(dutyPermission&&dutyPermission.revision!==dutyRevision())fail(403,'Duty Pass permissions changed. Please try again.');
         if(publicRegret(t,data.date))
@@ -2886,7 +2957,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             if(JSON.stringify(omitted)!==JSON.stringify(preview.omitted))fail(409,'Omitted services or their reservations changed. Scan again.');
             removeOmittedServices(omitted);
           }
-          if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId,preview.preserveBookings===true,correctionTotals);
+          if(preview.mode==='calendar'){
+            const days=calendarRange(preview.baseDate,preview.endDate);
+            services=saveCalendarAssignments(days,()=>snapshots,historyId,preview.preserveBookings===true,correctionTotals);
+            if(preview.fullImport)savePublicRoster(days,snapshots);
+          }
           recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services,preserveBookings:preview.preserveBookings===true,correctionTotals,changes,omitted,replaceDateTimetable:preview.replaceDateTimetable===true});
           const verified=[];
           if(preview.mode==='calendar'){
@@ -2901,7 +2976,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
               expected.get(date).push(candidate);
             }
             for(const [date,rows] of expected){
-              const live=new Map(trainsForDate(date).map(t=>[t.id,t]));
+              const live=new Map((preview.fullImport?publicTrainsForDate(date):trainsForDate(date)).map(t=>[t.id,t]));
               for(const candidate of rows){
                 const actual=live.get(candidate.trainId);
                 if(!actual||actual._calendarProfile!==historyId||!sameSchedule(actual,candidate)||(preview.fullImport&&!actual.active))fail(409,'Passenger timetable verification failed for '+candidate.trainId+' on '+date+'. No schedules changed.');
@@ -3225,11 +3300,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const date=String(url.searchParams.get('date')||'');
       if(!validDay(date))fail(400,'Choose a valid journey date.');
       const current=getCatalog(),dated=new Map(trainsForDate(date).map(t=>[t.id,t]));
-      return send(res,200,{date,revision:current.revision,trains:current.trains.map(base=>{
+      return send(res,200,{date,revision:current.revision,importControlled:!!publicRoster(date),trains:current.trains.map(base=>{
         const t=dated.get(base.id),schedule=t||base;
         const routeValid=!!routeLeg(schedule,schedule.from,schedule.to);
-        const visible=!!t&&!!base.active&&routeValid;
-        return {id:base.id,name:base.name,active:!!base.active,scheduled:!!t,visible,source:t?._calendarDate?'Calendar timetable':t?'Base timetable':'Not scheduled',baseDate:journeyDate(base),from:schedule.from,to:schedule.to,departure:schedule.departure,arrival:timeAt(schedule.departure,Number(schedule.minutes)),reason:!t?'No published journey for this date':!base.active?'Train is inactive':!routeValid?'Invalid station route':publicRegret(t,date)?'Visible — REGRET / booking sealed':'Visible in passenger search'};
+        const visible=isPublicService(t,date)&&routeValid;
+        return {id:base.id,name:base.name,active:!!base.active,scheduled:!!t,visible,source:t?._calendarDate?'Calendar timetable':t?'Base timetable':'Not scheduled',baseDate:journeyDate(base),from:schedule.from,to:schedule.to,departure:schedule.departure,arrival:timeAt(schedule.departure,Number(schedule.minutes)),reason:!t?'No published journey for this date':publicRoster(date)&&!publicRoster(date).has(base.id)?'Hidden — omitted from imported timetable':!base.active?'Train is inactive':!routeValid?'Invalid station route':publicRegret(t,date)?'Visible — REGRET / booking sealed':'Visible in passenger search'};
       })});
     }
     if(p==='/api/admin/train-visibility/publish'&&req.method==='POST'){
@@ -3240,6 +3315,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       try{
         const current=getCatalog();
         if(input.revision!==current.revision)fail(409,'Train details changed. Check visibility again.');
+        if(publicRoster(date))fail(409,'This date is controlled by the imported timetable. Import a complete timetable to add a service.');
         const t=current.trains.find(x=>x.id===id);
         if(!t||!t.active)fail(409,'Train missing or inactive. Use Train Editor first.');
         if(journeyDate(train(id,date))===date)fail(409,'This train already has a journey for this date. Refresh visibility.');
@@ -3351,7 +3427,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const current=getCatalog();
       const incoming=data.train;if(!incoming||typeof incoming!=='object')fail(400,'Train details required.');
       const selectedDate=String(data.journeyDate||'').trim();
-      if(!validDay(selectedDate))fail(400,'Select one valid journey date for this train.');
+      if(selectedDate&&!validDay(selectedDate))fail(400,'Choose a valid journey date or leave it blank.');
       const orig=String(data.originalId||''),old=orig?current.trains.find(t=>t.id===orig):null;
       if(orig&&!old)fail(404,'Train not found. Reopen the train list.');
       if(data.expectedSignature!==undefined){
@@ -3362,6 +3438,18 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(current.trains.some(t=>t.id===incoming.id && t.id!==orig))
         fail(409,'That train number already belongs to another train.');
       const coachPlan=validatePlan(data.coachPlan);
+      const serviceCoaches={};
+      for(const code of Object.keys(SERVICE_TYPES)){
+        const count=data.serviceCoaches?.[code]??old?.serviceCoaches?.[code]??0;
+        if(!integer(count,0,30))fail(400,'Invalid non-passenger coach count.');
+        serviceCoaches[code]=Number(count);
+      }
+      if(coachPlan.reduce((n,c)=>n+c.count,0)+Object.values(serviceCoaches).reduce((a,b)=>a+b,0)>100)fail(400,'Maximum 100 coaches per train.');
+      const coachOrder=data.coachOrder??old?.coachOrder??[];
+      const actualIds=formationCoaches(coachPlan,serviceCoaches).map(c=>c.id);
+      if(!Array.isArray(coachOrder)||coachOrder.length>100||new Set(coachOrder).size!==coachOrder.length||(data.coachOrder!==undefined&&coachOrder.some(id=>!actualIds.includes(id))))fail(400,'Invalid coach order.');
+      const pushPull=incoming.pushPull??old?.pushPull??false;
+      if(typeof pushPull!=='boolean')fail(400,'Invalid push-pull flag.');
       const incomingStops=Array.isArray(data.stops)?data.stops:[];
       if(incomingStops.length>60)fail(400,'Maximum 60 intermediate stops per train.');
       const endTime=duration(incoming.departure,data.arrival);
@@ -3402,7 +3490,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(origin.code===destination.code)fail(400,'Departure and arrival must be different stations.');
       if(typeof incoming.active!=='boolean')fail(400,'Choose whether this service is active.');
       const merged={...old,...incoming,id:trainNumber,name:trainName,from:origin.name,to:destination.name,
-        minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72)};
+        minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72),pushPull,serviceCoaches,coachOrder:formationCoaches(coachPlan,serviceCoaches,coachOrder).map(c=>c.id)};
       const next={...current,trains:orig?current.trains.map(x=>x.id===orig?merged:x):[...current.trains,merged]};
       // Preserve existing destinations and all other catalog sections verbatim.
       // Station/coach/route constraints are independently enforced above.
@@ -3419,8 +3507,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(cap!==limit(priorId)&&maxUsed>cap+RAC_SLOTS_PER_TRAIN+WAITING_SLOTS_PER_TRAIN)
         fail(409,`Already ${maxUsed} active reservations; the new confirmed quota plus RAC/WL must accommodate them.`);
       const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND status IN ('Pending','Confirmed','RAC','Waitlisted')").all(priorId).map(x=>JSON.parse(x.body));
-      if(bookings.some(ticket=>ticket.date!==selectedDate))
-        fail(409,'Active tickets exist on a different date. Resolve those bookings before changing this train’s scheduled date.');
+      if(old&&selectedDate!==journeyDate(old)&&bookings.some(ticket=>ticket.date===journeyDate(old)&&!train(old.id,ticket.date)?._calendarDate))
+        fail(409,'Active tickets rely on the existing base date. Resolve those bookings before changing it.');
       if(old && bookings.length){
         const oldStops=stopPlan(old).map(x=>x.code).join('|');
         const newStops=preparedStops.map(x=>x.code).join('|');
@@ -3712,7 +3800,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const admin=await auth(req,true);
       const isTimetable=cleanupMatch[1]==='timetable';
       const tables=isTimetable?[
-        'swift_timetable_calendar_v1','swift_train_schedules',
+        'swift_timetable_calendar_v1','swift_train_schedules','swift_public_timetable_dates_v1',
         'swift_timetable_previews','swift_timetable_history_v1',
         'swift_timetable_publication_stages_v1','swift_timetable_publication_sources_v1',
         'swift_timetable_discord_v1'
@@ -3910,6 +3998,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           .run(JSON.stringify({...current,[kind]:[]}));
         if(kind==='trains'){
           db.prepare('DELETE FROM swift_timetable_calendar_v1').run();
+          db.prepare('DELETE FROM swift_public_timetable_dates_v1').run();
           db.prepare('DELETE FROM swift_train_limits').run();
           db.prepare('DELETE FROM swift_train_coach_plans').run();db.prepare('DELETE FROM swift_train_stops').run();db.prepare('DELETE FROM swift_train_queues').run();db.prepare('DELETE FROM swift_train_schedules').run();
           db.prepare('DELETE FROM swift_coaches').run();
@@ -3984,13 +4073,24 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         return send(res,200,{ok:true,authorized:true,inspectorRobloxUserId:inspectorId});
       }
 
+      if(p==='/api/roblox/live-ttc/trains'&&req.method==='GET'){
+        const date=String(url.searchParams.get('date')||istToday());
+        if(!validDay(date))fail(400,'Choose a valid journey date.');
+        const scheduled=new Set(publicTrainsForDate(date).map(t=>t.id));
+        const query=String(url.searchParams.get('q')||'').trim().toLowerCase();
+        const current=getCatalog();
+        const trains=current.trains.filter(t=>!query||String(t.id).toLowerCase().includes(query)||String(t.name).toLowerCase().includes(query)).map(t=>({
+          trainNumber:String(t.id),trainName:String(t.name),id:String(t.id),name:String(t.name),active:!!t.active,scheduled:scheduled.has(t.id)
+        }));
+        return send(res,200,{ok:true,date,revision:current.revision,trains});
+      }
       if(p==='/api/roblox/live-ttc/services'&&req.method==='GET'){
         const date=String(url.searchParams.get('date')||'').trim();
         const rawNumbers=String(url.searchParams.get('numbers')||'').trim();
         if(!validDay(date))fail(400,'Select a valid journey date.');
-        const numbers=rawNumbers.split(',').map(x=>x.trim()).filter(Boolean).slice(0,10);
-        if(!numbers.length)fail(400,'Provide one or more train numbers.');
-        const activeOnDate=trainsForDate(date).filter(t=>t.active);
+        const numbers=rawNumbers.split(',').map(x=>x.trim()).filter(Boolean).slice(0,300);
+        if(!numbers.length)return send(res,200,{ok:true,date,services:publicTrainsForDate(date).map(t=>ttcServiceSummary(t,date)),revision:getCatalog().revision});
+        const activeOnDate=publicTrainsForDate(date);
         const services=[];
         const seen=new Set();
         for(const num of numbers){
@@ -4063,7 +4163,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         if(!/^\d{1,20}$/.test(passengerRobloxUserId)||Number(passengerRobloxUserId)<=0)fail(400,'Valid passenger Roblox User ID is required.');
         if(!/^[A-Za-z0-9_]{3,20}$/.test(passengerUsername))fail(400,'Valid passenger Roblox username is required.');
         if(!/^-?\d{1,20}$/.test(inspectorRobloxUserId))fail(400,'Valid inspector Roblox User ID is required.');
-        const activeOnDate=trainsForDate(date).filter(t=>t.active);
+        const activeOnDate=publicTrainsForDate(date);
         const matched=matchTrainNumber(activeOnDate,trainNumber);
         if(!matched)fail(404,'No active published service found for this train and date.');
         const leg=routeLeg(matched,fromStation,toStation);

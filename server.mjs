@@ -517,7 +517,7 @@ const server = http.createServer(async (req, res) => {
       const owner = signedIn ? 'user:' + uid : 'socket:' + (req.socket.remoteAddress || 'unknown');
       const preview = p === '/api/admin/booking-announcement-preview' && req.method === 'POST';
       const publicRead = !signedIn && req.method === 'GET' &&
-        ['/api/catalog','/api/availability','/api/booking-status','/api/public/build-version'].includes(p);
+        ['/api/catalog','/api/availability','/api/booking-status','/api/public/build-version','/api/public/coach-positions'].includes(p);
       const bucket = preview && signedIn ? 'preview' : p.startsWith('/auth') ? 'auth' : publicRead ? 'public-read' : 'api';
       const maximum = bucket === 'preview' ? 30 : bucket === 'public-read' ? 600 : 180;
       const key = owner + ':' + bucket;
