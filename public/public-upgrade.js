@@ -1355,12 +1355,12 @@
 
     form.append(el('h3','Coach Composition • Auto-numbered'));
     form.append(el('p','Enter the number of coaches for each class. Example: 3AC = 5 → B1–B5, Sleeper = 10 → S1–S10. Choose the actual rake variant; berth capacities differ between ICF and LHB.','sr-note'));
-    const composition=el('div',undefined,'sr-grid');
+    const composition=el('div',undefined,'sr-grid sr-coach-composition');
     const saved=new Map((coachPlans[initial.id]||[]).map(x=>[x.code,x]));
     const controls={};
-    let formationOrder=Array.isArray(initial.coachOrder)?[...initial.coachOrder]:[];
+    let formationOrder=Array.isArray(initial.coachOrder)?initial.coachOrder.map(id=>String(id).replace(/^SCBP(?=\d+$)/,'HCPV')):[];
     const formation=el('section',undefined,'sr-card');
-    formation.append(el('h3','Coach position order'),el('p','Arrange the coaches from the leading engine towards the rear. EOG and SCBP are non-passenger vehicles. A push-pull train automatically adds another engine at the rear.','sr-note'));
+    formation.append(el('h3','Coach position order'),el('p','Arrange the coaches from the leading engine towards the rear. EOG and HCPV are non-passenger vehicles. A push-pull train automatically adds another engine at the rear.','sr-note'));
     const positionPicker=selectField('Select a coach to move',[],'');
     const formationPreview=el('div',undefined,'sr-formation-preview');
     const selectedIds=()=>Object.entries(controls).flatMap(([code,c])=>Array.from({length:Math.min(30,Math.max(0,Math.floor(Number(c.count.value)||0)))},(_,i)=>coachTypes[code].prefix+(i+1)));
@@ -1369,11 +1369,11 @@
       const order=reset?[]:formationOrder.filter(id=>valid.has(id));
       const missing=ids.filter(id=>!order.includes(id));
       formationOrder=[...missing.filter(id=>id.startsWith('EOG')),...order,...missing.filter(id=>!id.startsWith('EOG'))];
-      if(reset||!order.length)formationOrder=[...ids.filter(id=>id.startsWith('EOG')),...ids.filter(id=>!id.startsWith('EOG')&&!id.startsWith('SCBP')),...ids.filter(id=>id.startsWith('SCBP'))];
+      if(reset||!order.length)formationOrder=[...ids.filter(id=>id.startsWith('EOG')),...ids.filter(id=>!id.startsWith('EOG')&&!id.startsWith('HCPV')),...ids.filter(id=>id.startsWith('HCPV'))];
       positionPicker.input.replaceChildren(...formationOrder.map((id,index)=>{
         const o=el('option',(index+1)+'. '+id);o.value=id;o.selected=id===chosen;return o;
       }));
-      formationPreview.replaceChildren(el('span','ENGINE','sr-formation-engine'),...formationOrder.map((id,index)=>el('span',(index+1)+' · '+id,id.startsWith('EOG')||id.startsWith('SCBP')?'sr-formation-service':'sr-formation-passenger')),...(pushPull.input.checked?[el('span','ENGINE','sr-formation-engine')]:[]));
+      formationPreview.replaceChildren(el('span','ENGINE','sr-formation-engine'),...formationOrder.map((id,index)=>el('span',(index+1)+' · '+id,id.startsWith('EOG')||id.startsWith('HCPV')?'sr-formation-service':'sr-formation-passenger')),...(pushPull.input.checked?[el('span','ENGINE','sr-formation-engine')]:[]));
     }
     function moveCoach(delta){
       const id=positionPicker.input.value,index=formationOrder.indexOf(id),next=index+delta;
@@ -1433,17 +1433,19 @@
         const type=coachTypes[code],variant=type.variants[Number(control.variant.value)];
         const ids=Array.from({length:Math.min(count,30)},(_,i)=>`${type.prefix}${i+1}`);
         control.preview.textContent=count
-          ? `${ids.join(' · ')}  |  ${variant[1]} seats/coach • ${count*variant[1]} physical places`
+          ? (type.nonPassenger?`${ids.join(' · ')} • Non-passenger`:`${ids.join(' · ')} | ${variant[1]} seats/coach • ${count*variant[1]} physical places`)
           : 'No coaches selected';
       }
     };
-    for(const [code,type] of Object.entries(coachTypes)){
-      const prior=type.nonPassenger?{count:initial.serviceCoaches?.[code]||0,variant:0}:saved.get(code);
+    const featuredCoachCodes=['3A','EOG','HCPV'];
+    const coachEntries=[...featuredCoachCodes.filter(code=>coachTypes[code]),...Object.keys(coachTypes).filter(code=>!featuredCoachCodes.includes(code))].map(code=>[code,coachTypes[code]]);
+    for(const [code,type] of coachEntries){
+      const prior=type.nonPassenger?{count:initial.serviceCoaches?.[code]??(code==='HCPV'?initial.serviceCoaches?.SCBP:undefined)??0,variant:0}:saved.get(code);
       const card=el('div',undefined,'sr-card sr-coach-card');
       card.append(el('strong',`${type.name} (${code}) — ${type.prefix}1…`));
       const count=field('Number of coaches',prior?.count||0,'number');
       count.input.min='0';count.input.max='30';count.input.step='1';
-      const variation=selectField('Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+(type.nonPassenger?' • Non-passenger':` • ${v[1]} seats`)})),prior?.variant||0);
+      const variation=selectField(type.nonPassenger?'Coach design':'Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+(type.nonPassenger?'':` • ${v[1]} seats`)})),prior?.variant||0);
       const preview=el('p','','sr-coach-preview');
       controls[code]={count:count.input,variant:variation.input,preview};
       count.input.addEventListener('input',()=>{previewCount();showCapPreview();renderFormation();});
