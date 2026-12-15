@@ -431,6 +431,7 @@
   let trainDates = {};
   let trainSignatures = {};
   let routeResultData = new Map();
+  let displayedRouteQuery=null;
   // Display the same IST clock used for server-side admission. Use monotonic
   // elapsed time between synchronizations so local clock changes cannot
   // move an already-loaded departure cutoff.
@@ -3775,6 +3776,7 @@
       event.stopPropagation();
       event.stopImmediatePropagation();
       const currentRequest=++routeRequestSequence;
+      displayedRouteQuery=null;
       const rawFrom=$('from')?.value||'';
       const rawTo=$('to')?.value||'';
       const travelDate=$('date')?.value||'';
@@ -3836,6 +3838,7 @@
             routeClassDetails:service.classes||{}};
         }).filter(Boolean);
         routeResultData=nextRouteDetails;
+        displayedRouteQuery={from:fromName,to:toName,date:travelDate,quota};
         const output=$('results');
         if(output)output.hidden=false;
         const heading=$('resultsTitle');
@@ -3863,23 +3866,31 @@
   // form, moving the page, or touching a passenger's open booking wizard.
   let routePollBusy=false;
   async function refreshDisplayedRoute(){
-    if(routePollBusy||document.hidden||$('results')?.hidden!==false||!routeResultData.size)return;
-    const snapshot=routeResultData,first=snapshot.values().next().value;
-    if(!first?.journeyDate)return;
+    if(routePollBusy||document.hidden||$('results')?.hidden!==false||!displayedRouteQuery)return;
+    const context=displayedRouteQuery,snapshot=routeResultData;
     routePollBusy=true;
     try{
-      const query=new URLSearchParams({from:first.from,to:first.to,date:first.journeyDate});
+      const query=new URLSearchParams({from:context.from,to:context.to,date:context.date});
       const started=performance.now();
       const response=await fetch('/api/route-search?'+query,{cache:'no-store',credentials:'same-origin'});
       if(!response.ok)return;
       const data=await response.json();
-      if(snapshot!==routeResultData)return;
+      if(context!==displayedRouteQuery||snapshot!==routeResultData)return;
       sampleServerClock(data.serverNow,performance.now()-started);
-      const byId=new Map((data.trains||[]).map(service=>[service.id,service]));
-      for(const [id,old] of snapshot){
-        const latest=byId.get(id);
-        if(latest)snapshot.set(id,latest);
-        else snapshot.set(id,{...old,classes:Object.fromEntries(Object.entries(old.classes||{}).map(([code,entry])=>[code,{...entry,seats:0,queue:'REGRET'}]))});
+      if(!Array.isArray(data.trains))return;
+      const list=data.trains,byId=new Map(list.map(service=>[service.id,service]));
+      const changed=JSON.stringify([...snapshot.values()])!==JSON.stringify(list);
+      if(changed){
+        const prior=new Map(results.map(t=>[String(t.id),t]));
+        results=list.map(service=>{
+          const base=prior.get(String(service.id))||{};
+          const availability=Object.fromEntries(Object.entries(service.classes||{}).map(([code,entry])=>[code,Number(entry.seats)||(['RAC','WAITLIST'].includes(entry.queue)?1:0)]));
+          return {...base,id:service.id,name:service.name,classes:Object.keys(service.classes||{}),from:service.from,to:service.to,departure:service.departure,minutes:service.minutes,date:context.date,quota:context.quota,availabilityError:false,available:availability,routeStops:service.stops,routeClassDetails:service.classes||{}};
+        });
+        routeResultData=byId;
+        const meta=$('resultsMeta');
+        if(meta){const friendlyDate=typeof dateText==='function'?dateText(context.date):context.date;meta.textContent=friendlyDate+' · '+(context.quota==='DP'?'Duty Pass / Staff':'General')+' · '+results.length+' services · Choose your coach below';}
+        renderResults();
       }
       decorateRouteCards();tickIST();
     }catch{}finally{routePollBusy=false;}
