@@ -3005,6 +3005,58 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       finally{publicationDetectBusy=false;}
     }
 
+    // Notice uses only committed timetable changes; never announce an unapplied preview.
+    if((p==='/api/admin/timetable/reschedule-preview'||p==='/api/admin/timetable/reschedule-send')&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),id=String(input.historyId||'');
+      const history=db.prepare('SELECT * FROM swift_timetable_history_v1 WHERE id=?').get(id);
+      if(!history||history.kind!=='calendar')fail(404,'Applied dated timetable not found.');
+      const data=JSON.parse(history.body),changes=data.changes||[],omitted=(data.omitted||[]).filter(x=>!x.keep);
+      if(!changes.length&&!omitted.length)fail(400,'No rescheduled or removed services in this import.');
+      // Avoid posting old notices after another correction.
+      for(const c of data.candidates||[]){
+        const start=c.serviceDate,end=c.serviceEndDate||start;
+        if(!validDay(start)||!validDay(end)||end<start)fail(409,'Invalid saved dates.');
+        for(let date=start;date<=end;date=addDays(date,1)){
+          const actual=train(c.trainId,date);
+          if(!actual||journeyDate(actual)!==date||!sameSchedule(actual,c))fail(409,'Timetable changed after this import. Use the latest applied timetable.');
+        }
+      }
+      for(const row of omitted)if(trainsForDate(row.date).some(t=>t.id===row.trainId))fail(409,'An omitted service has since been restored. Use the latest timetable.');
+      const safe=x=>String(x??'').replace(/([\\*_~\x60>|])/g,'\\$1').replace(/@/g,'＠').replace(/[\r\n]/g,' ').slice(0,100);
+      const lines=changes.map(x=>'**'+safe(x.trainId)+' • '+safe(x.trainName)+'** · '+x.date+'\n'+x.oldDeparture+'–'+x.oldArrival+' → **'+x.departure+'–'+x.arrival+'**'+(x.stopsChanged?' · intermediate times revised':''));
+      for(const x of omitted)lines.push('**'+safe(x.trainId)+' • '+safe(x.trainName)+'** · '+x.date+' · old service removed (no active reservations)');
+      const intro='**Important: revised train timings are now in effect.**\nExisting valid reservations retain their PNR, status and berth. No rebooking is required for rescheduled services. Please check My Tickets / PNR and download the latest ticket before boarding. All times are 24-hour IST.\n\n';
+      const footer='\n\n**Current timetable and tickets:** '+publicBase;
+      let description=intro,shown=0;
+      for(const line of lines){if(description.length+line.length+footer.length+100>3900)break;description+=line+'\n\n';shown++;}
+      if(shown<lines.length)description+='… '+(lines.length-shown)+' further service changes. See the live timetable.';
+      description+=footer;
+      const embed={title:'⚠️ SWIFT RAIL | TRAIN RESCHEDULE NOTICE',description,color:0xe85d04,footer:{text:'Swift Rail • Official Operations Update'}};
+      const config=timetableDiscordConfig();
+      const job=db.prepare('SELECT * FROM swift_reschedule_notice_v1 WHERE history_id=?').get(id);
+      const channelId=String(input.channelId||''),roles=Array.isArray(input.roleIds)?input.roleIds.map(String):[];
+      if(p.endsWith('/reschedule-preview'))return send(res,200,{ok:true,embed,config,revision:getCatalog().revision,status:job?.status||null,messageId:job?.message_id||null,changes:changes.length,removed:omitted.length});
+      if(input.reviewed!==true||!snowflake(channelId)||roles.length>10||new Set(roles).size!==roles.length||roles.some(x=>!snowflake(x)))fail(400,'Review the notice and select a valid channel and optional roles.');
+      if(job)return send(res,200,{ok:true,status:job.status,messageId:job.message_id||null});
+      const available=await announcementChoices();
+      if(!available.channels.some(x=>x.id===channelId)||roles.some(x=>!available.roles.some(y=>y.id===x)))fail(400,'Select a channel and roles from the configured server.');
+      // Recheck live schedule after the asynchronous Discord permission lookup.
+      if(getCatalog().revision!==Number(input.revision))fail(409,'Timetable or catalog changed. Preview the notice again.');
+      const inserted=db.prepare("INSERT OR IGNORE INTO swift_reschedule_notice_v1 VALUES(?,?,?,'sending',NULL,?)").run(id,channelId,roles.join(','),Date.now());
+      if(!inserted.changes)fail(409,'This notice has already been submitted.');
+      try{
+        const result=await discordRequest('/channels/'+channelId+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:roles.map(x=>'<@&'+x+'>').join(' '),embeds:[embed],allowed_mentions:{parse:[],roles,users:[],replied_user:false},nonce:crypto.createHash('sha256').update('reschedule:'+id).digest('hex').slice(0,24),enforce_nonce:true})});
+        if(!snowflake(result.id))throw Error('Discord returned no message ID.');
+        db.prepare("UPDATE swift_reschedule_notice_v1 SET status='sent',message_id=?,updated_at=? WHERE history_id=?").run(result.id,Date.now(),id);
+        audit(admin,'Sent reschedule notice '+id+' to '+channelId);
+        return send(res,200,{ok:true,status:'sent',messageId:result.id});
+      }catch(error){
+        db.prepare("UPDATE swift_reschedule_notice_v1 SET status='uncertain',updated_at=? WHERE history_id=?").run(Date.now(),id);
+        fail(502,'Discord delivery could not be confirmed. Check the selected channel before posting another notice. '+String(error.message||error).slice(0,160));
+      }
+    }
+
     if(p==='/api/admin/timetable/discord-config'&&req.method==='GET'){
       await auth(req,true);const config=timetableDiscordConfig();
       try{return send(res,200,{...config,...await announcementChoices()});}
@@ -3983,6 +4035,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }
     }
   }
+  db.prepare("UPDATE swift_reschedule_notice_v1 SET status='uncertain' WHERE status='sending'").run();
   // Recover interrupted rendering safely; never blindly resend an ambiguous Discord upload.
   db.prepare("UPDATE swift_timetable_discord_v1 SET status='pending' WHERE status='rendering'").run();
   db.prepare("UPDATE swift_timetable_discord_v1 SET status='uncertain',detail='Interrupted during Discord upload; check the channel before taking further action.' WHERE status='sending'").run();
