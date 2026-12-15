@@ -1281,6 +1281,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       "CREATE TABLE IF NOT EXISTS swift_dm_reminders_v20(pnr TEXT NOT NULL,departure INTEGER NOT NULL,minutes INTEGER NOT NULL,nonce TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_try INTEGER NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(pnr,departure,minutes));",
       "CREATE TRIGGER IF NOT EXISTS swift_dm_insert_v20 AFTER INSERT ON bookings BEGIN INSERT INTO swift_dm_outbox_v20(pnr,user_id,nonce) VALUES(NEW.pnr,NEW.user_id,lower(hex(randomblob(10)))) ON CONFLICT(pnr) DO UPDATE SET user_id=excluded.user_id,previous_status=NULL,previous_queue=NULL,nonce=excluded.nonce,attempts=0,next_try=0; END;",
       "CREATE TRIGGER IF NOT EXISTS swift_dm_update_v20 AFTER UPDATE ON bookings WHEN OLD.status IS NOT NEW.status OR OLD.train_id IS NOT NEW.train_id OR OLD.seat IS NOT NEW.seat OR OLD.coach IS NOT NEW.coach OR OLD.date IS NOT NEW.date OR (json_valid(OLD.body) AND json_valid(NEW.body) AND (json_extract(OLD.body,'$.queueNumber') IS NOT json_extract(NEW.body,'$.queueNumber') OR json_extract(OLD.body,'$.coachId') IS NOT json_extract(NEW.body,'$.coachId') OR json_extract(OLD.body,'$.boardingAt') IS NOT json_extract(NEW.body,'$.boardingAt') OR json_extract(OLD.body,'$.reason') IS NOT json_extract(NEW.body,'$.reason') OR json_extract(OLD.body,'$.vikalpTransferredAt') IS NOT json_extract(NEW.body,'$.vikalpTransferredAt'))) BEGIN INSERT INTO swift_dm_outbox_v20(pnr,user_id,previous_status,previous_queue,nonce) VALUES(NEW.pnr,NEW.user_id,OLD.status,CASE WHEN json_valid(OLD.body) THEN json_extract(OLD.body,'$.queueNumber') ELSE NULL END,lower(hex(randomblob(10)))) ON CONFLICT(pnr) DO UPDATE SET user_id=excluded.user_id,previous_status=swift_dm_outbox_v20.previous_status,previous_queue=swift_dm_outbox_v20.previous_queue,nonce=excluded.nonce,attempts=0,next_try=0; END;",
+      "CREATE TRIGGER IF NOT EXISTS swift_dm_schedule_correction_v1 AFTER UPDATE ON bookings WHEN json_valid(OLD.body) AND json_valid(NEW.body) AND json_extract(OLD.body,'$.scheduleUpdatedAt') IS NOT json_extract(NEW.body,'$.scheduleUpdatedAt') BEGIN INSERT INTO swift_dm_outbox_v20(pnr,user_id,previous_status,previous_queue,nonce) VALUES(NEW.pnr,NEW.user_id,OLD.status,json_extract(OLD.body,'$.queueNumber'),lower(hex(randomblob(10)))) ON CONFLICT(pnr) DO UPDATE SET user_id=excluded.user_id,nonce=excluded.nonce,attempts=0,next_try=0; END;",
       "CREATE TRIGGER IF NOT EXISTS swift_dm_delete_v20 AFTER DELETE ON bookings BEGIN DELETE FROM swift_dm_outbox_v20 WHERE pnr=OLD.pnr; DELETE FROM swift_dm_reminders_v20 WHERE pnr=OLD.pnr; END;"
     ].join('\n'));
   }
@@ -1315,6 +1316,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       section('💺 COACH & BERTH',[line('Travel class',b.coach),line('Coach',confirmed?b.coachId||b.coachNumber:'Not allotted'),line('🛏️ Seat / berth',confirmed?String(b.seat)+' • '+(b.berthType||'Berth type unavailable'):'Not allotted'),line('Berth preference',b.preference),line('🍽️ Meal preference',b.foodPreference),line('VIKALP',b.vikalpOpted?'Opted in':'Not opted in')]),
       section('💳 VIRTUAL PAYMENT',[line('Total fare','₹0.00')+'\n*No real payment is required.*'])
     ];
+    if(b.scheduleUpdatedAt&&!cancelled)fields.push(section('🕒 TIMETABLE CORRECTION',[line('Schedule last corrected',dmDate(Date.parse(b.scheduleUpdatedAt))),'Your latest ticket contains the corrected timings. Check it before boarding.']));
     if(cancelled&&b.reason)fields.push(section('📋 BOOKING DECISION',[line('Reason',b.reason)]));
     if(b.chartPreparedAt&&!confirmed&&!cancelled)fields.push(section('📋 FINAL CHART',['*The final chart has been prepared. No compatible vacant berth was available. Check your latest status before boarding.*']));
     if(confirmed)fields.push(section('📄 YOUR E-TICKET',[hasPDF?'*Your latest Swift Rail PDF ticket is attached to this message.*':'*Sign in with your Discord account to download your latest PDF.*','[Download current ticket]('+publicBase+'/api/bookings/'+b.pnr+'/pdf)','[Open Swift Rail]('+publicBase+')','*Keep your ticket private. Older attachments may become invalid after a status change.*']));
@@ -2581,32 +2583,96 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     function sameSchedule(t,c){
       return !!t&&t.from===c.from&&t.to===c.to&&t.departure===c.departure&&Number(t.minutes)===c.minutes&&JSON.stringify(stopPlan(t).map(x=>[x.code,x.arrivalOffset,x.departureOffset]))===JSON.stringify(c.stops.map(x=>[x.code,x.arrivalOffset,x.departureOffset]));
     }
-    function calendarConflict(c,date){
+    // Explicit admin time correction: keep every reservation identity and seat.
+    // A changed station sequence could change segment overlap, so never permit
+    // it for a booked or sealed service through this override.
+    function bookedTimeCorrection(c,date,actual){
+      const bookings=db.prepare("SELECT body FROM bookings WHERE train_id=? AND date=? AND status IN ('Pending','Confirmed','RAC','Waitlisted') ORDER BY rowid").all(c.trainId,date).map(r=>JSON.parse(r.body));
+      const efts=db.prepare('SELECT serial,body FROM swift_onboard_eft_v1 WHERE train_id=? AND journey_date=?').all(c.trainId,date).map(r=>({serial:r.serial,ticket:JSON.parse(r.body)}));
+      if(journeyDate(actual)===date&&sameSchedule(actual,c))return {bookings:[],efts:[],changed:false};
+      const proposed=calendarOverlay(actual,date,{body:JSON.stringify(c),profile_id:'time-correction-preview'});
+      if(bookings.length||efts.length||journeyControl(actual,date)){
+        const routeKey=t=>JSON.stringify(routePoints(t).map(p=>[p.code,stationKey(p.station)]));
+        if(routeKey(actual)!==routeKey(proposed))return {reason:'Booked or sealed service: retain the exact station order and stops; only timing corrections are allowed.'};
+      }
+      const correctedBookings=[];
+      for(const b of bookings){
+        const leg=routeLeg(proposed,b.from,b.to);
+        const boarding=leg&&boardableStops(proposed,b.from,b.to).find(s=>stationKey(s.name)===stationKey(b.boardingAt||b.from));
+        if(!leg||!boarding)return {reason:'An existing reservation has a booked/boarding station missing from the corrected route.'};
+        if(!plan(proposed).some(x=>x.code===b.coach))return {reason:'An existing reservation class no longer exists.'};
+        if(b.status==='Confirmed'){
+          const co=classCoaches(proposed,b.coach).find(x=>x.id===(b.coachId||`${TYPES[b.coach]?.prefix||'S'}${b.coachNumber||1}`));
+          if(!co||!integer(Number(b.seat),1,co.seats))return {reason:'An existing confirmed berth is no longer valid. Resolve it before changing the schedule.'};
+        }
+        correctedBookings.push({...b,departure:leg.departure,boardingDeparture:boarding.departure,minutes:leg.minutes,stopCount:leg.stops,trainOrigin:proposed.from,trainDestination:proposed.to});
+      }
+      const correctedEfts=[];
+      for(const {serial,ticket} of efts){
+        const leg=routeLeg(proposed,ticket.from,ticket.to);
+        if(!leg)return {reason:'An existing EFT has a station missing from the corrected route.'};
+        correctedEfts.push({serial,ticket:{...ticket,departure:leg.departure}});
+      }
+      return {bookings:correctedBookings,efts:correctedEfts,changed:true};
+    }
+    function correctionImpact(c,preview){
+      if(!preview.preserveBookings||preview.mode!=='calendar')return null;
+      let bookings=0,efts=0,sealed=0,pastOriginal=0;
+      for(const day of calendarRange(preview.baseDate,preview.endDate)){
+        const date=addDays(day,c.originDay||0),actual=train(c.trainId,date);
+        if(!actual)continue;
+        const result=bookedTimeCorrection(c,date,actual);
+        if(result.reason||!result.changed)continue;
+        bookings+=result.bookings.length;efts+=result.efts.length;
+        if(journeyControl(actual,date))sealed++;
+        if(journeyDate(actual)===date&&departureEpoch(actual,date)<=Date.now())pastOriginal++;
+      }
+      return {bookings,efts,sealed,pastOriginal};
+    }
+    function calendarConflict(c,date,preserveBookings=false){
       const base=train(c.trainId);
       if(!base)return 'Train no longer exists';
       if(!stationFor(c.from)||!stationFor(c.to)||c.stops.some(x=>!stationFor(x.code)))return 'A station in this schedule no longer exists';
       if(!validDay(date)||date<istToday()||Date.parse(date+'T'+c.departure+':00+05:30')<=Date.now())return 'Journey has already departed';
       const actual=train(c.trainId,date);
       if(journeyDate(actual)===date&&sameSchedule(actual,c))return null;
+      if(preserveBookings){
+        return bookedTimeCorrection(c,date,actual).reason||null;
+      }
       if(count(c.trainId,date,liveStatuses)||eftAllocations(base,date).length)return 'Existing active reservations or EFT berth allocations on '+date;
       if(journeyControl(base,date)?.chart_at)return 'Final chart already prepared on '+date;
       if(journeyControl(base,date))return 'Journey already sealed on '+date;
       return null;
     }
-    function saveCalendarAssignments(days,select,profileId){
+    function saveCalendarAssignments(days,select,profileId,preserveBookings=false,correctionTotals=null){
       const pending=new Map();
       for(let i=0;i<days.length;i++){
         for(const candidate of select(i)){
           const date=addDays(days[i],candidate.originDay||0),c=calendarSnapshot(candidate);
           const key=c.trainId+'|'+date;
           if(pending.has(key))fail(409,'Multiple runs for train '+c.trainId+' on '+date+'. No schedules changed.');
-          const conflict=calendarConflict(c,date);
+          const conflict=calendarConflict(c,date,preserveBookings);
           if(conflict)fail(409,'Train '+c.trainId+' • '+date+': '+conflict+'. No schedules changed.');
-          pending.set(key,{date,c});
+          const correction=preserveBookings?bookedTimeCorrection(c,date,train(c.trainId,date)):null;
+          if(correction?.reason)fail(409,correction.reason);
+          pending.set(key,{date,c,correction});
         }
       }
       const insert=db.prepare('INSERT INTO swift_timetable_calendar_v1(train_id,journey_date,profile_id,body) VALUES(?,?,?,?) ON CONFLICT(train_id,journey_date) DO UPDATE SET profile_id=excluded.profile_id,body=excluded.body');
-      for(const {date,c} of pending.values())insert.run(c.trainId,date,profileId,JSON.stringify(c));
+      const correctedAt=new Date().toISOString();
+      for(const {date,c,correction} of pending.values()){
+        insert.run(c.trainId,date,profileId,JSON.stringify(c));
+        if(correction?.changed){
+          for(const b of correction.bookings){
+            update({...b,scheduleUpdatedAt:correctedAt});
+            if(correctionTotals)correctionTotals.bookings++;
+          }
+          for(const {serial,ticket} of correction.efts){
+            db.prepare('UPDATE swift_onboard_eft_v1 SET body=? WHERE serial=?').run(JSON.stringify({...ticket,scheduleUpdatedAt:correctedAt}),serial);
+            if(correctionTotals)correctionTotals.efts++;
+          }
+        }
+      }
       return pending.size;
     }
     function recordTimetable(admin,id,name,kind,start,end,payload){
@@ -2617,7 +2683,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(preview.mode==='calendar'){
         if(!t)return 'Train no longer exists';
         for(const day of calendarRange(preview.baseDate,preview.endDate)){
-          const conflict=calendarConflict(c,addDays(day,c.originDay||0));
+          const conflict=calendarConflict(c,addDays(day,c.originDay||0),preview.preserveBookings===true);
           if(conflict)return day+': '+conflict;
         }
         return null;
@@ -2647,6 +2713,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!['today','range','calendar','library'].includes(requestedMode))fail(400,'Choose One Day or Date Range.');
       // All live imports use the same authoritative dated storage read by passenger search.
       const mode=requestedMode==='library'?'library':'calendar';
+      const preserveBookings=mode==='calendar'&&input.preserveBookings===true;
       const baseDate=requestedMode==='today'?istToday():String(input.eventDate||'').trim();
       const endDate=requestedMode==='today'?baseDate:String(input.endDate||baseDate).trim();
       if(mode==='calendar')calendarRange(baseDate,endDate);
@@ -2669,7 +2736,9 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const candidates=parsed.candidates.map(c=>{
         const t=train(c.trainId),date=importDate(c,baseDate,t),live=validDay(date)?train(c.trainId,date):null;
         const previous=live&&journeyDate(live)===date?{date,departure:live.departure,arrival:timeAt(live.departure,Number(live.minutes)),source:live._calendarDate?'Date-wise timetable':'Base timetable',same:sameSchedule(live,c)}:null;
-        return {...c,date,previous,blocked:previewConflict(c,{mode,baseDate,endDate},t)};
+        const context={mode,baseDate,endDate,preserveBookings};
+        const blocked=previewConflict(c,context,t);
+        return {...c,date,previous,blocked,correction:blocked?null:correctionImpact(c,context)};
       });
       const sourceTrainNumbers=parsed.sourceTrainNumbers||[...new Set(candidates.map(c=>c.trainId))];
       const rejectedCount=parsed.rejectedCount||0,fullImport=mode==='calendar';
@@ -2677,10 +2746,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       db.exec('BEGIN IMMEDIATE');
       try{
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
-        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,fullImport,sourceTrainNumbers,rejectedCount}));
+        db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({baseDate,endDate,mode,name,revision:current.revision,signatures,candidates,fullImport,sourceTrainNumbers,rejectedCount,preserveBookings}));
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
-      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,fullImport,sourceTrainNumbers,rejectedCount,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,ocr:!!parsed.ocr,expiresInMinutes:15});
+      return send(res,200,{ok:true,token,candidates,mode,baseDate,endDate,name,fullImport,sourceTrainNumbers,rejectedCount,preserveBookings,detectedRows:parsed.detectedRows,rejected:parsed.rejected||[],warnings:parsed.warnings,warningCount:parsed.warningCount,ocr:!!parsed.ocr,expiresInMinutes:15});
     }
     if(p==='/api/admin/timetable/halts'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
@@ -2722,7 +2791,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           if(result.matched)matched++;
           if(result.delta){changed++;changes.push({trainId:original.trainId,oldHalt:minutes-result.delta,newHalt:minutes,delta:result.delta});}
           const c=result.candidate,t=current.trains.find(t=>String(t.id)===c.trainId);
-          return {...c,date:importDate(c,preview.baseDate,t),blocked:previewConflict(c,preview,t)};
+          const blocked=previewConflict(c,preview,t);
+          return {...c,date:importDate(c,preview.baseDate,t),blocked,correction:blocked?null:correctionImpact(c,preview)};
         });
         if(!matched)fail(400,'No passenger halts at '+station.name+' in this timetable. Passing trains and terminal stations are not changed.');
         if(!changed)fail(400,'All matching halts already have this duration.');
@@ -2731,7 +2801,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare('DELETE FROM swift_timetable_previews WHERE expires<=? OR owner=?').run(Date.now(),owner);
         db.prepare('INSERT INTO swift_timetable_previews(token,owner,expires,body) VALUES(?,?,?,?)').run(token,owner,Date.now()+900000,JSON.stringify({...preview,candidates}));
         db.exec('COMMIT');
-        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:!!preview.fullImport,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
+        return send(res,200,{ok:true,token,candidates,mode:preview.mode,baseDate:preview.baseDate,endDate:preview.endDate,name:preview.name,fullImport:!!preview.fullImport,preserveBookings:preview.preserveBookings===true,sourceTrainNumbers:preview.sourceTrainNumbers,rejectedCount:preview.rejectedCount,matched,changed,changes,station:station.name,minutes,warnings:[],warningCount:0,expiresInMinutes:15});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
     if(p==='/api/admin/timetable/apply'&&req.method==='POST'){
@@ -2744,6 +2814,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const saved=db.prepare('SELECT body FROM swift_timetable_previews WHERE token=? AND owner=? AND expires>?').get(token,String(admin.user.id),Date.now());
         if(!saved)fail(409,'Preview expired or belongs to another administrator. Upload again.');
         const preview=JSON.parse(saved.body),current=getCatalog();
+        if(preview.preserveBookings&&input.confirmCorrection!=='UPDATE BOOKED TRAIN TIMES')fail(400,'Confirm booked train time correction before applying.');
         if(preview.mode==='legacy'&&preview.candidates.some(c=>c.source!=='Saved timetable'))fail(409,'Old import preview detected. Upload the timetable again using the updated importer.');
         if(preview.revision!==current.revision)fail(409,'Catalog changed after preview. Upload again.');
         const choices=ids.map(id=>preview.candidates.find(c=>c.candidateId===id));
@@ -2754,13 +2825,15 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           if(!t||preview.signatures[t.id]!==trainSignature(t))fail(409,'Train '+c.trainId+' changed after preview. Upload again.');
           const conflict=previewConflict(c,preview,t);
           if(conflict)fail(409,'Train '+c.trainId+': '+conflict+'. No schedules changed.');
+          if(preview.preserveBookings&&JSON.stringify(c.correction)!==JSON.stringify(correctionImpact(c,preview)))fail(409,'Affected reservation or journey state changed. Scan the timetable again before applying.');
         }
         const historyId=crypto.randomBytes(16).toString('hex');
         if(preview.mode==='calendar'||preview.mode==='library'){
           const snapshots=choices.map(c=>preview.mode==='calendar'?{...calendarSnapshot(c),serviceDate:addDays(preview.baseDate,c.originDay||0),serviceEndDate:addDays(preview.endDate,c.originDay||0)}:calendarSnapshot(c));
           let services=0;
-          if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId);
-          recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services});
+          const correctionTotals={bookings:0,efts:0};
+          if(preview.mode==='calendar')services=saveCalendarAssignments(calendarRange(preview.baseDate,preview.endDate),()=>snapshots,historyId,preview.preserveBookings===true,correctionTotals);
+          recordTimetable(admin,historyId,preview.name,preview.mode==='library'?'saved':'calendar',preview.baseDate,preview.endDate,{candidates:snapshots,services,preserveBookings:preview.preserveBookings===true,correctionTotals});
           const verified=[];
           if(preview.mode==='calendar'){
             const idsToActivate=new Set(preview.fullImport?choices.map(c=>c.trainId):[]);
@@ -2783,8 +2856,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
             }
           }
           db.prepare('DELETE FROM swift_timetable_previews WHERE token=?').run(token);
-          audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services');
-          db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,verified:verified.map((day,i)=>i===0||i===verified.length-1?day:{date:day.date,total:day.total}),revision:getCatalog().revision});
+          audit(admin,'Saved timetable '+preview.name+' • '+choices.length+' trains • '+services+' dated services'+(preview.preserveBookings?' • corrected '+correctionTotals.bookings+' bookings and '+correctionTotals.efts+' EFTs':''));
+          db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,services,historyId,mode:preview.mode,correctionTotals,verified:verified.map((day,i)=>i===0||i===verified.length-1?day:{date:day.date,total:day.total}),revision:getCatalog().revision});
         }
         const selected=new Map(choices.map(c=>[c.trainId,c]));
         const next={...current,trains:current.trains.map(t=>{
