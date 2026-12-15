@@ -431,6 +431,7 @@
   let trainDates = {};
   let trainSignatures = {};
   let routeResultData = new Map();
+  let displayedRouteQuery=null;
   // Display the same IST clock used for server-side admission. Use monotonic
   // elapsed time between synchronizations so local clock changes cannot
   // move an already-loaded departure cutoff.
@@ -2369,6 +2370,13 @@
         if(preview.detectedRows!=null)resultArea.append(el('p',preview.detectedRows+' source rows scanned • '+preview.candidates.length+' valid distinct journeys • '+(preview.rejected||[]).length+' rejected rows','sr-note'));
         if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. The dated timetable replaces previous timings for these train numbers and dates.','sr-note'));
         if(preview.preserveBookings)resultArea.append(el('p','TIME CORRECTION MODE — reservations and EFTs will be updated in place; no new PNRs, seat assignments or payments.','sr-good'));
+        if(preview.replaceDateTimetable){
+          const omitted=preview.omitted||[],removed=omitted.filter(x=>!x.keep),kept=omitted.filter(x=>x.keep);
+          const details=el('details');details.open=true;
+          details.append(el('summary','Date replacement: '+removed.length+' old services to remove • '+kept.length+' protected services to retain'));
+          for(const x of omitted)details.append(el('p',x.date+' • '+x.trainId+' '+x.trainName+' • '+x.departure+' → '+x.arrival+' • '+(x.keep?'RETAINED: '+x.bookings+' bookings / '+x.efts+' EFTs. Include this train to reschedule it.':'REMOVE old schedule only'),x.keep?'sr-error':'sr-note'));
+          resultArea.append(details);
+        }
         if(preview.ocr)resultArea.append(el('p','Image recognition used. Compare every detected time with the original file before publishing.','sr-note'));
 
         if(preview.rejected?.length){
@@ -2425,16 +2433,30 @@
             const bookings=selected.reduce((n,c)=>n+(c.correction?.bookings||0),0),efts=selected.reduce((n,c)=>n+(c.correction?.efts||0),0);
             if(!confirm('Correct '+ids.length+' train schedules and update '+bookings+' active bookings and '+efts+' EFTs in place? Existing PNRs, berths, queue statuses, final charts and capacity seals are preserved. Confirm that no affected train has actually departed.'))return;
           }else if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated.':'')+' Existing bookings and coach configurations will remain safe.'))return;
+          if(preview.replaceDateTimetable){
+            const old=preview.omitted||[],removed=old.filter(x=>!x.keep).length,kept=old.filter(x=>x.keep).length;
+            if(!confirm('Replace selected dates? '+removed+' omitted unbooked services will be unscheduled; '+kept+' omitted services with tickets/EFTs will retain their previous times. No tickets will be deleted.'))return;
+          }
           apply.disabled=true;
           if(scanButton)scanButton.disabled=true;
           const editControls=[...resultArea.querySelectorAll('[data-halt-edit]')];editControls.forEach(x=>x.disabled=true);
           try{
-            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids,...(preview.preserveBookings?{confirmCorrection:'UPDATE BOOKED TRAIN TIMES'}:{})});
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids,...(preview.preserveBookings?{confirmCorrection:'UPDATE BOOKED TRAIN TIMES'}:{}),...(preview.replaceDateTimetable?{confirmReplacement:'REPLACE DATE TIMETABLE'}:{})});
             await refreshCatalog();
             if(request!==version)return;
             const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
             resultArea.replaceChildren(el('p',r.mode==='library'?r.updated+' train schedules saved to history.':r.mode==='calendar'?r.updated+' trains • '+r.services+' dated services saved.':r.updated+' train timetables successfully updated.','sr-good'),row(btn('View timetable history',()=>changeTab('timetable')),btn('Manage trains',()=>changeTab('trains'))));
             if(preview.preserveBookings&&r.correctionTotals)resultArea.append(el('p',r.correctionTotals.bookings+' active tickets and '+r.correctionTotals.efts+' EFTs updated. Original reservation identities and allocations retained.','sr-good'));
+            if(r.omitted?.length){
+              const removed=r.omitted.filter(x=>!x.keep),kept=r.omitted.filter(x=>x.keep);
+              resultArea.append(el('p',removed.length+' old services removed; '+kept.length+' protected omitted services retained.',kept.length?'sr-error':'sr-good'));
+              for(const x of kept)resultArea.append(el('p',x.trainId+' • '+x.date+' • '+x.departure+' — retained because of '+x.bookings+' bookings / '+x.efts+' EFTs. Include it in the corrected timetable to change this time.','sr-error'));
+            }
+            if(r.changes?.length||r.omitted?.some(x=>!x.keep)){
+              const notice=el('div',undefined,'sr-card');
+              notice.append(btn('Preview & send reschedule notice',()=>rescheduleNotice(notice,r.historyId,request),'primary'));
+              resultArea.append(notice);
+            }
             for(const day of r.verified||[]){
               resultArea.append(el('p',day.date+' — '+day.total+' train schedules verified against passenger search storage.','sr-good'));
               if(day.departures?.length){
@@ -2461,6 +2483,50 @@
           });
           resultArea.insertBefore(editor,resultArea.children[1]||null);
         }
+  }
+
+  async function rescheduleNotice(target,historyId,request){
+    target.replaceChildren(el('p','Loading reschedule notice and Discord channels…','sr-note'));
+    try{
+      const [notice,data]=await Promise.all([api('/api/admin/timetable/reschedule-preview','POST',{historyId}),api('/api/admin/timetable/discord-config')]);
+      if(request!==version)return;
+      target.replaceChildren(el('h3','Reschedule announcement — Discord preview'));
+      const preview=el('div',undefined,'sr-card');
+      const body=el('p',notice.embed.description);body.style.whiteSpace='pre-wrap';body.style.overflowWrap='anywhere';
+      preview.append(el('strong',notice.embed.title),body,el('p',notice.embed.footer.text,'sr-note'));
+      target.append(preview);
+      if(notice.status){target.append(el('p','Delivery: '+notice.status+(notice.messageId?' • Message ID '+notice.messageId:''),notice.status==='sent'?'sr-good':'sr-error'));return;}
+      if(data.error){target.append(el('p',data.error,'sr-error'),btn('Retry preview',()=>rescheduleNotice(target,historyId,request)));return;}
+      const channel=selectField('Discord channel',[{value:'',label:'Choose channel'},...(data.channels||[]).map(x=>({value:x.id,label:'# '+x.name}))],data.channelId||'');
+      const roles=el('div',undefined,'sr-card'),roleInputs=[],pingPreview=el('p','No role ping','sr-note');
+      roles.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;max-height:260px;overflow:auto';
+      const ping=selectField('Ping',[{value:'none',label:'No ping'},{value:'roles',label:'Ping selected roles'}],'none');
+      function updatePing(){
+        roles.style.display=ping.input.value==='roles'?'grid':'none';
+        const selected=roleInputs.filter(x=>x.input.checked);
+        pingPreview.textContent=ping.input.value==='roles'&&selected.length?'Ping: '+selected.map(x=>'@'+x.name).join(', '):'No role ping';
+      }
+      for(const role of data.roles||[]){
+        const choice=field(role.name,false,'checkbox');roleInputs.push({id:role.id,name:role.name,input:choice.input});
+        choice.input.addEventListener('change',()=>{if(roleInputs.filter(x=>x.input.checked).length>10)choice.input.checked=false;updatePing();});
+        roles.append(choice.wrapper);
+      }
+      ping.input.addEventListener('change',updatePing);updatePing();
+      const status=el('p','','sr-note');
+      const send=btn('Send reviewed reschedule notice',async()=>{
+        if(!channel.input.value)throw Error('Choose a Discord channel.');
+        const roleIds=ping.input.value==='roles'?roleInputs.filter(x=>x.input.checked).map(x=>x.id):[];
+        if(ping.input.value==='roles'&&!roleIds.length)throw Error('Select roles or choose No ping.');
+        if(!confirm('Send this preview to the selected channel? '+(roleIds.length?roleIds.length+' roles will be pinged.':'No role ping.')))return;
+        send.disabled=true;
+        try{
+          const result=await api('/api/admin/timetable/reschedule-send','POST',{historyId,channelId:channel.input.value,roleIds,reviewed:true,revision:notice.revision});
+          status.textContent='Delivery: '+result.status+(result.messageId?' • Message ID '+result.messageId:'');
+          if(result.status!=='sent')status.className='sr-error';else status.className='sr-good';
+        }catch(e){status.textContent=e.message;status.className='sr-error';send.disabled=false;}
+      },'primary');
+      target.append(channel.wrapper,ping.wrapper,roles,pingPreview,send,status);
+    }catch(e){if(request===version)target.replaceChildren(el('p',e.message,'sr-error'),btn('Retry',()=>rescheduleNotice(target,historyId,request)));}
   }
 
   async function timetableDiscordSettings(target,request){
@@ -2747,7 +2813,8 @@
     eventDate.input.addEventListener('change',()=>{endDate.input.min=eventDate.input.value;if(endDate.input.value<eventDate.input.value)endDate.input.value=eventDate.input.value;});
     eventDate.input.min=today();endDate.input.min=today();
     const preserveBookings=field('Update existing train times — keep all booked tickets',false,'checkbox');
-    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote,preserveBookings.wrapper,
+    const replaceDateTimetable=field('Replace timetable for selected dates — remove omitted unbooked services',false,'checkbox');
+    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote,preserveBookings.wrapper,replaceDateTimetable.wrapper,el('p','Complete replacement removes omitted unbooked services. Omitted services with active reservations or EFTs are retained; include them in the upload to correct their times.','sr-note'),
       el('p','Enable this only to correct wrong timings. Existing PNRs, confirmed berths, RAC/WL and EFTs stay intact. Same train number, date and station order are required for booked services. Existing final charts and capacity seals remain in effect. The corrected departure must be in the future.','sr-note'));
     const terminals=el('div',undefined,'sr-card'),terminalCodes=[];
     terminals.append(el('h3','Choose terminal stations'),el('p','Select two stations in UP direction order: UP origin first, UP destination second. DOWN reverses them. A terminal needs arrival only at the destination and departure only at the origin. Leave both unselected for automatic detection.','sr-note'));
@@ -2780,7 +2847,7 @@
         for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
         if(mode.input.value==='range'&&(!eventDate.input.value||!endDate.input.value||endDate.input.value<eventDate.input.value))throw Error('Choose a valid start and end date.');
         if(terminalCodes.length===1)throw Error('Choose two terminals or clear the selection.');
-        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],mode:mode.input.value,eventDate:eventDate.input.value,endDate:endDate.input.value,preserveBookings:preserveBookings.input.checked});
+        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],mode:mode.input.value,eventDate:eventDate.input.value,endDate:endDate.input.value,preserveBookings:preserveBookings.input.checked,replaceDateTimetable:replaceDateTimetable.input.checked});
         if(request!==version)return;
         renderTimetablePreview(resultArea,preview,request,true,new Map(),scan);
       }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
@@ -2801,6 +2868,11 @@
       const card=el('div',undefined,'sr-card');
       const kind=item.kind==='rotation'?'Archived legacy schedule':item.kind==='calendar'?'Dated schedule':item.kind==='saved'?'Saved profile':'Train Editor import / adjustment';
       card.append(el('strong',item.name),el('p',kind+' • Saved '+formatIST(item.createdAt),'sr-note'),el('p',(item.startDate?item.startDate+' → '+(item.endDate||item.startDate):'No fixed dates')+' • '+item.trainCount+' profile trains • '+item.services+' services written • '+item.activeDays+' upcoming service dates','sr-note'));
+      if(item.kind==='calendar'){
+        const notice=el('div');
+        notice.append(btn('Preview reschedule notice',()=>rescheduleNotice(notice,item.id,request)));
+        card.append(notice);
+      }
       target.append(card);
     }
   }
@@ -3704,6 +3776,7 @@
       event.stopPropagation();
       event.stopImmediatePropagation();
       const currentRequest=++routeRequestSequence;
+      displayedRouteQuery=null;
       const rawFrom=$('from')?.value||'';
       const rawTo=$('to')?.value||'';
       const travelDate=$('date')?.value||'';
@@ -3765,6 +3838,7 @@
             routeClassDetails:service.classes||{}};
         }).filter(Boolean);
         routeResultData=nextRouteDetails;
+        displayedRouteQuery={from:fromName,to:toName,date:travelDate,quota};
         const output=$('results');
         if(output)output.hidden=false;
         const heading=$('resultsTitle');
@@ -3792,23 +3866,31 @@
   // form, moving the page, or touching a passenger's open booking wizard.
   let routePollBusy=false;
   async function refreshDisplayedRoute(){
-    if(routePollBusy||document.hidden||$('results')?.hidden!==false||!routeResultData.size)return;
-    const snapshot=routeResultData,first=snapshot.values().next().value;
-    if(!first?.journeyDate)return;
+    if(routePollBusy||document.hidden||$('results')?.hidden!==false||!displayedRouteQuery)return;
+    const context=displayedRouteQuery,snapshot=routeResultData;
     routePollBusy=true;
     try{
-      const query=new URLSearchParams({from:first.from,to:first.to,date:first.journeyDate});
+      const query=new URLSearchParams({from:context.from,to:context.to,date:context.date});
       const started=performance.now();
       const response=await fetch('/api/route-search?'+query,{cache:'no-store',credentials:'same-origin'});
       if(!response.ok)return;
       const data=await response.json();
-      if(snapshot!==routeResultData)return;
+      if(context!==displayedRouteQuery||snapshot!==routeResultData)return;
       sampleServerClock(data.serverNow,performance.now()-started);
-      const byId=new Map((data.trains||[]).map(service=>[service.id,service]));
-      for(const [id,old] of snapshot){
-        const latest=byId.get(id);
-        if(latest)snapshot.set(id,latest);
-        else snapshot.set(id,{...old,classes:Object.fromEntries(Object.entries(old.classes||{}).map(([code,entry])=>[code,{...entry,seats:0,queue:'REGRET'}]))});
+      if(!Array.isArray(data.trains))return;
+      const list=data.trains,byId=new Map(list.map(service=>[service.id,service]));
+      const changed=JSON.stringify([...snapshot.values()])!==JSON.stringify(list);
+      if(changed){
+        const prior=new Map(results.map(t=>[String(t.id),t]));
+        results=list.map(service=>{
+          const base=prior.get(String(service.id))||{};
+          const availability=Object.fromEntries(Object.entries(service.classes||{}).map(([code,entry])=>[code,Number(entry.seats)||(['RAC','WAITLIST'].includes(entry.queue)?1:0)]));
+          return {...base,id:service.id,name:service.name,classes:Object.keys(service.classes||{}),from:service.from,to:service.to,departure:service.departure,minutes:service.minutes,date:context.date,quota:context.quota,availabilityError:false,available:availability,routeStops:service.stops,routeClassDetails:service.classes||{}};
+        });
+        routeResultData=byId;
+        const meta=$('resultsMeta');
+        if(meta){const friendlyDate=typeof dateText==='function'?dateText(context.date):context.date;meta.textContent=friendlyDate+' · '+(context.quota==='DP'?'Duty Pass / Staff':'General')+' · '+results.length+' services · Choose your coach below';}
+        renderResults();
       }
       decorateRouteCards();tickIST();
     }catch{}finally{routePollBusy=false;}
