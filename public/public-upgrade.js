@@ -485,7 +485,7 @@
 
   let activeTab = 'overview';
   let version = 0;
-  const bookingSearchState={trainId:'',q:'',page:1};
+  const bookingSearchState={trainId:'',date:'',q:'',page:1};
 
   function error(e) {
     console.error('Swift Rail Admin:', e);
@@ -1869,6 +1869,25 @@
     showMessage($('sr-content'),`${response.deleted} bookings permanently cleared.`,true);
   }
 
+  async function deleteTrainBookings(trainId,date) {
+    if(!trainId)throw Error('Select a particular train first.');
+    const scope=date?'date':'all';
+    const endpoint='/api/admin/bookings/delete-by-train';
+    const params={trainId,date,scope};
+    const stats=await api(endpoint+'?'+new URLSearchParams(params));
+    if(!stats.total){showMessage($('sr-content'),'No tickets to delete for this train and date scope.',true);return;}
+    const summary=Object.entries(stats.statuses).map(([status,n])=>status+': '+n).join(' • ');
+    const reasonInput=prompt('Reason for deleting tickets for '+stats.trainId+' — '+stats.trainName+' (3–160 characters):','');
+    if(reasonInput===null)return;
+    const reason=reasonInput.replace(/[\x00-\x1F\x7F]/g,' ').trim();
+    if(reason.length<3||reason.length>160)throw Error('Reason must be 3–160 characters. Nothing deleted.');
+    if(!confirm('PERMANENTLY DELETE '+stats.total+' tickets?\n\nTrain: '+stats.trainId+' — '+stats.trainName+'\nJourney scope: '+(date||'ALL DATES ('+stats.dates.length+' dates)')+'\n'+summary+'\n\nAll matching tickets across every page will be deleted. PNRs and PDF downloads will stop working. Other trains, EFTs and timetable settings are unaffected. Existing chart, REGRET and capacity locks are not reset. Export a backup first.'))return;
+    if(prompt('Type '+stats.phrase+' to confirm permanent deletion:')!==stats.phrase)return;
+    const result=await api(endpoint,'POST',{...params,confirm:stats.phrase,expectedCount:stats.total,fingerprint:stats.fingerprint,reason});
+    await changeTab('bookings');
+    showMessage($('sr-content'),result.deleted+' tickets deleted for '+trainId+' ('+(date||'all dates')+'). Other trains untouched.',true);
+  }
+
   async function deleteSingleBooking(booking) {
     const pnr=String(booking.pnr||'');
     if(!/^SR[A-F0-9]{8}$/.test(pnr))throw Error('Invalid PNR. Refresh All Bookings.');
@@ -1898,7 +1917,7 @@
   async function bookings(pending,request) {
     page(pending?'Pending Approvals':'All Bookings').append(el('p','Loading bookings…','sr-note'));
     const parameters=new URLSearchParams({
-      trainId:bookingSearchState.trainId,q:bookingSearchState.q,page:String(bookingSearchState.page)
+      trainId:bookingSearchState.trainId,date:bookingSearchState.date,q:bookingSearchState.q,page:String(bookingSearchState.page)
     });
     const [response,stats]=await Promise.all([
       api(pending?'/api/admin/pending':'/api/admin/bookings/search?'+parameters.toString()),
@@ -1930,10 +1949,12 @@
       const trainField=selectField('Filter by Train',
         [{value:'',label:'All trains'},...(response.trains||[]).map(t=>({value:t.id,label:t.id+' — '+t.name}))],
         bookingSearchState.trainId);
+      const dateField=field('Journey date (optional)',bookingSearchState.date,'date');
       const searchField=field('Search bookings',bookingSearchState.q);
       searchField.input.placeholder='PNR, name, Roblox, Discord, train, station…';
       const applyFilters=()=>{
         bookingSearchState.trainId=trainField.input.value;
+        bookingSearchState.date=dateField.input.value;
         bookingSearchState.q=searchField.input.value.trim();
         bookingSearchState.page=1;
         void changeTab('bookings');
@@ -1942,13 +1963,21 @@
         if(event.key==='Enter'){event.preventDefault();applyFilters();}
       });
       trainField.input.addEventListener('change',applyFilters);
-      filters.append(trainField.wrapper,searchField.wrapper,
+      dateField.input.addEventListener('change',applyFilters);
+      filters.append(trainField.wrapper,dateField.wrapper,searchField.wrapper,
         btn('Search',applyFilters,'primary'),
         btn('Clear Filters',()=>{
-          bookingSearchState.trainId='';bookingSearchState.q='';bookingSearchState.page=1;
+          bookingSearchState.trainId='';bookingSearchState.date='';bookingSearchState.q='';bookingSearchState.page=1;
           void changeTab('bookings');
         }));
       panel.append(filters);
+      const scopedDelete=btn('Delete All Tickets for Selected Train',()=>deleteTrainBookings(bookingSearchState.trainId,bookingSearchState.date),'danger');
+      const deleteNote=el('p','Choose a train and optionally a journey date. Clear text search before bulk deletion. Blank date means all dates for the selected train only.','sr-note');
+      function updateDeleteState(){
+        scopedDelete.disabled=!bookingSearchState.trainId||!!bookingSearchState.q||!!searchField.input.value.trim()||trainField.input.value!==bookingSearchState.trainId||dateField.input.value!==bookingSearchState.date;
+      }
+      searchField.input.addEventListener('input',updateDeleteState);updateDeleteState();
+      panel.append(row(scopedDelete),deleteNote);
       out.append(panel,el('p',response.total+' matching bookings • Page '+response.page+
         ' of '+response.totalPages,'sr-note'));
     }else out.append(toolbar);
