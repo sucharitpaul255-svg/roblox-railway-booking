@@ -2368,6 +2368,7 @@
         resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' import notes • preview expires after 15 minutes.','sr-note'));
         if(preview.detectedRows!=null)resultArea.append(el('p',preview.detectedRows+' source rows scanned • '+preview.candidates.length+' valid distinct journeys • '+(preview.rejected||[]).length+' rejected rows','sr-note'));
         if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. The dated timetable replaces previous timings for these train numbers and dates.','sr-note'));
+        if(preview.preserveBookings)resultArea.append(el('p','TIME CORRECTION MODE — reservations and EFTs will be updated in place; no new PNRs, seat assignments or payments.','sr-good'));
         if(preview.ocr)resultArea.append(el('p','Image recognition used. Compare every detected time with the original file before publishing.','sr-note'));
 
         if(preview.rejected?.length){
@@ -2404,6 +2405,10 @@
             card.append(el('p',(c.trip&&!c.cycle?c.trip+' • ':'')+c.from+' '+c.departure+' → '+c.to+' '+c.arrival+' • '+(c.date||'date required')+' • '+c.minutes+' min',c.blocked?'sr-error':'sr-note'));
             card.append(el('p',c.stops.length?c.stops.map(stop=>stop.station+' '+stop.arrival+'–'+stop.departure).join(' | '):'Non-stop passenger service','sr-note'));
             if(c.previous&&!c.previous.same)card.append(el('p','Currently live: '+c.previous.departure+' → '+c.previous.arrival+' ('+c.previous.source+') • New: '+c.departure+' → '+c.arrival,'sr-note'));
+            if(c.correction){
+              const x=c.correction;
+              card.append(el('p',x.bookings+' active tickets • '+x.efts+' EFTs will receive corrected timings'+(x.sealed?' • '+x.sealed+' sealed/charted services remain protected':'')+(x.pastOriginal?' • '+x.pastOriginal+' original departures already passed: verify this was a timing error':''),'sr-note'));
+            }
             if(c.pass.length)card.append(el('p','Pass only: '+c.pass.map(x=>x.station+' '+x.at).join(' | '),'sr-note'));
             if(c.blocked)card.append(el('p','Cannot publish: '+c.blocked,'sr-error'));
           }
@@ -2411,20 +2416,25 @@
         }
         const selectionStatus=el('p','','sr-note');
         if(preview.fullImport&&!multiRunImport)resultArea.append(selectionStatus);
-        const apply=btn(preview.fullImport?'Publish complete timetable':'Apply selected timetable',async()=>{
+        const apply=btn(preview.preserveBookings?'Update train times & existing tickets':preview.fullImport?'Publish complete timetable':'Apply selected timetable',async()=>{
           const ids=selectors.map(x=>x.input.value).filter(Boolean);
           if(!ids.length)throw Error('Select at least one valid journey.');
           if(preview.fullImport&&(ids.length!==(preview.sourceTrainNumbers?.length||groups.size)||(preview.rejectedCount??preview.rejected?.length??0)))throw Error('Resolve the listed timetable rows before publishing.');
-          if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated.':'')+' Existing bookings and coach configurations will remain safe.'))return;
+          if(preview.preserveBookings){
+            const selected=preview.candidates.filter(c=>ids.includes(c.candidateId));
+            const bookings=selected.reduce((n,c)=>n+(c.correction?.bookings||0),0),efts=selected.reduce((n,c)=>n+(c.correction?.efts||0),0);
+            if(!confirm('Correct '+ids.length+' train schedules and update '+bookings+' active bookings and '+efts+' EFTs in place? Existing PNRs, berths, queue statuses, final charts and capacity seals are preserved. Confirm that no affected train has actually departed.'))return;
+          }else if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated.':'')+' Existing bookings and coach configurations will remain safe.'))return;
           apply.disabled=true;
           if(scanButton)scanButton.disabled=true;
           const editControls=[...resultArea.querySelectorAll('[data-halt-edit]')];editControls.forEach(x=>x.disabled=true);
           try{
-            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids});
+            const r=await api('/api/admin/timetable/apply','POST',{token:preview.token,candidateIds:ids,...(preview.preserveBookings?{confirmCorrection:'UPDATE BOOKED TRAIN TIMES'}:{})});
             await refreshCatalog();
             if(request!==version)return;
             const historyTarget=$('sr-timetable-history');if(historyTarget)void renderTimetableHistory(historyTarget,request).catch(e=>{if(request===version)showMessage(historyTarget,e.message||'History refresh failed.');});
             resultArea.replaceChildren(el('p',r.mode==='library'?r.updated+' train schedules saved to history.':r.mode==='calendar'?r.updated+' trains • '+r.services+' dated services saved.':r.updated+' train timetables successfully updated.','sr-good'),row(btn('View timetable history',()=>changeTab('timetable')),btn('Manage trains',()=>changeTab('trains'))));
+            if(preview.preserveBookings&&r.correctionTotals)resultArea.append(el('p',r.correctionTotals.bookings+' active tickets and '+r.correctionTotals.efts+' EFTs updated. Original reservation identities and allocations retained.','sr-good'));
             for(const day of r.verified||[]){
               resultArea.append(el('p',day.date+' — '+day.total+' train schedules verified against passenger search storage.','sr-good'));
               if(day.departures?.length){
@@ -2736,7 +2746,9 @@
     mode.input.addEventListener('change',modeChanged);modeChanged();
     eventDate.input.addEventListener('change',()=>{endDate.input.min=eventDate.input.value;if(endDate.input.value<eventDate.input.value)endDate.input.value=eventDate.input.value;});
     eventDate.input.min=today();endDate.input.min=today();
-    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote);
+    const preserveBookings=field('Update existing train times — keep all booked tickets',false,'checkbox');
+    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote,preserveBookings.wrapper,
+      el('p','Enable this only to correct wrong timings. Existing PNRs, confirmed berths, RAC/WL and EFTs stay intact. Same train number, date and station order are required for booked services. Existing final charts and capacity seals remain in effect. The corrected departure must be in the future.','sr-note'));
     const terminals=el('div',undefined,'sr-card'),terminalCodes=[];
     terminals.append(el('h3','Choose terminal stations'),el('p','Select two stations in UP direction order: UP origin first, UP destination second. DOWN reverses them. A terminal needs arrival only at the destination and departure only at the origin. Leave both unselected for automatic detection.','sr-note'));
     const terminalStatus=el('p','Automatic terminal detection','sr-note');
@@ -2768,7 +2780,7 @@
         for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));
         if(mode.input.value==='range'&&(!eventDate.input.value||!endDate.input.value||endDate.input.value<eventDate.input.value))throw Error('Choose a valid start and end date.');
         if(terminalCodes.length===1)throw Error('Choose two terminals or clear the selection.');
-        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],mode:mode.input.value,eventDate:eventDate.input.value,endDate:endDate.input.value});
+        const preview=await api('/api/admin/timetable/preview','POST',{name:selected.name,data:btoa(binary),terminalCodes:[...terminalCodes],mode:mode.input.value,eventDate:eventDate.input.value,endDate:endDate.input.value,preserveBookings:preserveBookings.input.checked});
         if(request!==version)return;
         renderTimetablePreview(resultArea,preview,request,true,new Map(),scan);
       }catch(e){resultArea.replaceChildren(el('p',e.message||'Import failed.','sr-error'));}
