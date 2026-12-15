@@ -667,6 +667,7 @@
     out.append(row(
       btn('Pending Approvals', () => changeTab('pending'), 'primary'),
       btn('Manage Trains', () => changeTab('trains')),
+      btn('Coach Positions', () => $('coachPositionsButton')?.click()),
       btn('All Bookings / Exports', () => changeTab('bookings')),
       btn('Booking Status', () => changeTab('booking-status')),
       btn('Chart Automation', () => changeTab('automation')),
@@ -813,7 +814,7 @@
         for(const t of data.trains){
           const card=el('div',undefined,'sr-card');
           card.append(el('strong',t.id+' • '+t.name),el('p',t.from+' → '+t.to+' • '+t.departure+'–'+t.arrival+' • '+t.source,'sr-note'),el('p',t.reason,t.visible?'sr-good':'sr-error'));
-          if(!t.scheduled&&t.active){
+          if(!t.scheduled&&t.active&&!data.importControlled){
             const publish=btn('Publish base timetable for this date',async()=>{
               if(date.input.value!==chosen)throw Error('Date changed. Check visibility again.');
               if(!confirm('Publish '+t.id+' for '+chosen+' with base departure '+t.departure+' and arrival '+t.arrival+'? Existing booked services will not be changed.'))return;
@@ -831,7 +832,7 @@
     },'primary');
     date.input.addEventListener('change',()=>{runId++;check.disabled=false;resultsArea.replaceChildren();});
     const toggle=btn('Check Train Visibility',()=>{panel.hidden=!panel.hidden;if(!panel.hidden)date.input.focus();});
-    panel.append(el('h3','Passenger search — date-specific visibility'),el('p','Manage Trains displays the base timetable; this check shows actual dated passenger services. Missing services can be explicitly published from the base timetable.','sr-note'),date.wrapper,check,resultsArea);
+    panel.append(el('h3','Passenger search — date-specific visibility'),el('p','Manage Trains displays the base timetable. On imported dates, only the imported trains appear in passenger search; other dates can use a manually published base timetable.','sr-note'),date.wrapper,check,resultsArea);
     return {panel,toggle};
   }
   function collection(kind) {
@@ -1258,7 +1259,7 @@
       capacity:72,classes:['SL'],active:true
     };
     const out=page(index<0?'Add Train':'Edit Train');
-    out.append(el('p','Train Editor V12 • Journey Date / Stop Stations / RAC / WL', 'sr-route-version'));
+    out.append(el('p','Train details, coach composition and formation', 'sr-route-version'));
     const form=el('form');
     const id=field('Train Number',initial.id);
     const name=field('Train Name',initial.name);
@@ -1269,8 +1270,8 @@
     const to=selectField('Arrival Station',stations(),initial.to);
     const departure=field('Departure Time',initial.departure,'time');
     const arrival=field('Arrival Time',clock(initial.departure,initial.minutes),'time');
-    const journeyDay=field('Journey Date — train available only on this date',trainDates[initial.id]||'','date');
-    journeyDay.input.required=true;
+    const journeyDay=field('Journey Date (optional)',trainDates[initial.id]||'','date');
+    const pushPull=field('Push-pull train (engine at both ends)',initial.pushPull===true,'checkbox');
     departure.input.required=true;arrival.input.required=true;
     const max=field('Total Bookings Per Train (per journey date)',limits[initial.id]??10,'number');
     max.input.min='1';max.input.max='10000';max.input.required=true;
@@ -1279,8 +1280,8 @@
     ],String(!!initial.active));
     const capPreview=el('section',undefined,'sr-card sr-cap-preview');
     capPreview.style.cssText='grid-column:1/-1;margin:4px 0 14px;padding:16px;border:1px solid var(--sr-ui-info-line);background:var(--sr-ui-info-bg);color:var(--sr-ui-info);border-radius:13px;';
-    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,capPreview,active.wrapper));
-    form.append(el('p','Each train runs on one selected date. Existing trains without a journey date will not appear in public searches until you save their date here.','sr-note'));
+    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,capPreview,active.wrapper,pushPull.wrapper));
+    form.append(el('p','Leave the journey date blank to register the train for later timetable imports. Passengers can only book published services on their selected date.','sr-note'));
 
     // Ordered intermediate station editor. Station choices always come from
     // the existing station catalog, excluding the train's endpoints.
@@ -1357,6 +1358,31 @@
     const composition=el('div',undefined,'sr-grid');
     const saved=new Map((coachPlans[initial.id]||[]).map(x=>[x.code,x]));
     const controls={};
+    let formationOrder=Array.isArray(initial.coachOrder)?[...initial.coachOrder]:[];
+    const formation=el('section',undefined,'sr-card');
+    formation.append(el('h3','Coach position order'),el('p','Arrange the coaches from the leading engine towards the rear. EOG and SCBP are non-passenger vehicles. A push-pull train automatically adds another engine at the rear.','sr-note'));
+    const positionPicker=selectField('Select a coach to move',[],'');
+    const formationPreview=el('div',undefined,'sr-formation-preview');
+    const selectedIds=()=>Object.entries(controls).flatMap(([code,c])=>Array.from({length:Math.min(30,Math.max(0,Math.floor(Number(c.count.value)||0)))},(_,i)=>coachTypes[code].prefix+(i+1)));
+    function renderFormation(reset=false,chosen=positionPicker.input.value){
+      const ids=selectedIds(),valid=new Set(ids);
+      const order=reset?[]:formationOrder.filter(id=>valid.has(id));
+      const missing=ids.filter(id=>!order.includes(id));
+      formationOrder=[...missing.filter(id=>id.startsWith('EOG')),...order,...missing.filter(id=>!id.startsWith('EOG'))];
+      if(reset||!order.length)formationOrder=[...ids.filter(id=>id.startsWith('EOG')),...ids.filter(id=>!id.startsWith('EOG')&&!id.startsWith('SCBP')),...ids.filter(id=>id.startsWith('SCBP'))];
+      positionPicker.input.replaceChildren(...formationOrder.map((id,index)=>{
+        const o=el('option',(index+1)+'. '+id);o.value=id;o.selected=id===chosen;return o;
+      }));
+      formationPreview.replaceChildren(el('span','ENGINE','sr-formation-engine'),...formationOrder.map((id,index)=>el('span',(index+1)+' · '+id,id.startsWith('EOG')||id.startsWith('SCBP')?'sr-formation-service':'sr-formation-passenger')),...(pushPull.input.checked?[el('span','ENGINE','sr-formation-engine')]:[]));
+    }
+    function moveCoach(delta){
+      const id=positionPicker.input.value,index=formationOrder.indexOf(id),next=index+delta;
+      if(index<0||next<0||next>=formationOrder.length)return;
+      [formationOrder[index],formationOrder[next]]=[formationOrder[next],formationOrder[index]];
+      renderFormation(false,id);
+    }
+    formation.append(positionPicker.wrapper,row(btn('Move towards engine',()=>moveCoach(-1)),btn('Move towards rear',()=>moveCoach(1)),btn('Reset order',()=>renderFormation(true))),formationPreview);
+    pushPull.input.addEventListener('change',()=>renderFormation());
 
     const showCapPreview=()=>{
       capPreview.replaceChildren(el('strong','LIVE BOOKING BREAKDOWN • Confirmed → RAC → Waiting List → REGRET'));
@@ -1412,21 +1438,21 @@
       }
     };
     for(const [code,type] of Object.entries(coachTypes)){
-      const prior=saved.get(code);
+      const prior=type.nonPassenger?{count:initial.serviceCoaches?.[code]||0,variant:0}:saved.get(code);
       const card=el('div',undefined,'sr-card sr-coach-card');
       card.append(el('strong',`${type.name} (${code}) — ${type.prefix}1…`));
       const count=field('Number of coaches',prior?.count||0,'number');
       count.input.min='0';count.input.max='30';count.input.step='1';
-      const variation=selectField('Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+` • ${v[1]} seats`})),prior?.variant||0);
+      const variation=selectField('Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+(type.nonPassenger?' • Non-passenger':` • ${v[1]} seats`)})),prior?.variant||0);
       const preview=el('p','','sr-coach-preview');
       controls[code]={count:count.input,variant:variation.input,preview};
-      count.input.addEventListener('input',()=>{previewCount();showCapPreview();});
-      variation.input.addEventListener('change',()=>{previewCount();showCapPreview();});
+      count.input.addEventListener('input',()=>{previewCount();showCapPreview();renderFormation();});
+      variation.input.addEventListener('change',()=>{previewCount();showCapPreview();renderFormation();});
       card.append(count.wrapper,variation.wrapper,preview);
       composition.append(card);
     }
-    form.append(composition);
-    previewCount();showCapPreview();
+    form.append(composition,formation);
+    previewCount();showCapPreview();renderFormation();
     max.input.addEventListener('input',showCapPreview);
     form.append(el('p','Coach IDs and berth types are generated automatically. For coach-specific deviations or unusual tourist rakes, check the actual rake chart before using the preset.','sr-note'));
     const save=el('button','Save Train, Stops & Coaches','primary');save.type='submit';
@@ -1438,12 +1464,17 @@
         if(!departure.input.value||!arrival.input.value||departure.input.value===arrival.input.value)throw Error('Enter different departure and arrival times.');
         const quota=Number(max.input.value);
         if(!Number.isInteger(quota)||quota<1||quota>10000)throw Error('Total bookings must be 1–10,000.');
-        const plan=Object.entries(controls).map(([code,c])=>({code,count:Number(c.count.value),variant:Number(c.variant.value)})).filter(x=>x.count>0);
+        const all=Object.entries(controls).map(([code,c])=>({code,count:Number(c.count.value),variant:Number(c.variant.value)}));
+        if(all.some(x=>!Number.isInteger(x.count)||x.count<0||x.count>30))throw Error('Each coach count must be between 0 and 30.');
+        const plan=all.filter(x=>x.count>0&&!coachTypes[x.code].nonPassenger);
+        const serviceCoaches=Object.fromEntries(all.filter(x=>coachTypes[x.code].nonPassenger).map(x=>[x.code,x.count]));
+        if(all.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
+        renderFormation();
         if(!plan.length)throw Error('Select at least one reserved coach.');
         if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
         if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
-        const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true'};
-        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,expectedSignature:editorSignature,coachPlan:plan,stops:stopValues()});
+        const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true',pushPull:pushPull.input.checked};
+        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,expectedSignature:editorSignature,coachPlan:plan,serviceCoaches,coachOrder:formationOrder,stops:stopValues()});
         await refreshCatalog();
         collection('trains');
       }catch(e){error(e);}finally{save.disabled=false;}
@@ -2398,7 +2429,7 @@
   function renderTimetablePreview(resultArea,preview,request,allowEdits=false,priorChoices=new Map(),scanButton=null){
         resultArea.replaceChildren(el('h3','Detected timetable — review before applying'),el('p',preview.candidates.length+' distinct journeys detected • '+preview.warningCount+' import notes • preview expires after 15 minutes.','sr-note'));
         if(preview.detectedRows!=null)resultArea.append(el('p',preview.detectedRows+' source rows scanned • '+preview.candidates.length+' valid distinct journeys • '+(preview.rejected||[]).length+' rejected rows','sr-note'));
-        if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. The dated timetable replaces previous timings for these train numbers and dates.','sr-note'));
+        if(preview.mode==='calendar')resultArea.append(el('p','Run dates (IST): '+preview.baseDate+' → '+preview.endDate+' inclusive. Only trains included in this import will be visible to passengers on the covered dates. Old bookings and EFTs are preserved.','sr-note'));
         if(preview.preserveBookings)resultArea.append(el('p','TIME CORRECTION MODE — reservations and EFTs will be updated in place; no new PNRs, seat assignments or payments.','sr-good'));
         if(preview.replaceDateTimetable){
           const omitted=preview.omitted||[],removed=omitted.filter(x=>!x.keep),kept=omitted.filter(x=>x.keep);
@@ -2462,7 +2493,7 @@
             const selected=preview.candidates.filter(c=>ids.includes(c.candidateId));
             const bookings=selected.reduce((n,c)=>n+(c.correction?.bookings||0),0),efts=selected.reduce((n,c)=>n+(c.correction?.efts||0),0);
             if(!confirm('Correct '+ids.length+' train schedules and update '+bookings+' active bookings and '+efts+' EFTs in place? Existing PNRs, berths, queue statuses, final charts and capacity seals are preserved. Confirm that no affected train has actually departed.'))return;
-          }else if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated.':'')+' Existing bookings and coach configurations will remain safe.'))return;
+          }else if(!confirm('Publish '+ids.length+' train schedules?'+(preview.fullImport?' All imported trains will be activated; other trains will be hidden from passenger search on the covered dates.':'')+' Existing bookings and coach configurations will remain safe.'))return;
           if(preview.replaceDateTimetable){
             const old=preview.omitted||[],removed=old.filter(x=>!x.keep).length,kept=old.filter(x=>x.keep).length;
             if(!confirm('Replace selected dates? '+removed+' omitted unbooked services will be unscheduled; '+kept+' omitted services with tickets/EFTs will retain their previous times. No tickets will be deleted.'))return;
@@ -2479,7 +2510,7 @@
             if(preview.preserveBookings&&r.correctionTotals)resultArea.append(el('p',r.correctionTotals.bookings+' active tickets and '+r.correctionTotals.efts+' EFTs updated. Original reservation identities and allocations retained.','sr-good'));
             if(r.omitted?.length){
               const removed=r.omitted.filter(x=>!x.keep),kept=r.omitted.filter(x=>x.keep);
-              resultArea.append(el('p',removed.length+' old services removed; '+kept.length+' protected omitted services retained.',kept.length?'sr-error':'sr-good'));
+              resultArea.append(el('p',removed.length+' old services removed; '+kept.length+' protected omitted service records retained (not visible in passenger search).',kept.length?'sr-error':'sr-good'));
               for(const x of kept)resultArea.append(el('p',x.trainId+' • '+x.date+' • '+x.departure+' — retained because of '+x.bookings+' bookings / '+x.efts+' EFTs. Include it in the corrected timetable to change this time.','sr-error'));
             }
             if(r.changes?.length||r.omitted?.some(x=>!x.keep)){
@@ -2931,7 +2962,7 @@
     eventDate.input.min=today();endDate.input.min=today();
     const preserveBookings=field('Update existing train times — keep all booked tickets',false,'checkbox');
     const replaceDateTimetable=field('Replace timetable for selected dates — remove omitted unbooked services',false,'checkbox');
-    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote,preserveBookings.wrapper,replaceDateTimetable.wrapper,el('p','Complete replacement removes omitted unbooked services. Omitted services with active reservations or EFTs are retained; include them in the upload to correct their times.','sr-note'),
+    panel.append(file.wrapper,mode.wrapper,dateFields,dateNote,preserveBookings.wrapper,replaceDateTimetable.wrapper,el('p','Passenger visibility always follows this import. Omitted trains are hidden automatically, even when old tickets exist. This optional checkbox additionally removes omitted unbooked schedule records; existing PNRs and EFTs remain intact.','sr-note'),
       el('p','Enable this only to correct wrong timings. Existing PNRs, confirmed berths, RAC/WL and EFTs stay intact. Same train number, date and station order are required for booked services. Existing final charts and capacity seals remain in effect. The corrected departure must be in the future.','sr-note'));
     const terminals=el('div',undefined,'sr-card'),terminalCodes=[];
     terminals.append(el('h3','Choose terminal stations'),el('p','Select two stations in UP direction order: UP origin first, UP destination second. DOWN reverses them. A terminal needs arrival only at the destination and departure only at the origin. Leave both unselected for automatic detection.','sr-note'));
