@@ -144,6 +144,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_stages_v1(id TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,name TEXT NOT NULL,journey_date TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_sources_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,name TEXT NOT NULL,start_date TEXT NOT NULL,end_date TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS swift_train_booking_notice_v1(token TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT);
     CREATE TABLE IF NOT EXISTS swift_reschedule_notice_v1(history_id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,roles TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT,updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
     CREATE INDEX IF NOT EXISTS swift_onboard_eft_service_v1 ON swift_onboard_eft_v1(train_id,journey_date);
@@ -3054,6 +3055,69 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }catch(error){
         db.prepare("UPDATE swift_reschedule_notice_v1 SET status='uncertain',updated_at=? WHERE history_id=?").run(Date.now(),id);
         fail(502,'Discord delivery could not be confirmed. Check the selected channel before posting another notice. '+String(error.message||error).slice(0,160));
+      }
+    }
+
+    // Standalone advisory: never closes bookings or modifies reservations.
+    if(p==='/api/admin/train-booking-notice/options'&&req.method==='GET'){
+      await auth(req,true);
+      const date=String(url.searchParams.get('date')||'');
+      if(!validDay(date)||date<istToday())fail(400,'Select a journey date today or later (IST).');
+      const scheduled=new Map(trainsForDate(date).map(t=>[t.id,t]));
+      const trains=getCatalog().trains.map(t=>{
+        const dated=scheduled.get(t.id);
+        return {id:t.id,name:t.name,scheduled:!!dated?.active,departure:dated?.departure||null,activeBookings:count(t.id,date,liveStatuses)};
+      }).sort((a,b)=>String(a.id).localeCompare(String(b.id),undefined,{numeric:true}));
+      const choices=await announcementChoices();
+      return send(res,200,{date,trains,...choices,channelId:timetableDiscordConfig().channelId});
+    }
+    if(p==='/api/admin/train-booking-notice/preview'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),date=String(input.date||''),ids=Array.isArray(input.trainIds)?input.trainIds.map(String):[];
+      const channelId=String(input.channelId||''),roles=Array.isArray(input.roleIds)?input.roleIds.map(String):[];
+      if(!validDay(date)||date<istToday())fail(400,'Select a journey date today or later (IST).');
+      if(!ids.length||ids.length>100||new Set(ids).size!==ids.length)fail(400,'Select 1–100 distinct trains.');
+      if(!snowflake(channelId)||roles.length>10||new Set(roles).size!==roles.length||roles.some(x=>!snowflake(x)))fail(400,'Select a valid channel and up to ten roles.');
+      const available=await announcementChoices();
+      const channel=available.channels.find(x=>x.id===channelId);
+      if(!channel||roles.some(id=>!available.roles.some(x=>x.id===id)))fail(400,'Select a channel and roles from the configured Discord server.');
+      if(date<istToday())fail(409,'Journey date changed. Select the date again.');
+      const selected=ids.map(id=>train(id,date));
+      if(selected.some(t=>!t))fail(404,'A selected train no longer exists. Refresh the list.');
+      const safe=x=>String(x??'').replace(/([\\*_~\x60>|])/g,'\\$1').replace(/@/g,'＠').replace(/[\r\n]/g,' ').slice(0,120);
+      const lines=selected.map(t=>'• **'+safe(t.id)+' | '+safe(t.name)+'**');
+      const description=['**Journey date:** '+formatJourneyDate(date)+' (IST)','','Ticket booking will not be available for the following train services on the above date. Passengers are requested **not to book tickets for these trains**.','',...lines,'','If you already have a reservation, please contact Swift Rail staff or follow further official instructions. This notice does not cancel existing tickets.','Thank you for your cooperation.','**Booking website:** '+publicBase].join('\n');
+      if(description.length>4096)fail(400,'The notice is too long for Discord. Select fewer trains.');
+      const embed={title:'🚫 SWIFT RAIL | BOOKING NOT AVAILABLE',description,color:0xdc2626,footer:{text:'Swift Rail • Reservation Services'}};
+      const token=crypto.randomBytes(24).toString('hex'),owner=String(admin.user.id),now=Date.now();
+      const payload={date,ids,channelId,roles,embed,content:roles.map(id=>'<@&'+id+'>').join(' ')};
+      db.prepare("DELETE FROM swift_train_booking_notice_v1 WHERE status='preview' AND expires<=?").run(now);
+      db.prepare("INSERT INTO swift_train_booking_notice_v1 VALUES(?,?,?,?,?,'preview',NULL)").run(token,owner,now,now+900000,JSON.stringify(payload));
+      return send(res,200,{token,embed,channelName:channel.name,roleNames:roles.map(id=>available.roles.find(x=>x.id===id).name),expiresInMinutes:15});
+    }
+    if(p==='/api/admin/train-booking-notice/send'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),token=String(input.token||'');
+      if(input.reviewed!==true||!/^[a-f0-9]{48}$/.test(token))fail(400,'Preview and confirm the notice first.');
+      const record=db.prepare('SELECT * FROM swift_train_booking_notice_v1 WHERE token=? AND owner=?').get(token,String(admin.user.id));
+      if(!record)fail(404,'Notice preview not found.');
+      if(record.status!=='preview')return send(res,200,{status:record.status==='sending'?'uncertain':record.status,messageId:record.message_id||null});
+      if(record.expires<=Date.now())fail(409,'Preview expired. Generate a new preview.');
+      const data=JSON.parse(record.body);
+      const available=await announcementChoices();
+      if(!available.channels.some(x=>x.id===data.channelId)||data.roles.some(id=>!available.roles.some(x=>x.id===id)))fail(409,'Discord channel or roles changed. Preview again.');
+      if(data.date<istToday()||data.ids.some(id=>!train(id,data.date)))fail(409,'Journey date or trains changed. Preview again.');
+      const claimed=db.prepare("UPDATE swift_train_booking_notice_v1 SET status='sending' WHERE token=? AND status='preview' AND expires>?").run(token,Date.now());
+      if(!claimed.changes)fail(409,'Notice already submitted or expired. Check delivery before retrying.');
+      try{
+        const result=await discordRequest('/channels/'+data.channelId+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:data.content,embeds:[data.embed],allowed_mentions:{parse:[],roles:data.roles,users:[],replied_user:false},nonce:token.slice(0,24),enforce_nonce:true})});
+        if(!snowflake(result.id))throw Error('Discord returned no message ID.');
+        db.prepare("UPDATE swift_train_booking_notice_v1 SET status='sent',message_id=? WHERE token=?").run(result.id,token);
+        audit(admin,'Sent booking restriction notice for '+data.date+' • '+data.ids.join(', ').slice(0,240)+' • channel '+data.channelId);
+        return send(res,200,{status:'sent',messageId:result.id});
+      }catch(error){
+        db.prepare("UPDATE swift_train_booking_notice_v1 SET status='uncertain' WHERE token=?").run(token);
+        fail(502,'Discord delivery could not be confirmed. Check the selected channel before creating another notice. '+String(error.message||error).slice(0,160));
       }
     }
 
