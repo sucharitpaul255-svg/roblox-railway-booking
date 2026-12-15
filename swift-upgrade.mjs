@@ -3640,6 +3640,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       await auth(req,true);
       const trainId=String(url.searchParams.get('trainId')||'').trim();
       const query=String(url.searchParams.get('q')||'').trim().toLowerCase();
+      const dateFilter=String(url.searchParams.get('date')||'').trim();
+      if(dateFilter&&!validDay(dateFilter))fail(400,'Invalid journey date.');
       const rawPage=Number(url.searchParams.get('page')||'1');
       if(trainId.length>50 || query.length>120 || !Number.isSafeInteger(rawPage) || rawPage<1)
         fail(400,'Invalid booking search filters.');
@@ -3655,6 +3657,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const terms=query.split(/\s+/).filter(Boolean);
       const matches=tickets.filter(b=>{
         if(trainId&&String(b.trainId||'')!==trainId)return false;
+        if(dateFilter&&b.date!==dateFilter)return false;
         if(!terms.length)return true;
         const searchable=[b.pnr,b.passenger,b.robloxUsername,b.discordUsername,b.trainName,
           b.trainId,b.from,b.to,b.date,b.status,b.coach,b.coachId,b.coachNumber,
@@ -3745,6 +3748,53 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       audit(admin,'ADMIN CLEANUP: '+phrase+' • '+deleted+' records');
       return send(res,200,{ok:true,deleted,revision:getCatalog().revision});
     }
+    // Delete a selected train's booking records only, across all pages.
+    // Date scope is explicit; no wildcard or arbitrary search query is accepted.
+    if(p==='/api/admin/bookings/delete-by-train'&&(req.method==='GET'||req.method==='POST')){
+      const admin=await auth(req,true);
+      const isWrite=req.method==='POST';
+      if(isWrite)csrf(req,admin);
+      const input=isWrite?await body(req):Object.fromEntries(url.searchParams);
+      const trainId=String(input.trainId||'').trim(),date=String(input.date||'').trim();
+      if(!trainId||trainId.length>50||!['date','all'].includes(input.scope)||(input.scope==='date'?!validDay(date):!!date))
+        fail(400,'Select one train and an explicit journey date or all dates.');
+      const where=input.scope==='date'?'train_id=? AND date=?':'train_id=?';
+      const args=input.scope==='date'?[trainId,date]:[trainId];
+      const snapshot=()=>{
+        const hash=crypto.createHash('sha256');
+        const statuses={},dates=new Set();
+        let total=0;
+        for(const row of db.prepare('SELECT pnr,date,status,body FROM bookings WHERE '+where+' ORDER BY pnr').iterate(...args)){
+          hash.update(JSON.stringify([row.pnr,row.date,row.status,row.body])+'\n');
+          total++;dates.add(row.date);statuses[row.status]=(statuses[row.status]||0)+1;
+        }
+        return {total,statuses,dates:[...dates].sort(),fingerprint:hash.digest('hex')};
+      };
+      const phrase='DELETE '+trainId+' '+(date||'ALL DATES');
+      if(!isWrite){
+        const data=snapshot();
+        return send(res,200,{...data,trainId,trainName:train(trainId)?.name||trainId,date,scope:input.scope,phrase});
+      }
+      if(input.confirm!==phrase||!Number.isSafeInteger(input.expectedCount)||input.expectedCount<1||!/^[a-f0-9]{64}$/.test(String(input.fingerprint||'')))fail(400,'Review the exact train and scope before confirming deletion.');
+      const reason=String(input.reason||'').replace(/[\x00-\x1F\x7F]/g,' ').trim();
+      if(reason.length<3||reason.length>160)fail(400,'Provide a deletion reason (3–160 characters).');
+      let deleted=0;
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const current=snapshot();
+        if(current.total!==input.expectedCount||current.fingerprint!==input.fingerprint)fail(409,'Selected bookings changed. Preview again. Nothing deleted.');
+        deleted=db.prepare('DELETE FROM bookings WHERE '+where).run(...args).changes;
+        if(deleted!==current.total)fail(409,'Booking count changed. Nothing deleted.');
+        // Entire selected train/date queue is removed, so no remaining
+        // passengers on that service need renumbering. Existing DELETE
+        // triggers clear the booking's DM outbox/reminders.
+        // Never reset chart/capacity locks, manual REGRET or EFT records here.
+        audit(admin,'ADMIN DELETE TRAIN BOOKINGS: '+trainId+' / '+(date||'ALL DATES')+' • '+deleted+' tickets | Reason: '+reason);
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,deleted,trainId,date,scope:input.scope});
+    }
+
     if(p==='/api/admin/clear-all-bookings' && req.method==='POST'){
       const s=await auth(req,true);csrf(req,s);
       const data=await body(req);
