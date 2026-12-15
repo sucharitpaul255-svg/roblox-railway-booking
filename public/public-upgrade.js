@@ -607,7 +607,7 @@
     ['overview','Overview'], ['stations','Stations'], ['trains','Trains'],
     ['destinations','Destinations'], ['faqs','FAQs'], ['settings','Settings'], ['meals','Meals'],
     ['bookings','All Bookings'], ['pending','Pending Approvals'], ['queue','RAC / Waiting List'],
-    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['publish-schedule','Publish Train Schedule'], ['halt-time','Edit Halt Time'], ['auto-confirm','Emergency Auto Confirm'],
+    ['regret-switchboard','REGRET Switchboard'], ['booking-status','Booking OPEN/CLOSED'], ['automation','Chart Automation'], ['timetable','Timetable Import'], ['publish-schedule','Publish Train Schedule'], ['train-booking-notice','Train Booking Notice'], ['halt-time','Edit Halt Time'], ['auto-confirm','Emergency Auto Confirm'],
     ['audit','Audit Log']
   ];
   function nav() {
@@ -650,6 +650,7 @@
         case 'automation': return await chartAutomation(request);
         case 'timetable': return await timetableImport(request);
         case 'publish-schedule': return await publishTrainSchedule(request);
+        case 'train-booking-notice': return await trainBookingNotice(request);
         case 'halt-time': return await haltTimeEditor(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
@@ -2483,6 +2484,93 @@
           });
           resultArea.insertBefore(editor,resultArea.children[1]||null);
         }
+  }
+
+  async function trainBookingNotice(request){
+    const out=page('Train Booking Notice');
+    out.append(el('p','Send a date-specific announcement asking passengers not to book selected trains. This only sends a Discord notice; it does not close bookings, activate REGRET or cancel existing tickets.','sr-note'));
+    const panel=el('div',undefined,'sr-card'),selection=el('div'),previewArea=el('div');
+    const today=new Date(Date.now()+19800000).toISOString().slice(0,10);
+    const date=field('Date of journey (IST)',today,'date');date.input.min=today;
+    panel.append(date.wrapper,selection);out.append(panel,previewArea);
+    let sequence=0;
+    async function load(){
+      const seq=++sequence,chosenDate=date.input.value;
+      selection.replaceChildren(el('p','Loading trains and Discord channels…','sr-note'));previewArea.replaceChildren();
+      try{
+        const data=await api('/api/admin/train-booking-notice/options?'+new URLSearchParams({date:chosenDate}));
+        if(seq!==sequence||request!==version)return;
+        selection.replaceChildren(el('h3','Select trains'));
+        const trainSearch=field('Search by train number or name','','text');
+        const trainList=el('div'),trainCount=el('p','','sr-note'),trainInputs=[];
+        trainList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px;max-height:340px;overflow:auto';
+        let previewSequence=0;
+        const invalidate=()=>{previewSequence++;previewArea.replaceChildren();};
+        function refreshTrains(){
+          const q=trainSearch.input.value.trim().toLowerCase();
+          for(const x of trainInputs)x.wrapper.hidden=!x.label.toLowerCase().includes(q);
+          trainCount.textContent=trainInputs.filter(x=>x.input.checked).length+' trains selected';
+        }
+        for(const t of data.trains||[]){
+          const label=t.id+' | '+t.name+' — '+(t.scheduled?t.departure+' IST':'not scheduled')+(t.activeBookings?' • '+t.activeBookings+' active tickets':'');
+          const x=field(label,false,'checkbox');
+          trainInputs.push({id:t.id,label,input:x.input,wrapper:x.wrapper});
+          x.input.addEventListener('change',()=>{refreshTrains();invalidate();});
+          trainList.append(x.wrapper);
+        }
+        trainSearch.input.addEventListener('input',refreshTrains);refreshTrains();
+        selection.append(trainSearch.wrapper,trainCount,trainList,btn('Clear train selection',()=>{for(const x of trainInputs)x.input.checked=false;refreshTrains();invalidate();}));
+        const channel=selectField('Send notice to',[{value:'',label:'Choose Discord channel'},...(data.channels||[]).map(x=>({value:x.id,label:'# '+x.name}))],data.channelId||'');
+        const ping=selectField('Mention preferences',[{value:'none',label:'No ping'},{value:'roles',label:'Ping selected roles'}],'none');
+        const roleSearch=field('Search Discord roles','','text'),roleList=el('div'),roleBox=el('div'),roleInputs=[],pingText=el('p','No role ping','sr-note');
+        roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;max-height:240px;overflow:auto';
+        function refreshRoles(){
+          roleBox.hidden=ping.input.value!=='roles';
+          const q=roleSearch.input.value.trim().toLowerCase();
+          for(const x of roleInputs)x.wrapper.hidden=!x.name.toLowerCase().includes(q);
+          const selected=roleInputs.filter(x=>x.input.checked);
+          pingText.textContent=ping.input.value==='roles'&&selected.length?'Ping: '+selected.map(x=>'@'+x.name).join(', '):'No role ping';
+        }
+        for(const role of data.roles||[]){
+          const x=field(role.name,false,'checkbox');roleInputs.push({id:role.id,name:role.name,input:x.input,wrapper:x.wrapper});
+          x.input.addEventListener('change',()=>{if(roleInputs.filter(x=>x.input.checked).length>10)x.input.checked=false;refreshRoles();invalidate();});
+          roleList.append(x.wrapper);
+        }
+        roleSearch.input.addEventListener('input',refreshRoles);
+        roleBox.append(roleSearch.wrapper,roleList);
+        ping.input.addEventListener('change',()=>{refreshRoles();invalidate();});
+        channel.input.addEventListener('change',invalidate);refreshRoles();
+        const preview=btn('Preview booking notice',async()=>{
+          const trainIds=trainInputs.filter(x=>x.input.checked).map(x=>x.id);
+          const roleIds=ping.input.value==='roles'?roleInputs.filter(x=>x.input.checked).map(x=>x.id):[];
+          if(!trainIds.length||!channel.input.value)throw Error('Choose at least one train and a Discord channel.');
+          if(ping.input.value==='roles'&&!roleIds.length)throw Error('Select roles or choose No ping.');
+          const pseq=++previewSequence;preview.disabled=true;previewArea.replaceChildren(el('p','Preparing notice…','sr-note'));
+          try{
+            const result=await api('/api/admin/train-booking-notice/preview','POST',{date:chosenDate,trainIds,channelId:channel.input.value,roleIds});
+            if(seq!==sequence||pseq!==previewSequence||request!==version)return;
+            const card=el('div',undefined,'sr-card'),message=el('p',result.embed.description);
+            message.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';
+            card.style.borderLeft='4px solid #dc2626';
+            card.append(el('h3','Discord message preview'),el('p','# '+result.channelName+' • '+(result.roleNames.length?result.roleNames.map(x=>'@'+x).join(', '):'No ping'),'sr-note'),el('strong',result.embed.title),message,el('p',result.embed.footer.text,'sr-note'));
+            const status=el('p','','sr-note');
+            const send=btn('Send booking notice',async()=>{
+              if(!confirm('Send this reviewed notice to #'+result.channelName+'?'))return;
+              send.disabled=true;
+              try{
+                const delivered=await api('/api/admin/train-booking-notice/send','POST',{token:result.token,reviewed:true});
+                status.textContent='Delivery: '+delivered.status+(delivered.messageId?' • Message ID '+delivered.messageId:'');
+                status.className=delivered.status==='sent'?'sr-good':'sr-error';
+              }catch(e){status.textContent=e.message;status.className='sr-error';}
+            },'primary');
+            previewArea.replaceChildren(card,send,status);
+          }catch(e){if(seq===sequence&&pseq===previewSequence&&request===version)previewArea.replaceChildren(el('p',e.message,'sr-error'));}
+          finally{preview.disabled=false;}
+        },'primary');
+        selection.append(channel.wrapper,ping.wrapper,roleBox,pingText,preview);
+      }catch(e){if(seq===sequence&&request===version)selection.replaceChildren(el('p',e.message,'sr-error'),btn('Retry',load));}
+    }
+    date.input.addEventListener('change',load);await load();
   }
 
   async function rescheduleNotice(target,historyId,request){
