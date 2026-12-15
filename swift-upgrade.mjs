@@ -30,10 +30,12 @@ const TYPES = {
 };
 const SERVICE_TYPES = {
   EOG:{name:'End-on Generation Power Car',prefix:'EOG',variants:[['LHB Power Car',0,'service']],nonPassenger:true},
-  SCBP:{name:'LHB Parcel Coach',prefix:'SCBP',variants:[['LHB Parcel Van',0,'service']],nonPassenger:true}
+  HCPV:{name:'High Capacity Parcel Van',prefix:'HCPV',variants:[['LHB HCPV',0,'service']],nonPassenger:true}
 };
+// SCBP was the old label in v36. Preserve the saved vehicle counts and positions.
+const normalizeFormationId=id=>typeof id==='string'?id.replace(/^SCBP(?=\d+$)/,'HCPV'):id;
 function formationCoaches(passengerPlan,serviceCoaches={},order=[]){
-  const groups=[{code:'EOG',count:Number(serviceCoaches.EOG)||0},...passengerPlan,{code:'SCBP',count:Number(serviceCoaches.SCBP)||0}];
+  const groups=[{code:'EOG',count:Number(serviceCoaches.EOG)||0},...passengerPlan,{code:'HCPV',count:Number(serviceCoaches.HCPV??serviceCoaches.SCBP)||0}];
   const coaches=groups.flatMap(group=>{
     const type=TYPES[group.code]||SERVICE_TYPES[group.code];
     return Array.from({length:group.count},(_,i)=>({
@@ -42,7 +44,7 @@ function formationCoaches(passengerPlan,serviceCoaches={},order=[]){
   });
   const byId=new Map(coaches.map(c=>[c.id,c]));
   const result=[];
-  for(const id of Array.isArray(order)?order:[])if(byId.has(id)){result.push(byId.get(id));byId.delete(id);}
+  for(const id of (Array.isArray(order)?order:[]).map(normalizeFormationId))if(byId.has(id)){result.push(byId.get(id));byId.delete(id);}
   return [...result,...byId.values()];
 }
 const clean = x => String(x ?? '—').replace(/[@`]/g,'').slice(0,160);
@@ -2224,7 +2226,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         journeyDate:date,active:t.active,departureAt:leg.departureAt,stationStatus:leg.stationStatus,chartPrepared:leg.chartPrepared
       }))});
     }
-    if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:{...TYPES,...SERVICE_TYPES}});
+    if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:{'3A':TYPES['3A'],...SERVICE_TYPES,...TYPES}});
     if(p==='/api/public/coach-positions'&&req.method==='GET'){
       const date=String(url.searchParams.get('date')||istToday());
       if(!validDay(date))fail(400,'Choose a valid journey date.');
@@ -3440,12 +3442,13 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const coachPlan=validatePlan(data.coachPlan);
       const serviceCoaches={};
       for(const code of Object.keys(SERVICE_TYPES)){
-        const count=data.serviceCoaches?.[code]??old?.serviceCoaches?.[code]??0;
+        const count=data.serviceCoaches?.[code]??(code==='HCPV'?data.serviceCoaches?.SCBP:undefined)??old?.serviceCoaches?.[code]??(code==='HCPV'?old?.serviceCoaches?.SCBP:undefined)??0;
         if(!integer(count,0,30))fail(400,'Invalid non-passenger coach count.');
         serviceCoaches[code]=Number(count);
       }
       if(coachPlan.reduce((n,c)=>n+c.count,0)+Object.values(serviceCoaches).reduce((a,b)=>a+b,0)>100)fail(400,'Maximum 100 coaches per train.');
-      const coachOrder=data.coachOrder??old?.coachOrder??[];
+      const rawOrder=data.coachOrder??old?.coachOrder??[];
+      const coachOrder=Array.isArray(rawOrder)?rawOrder.map(normalizeFormationId):rawOrder;
       const actualIds=formationCoaches(coachPlan,serviceCoaches).map(c=>c.id);
       if(!Array.isArray(coachOrder)||coachOrder.length>100||new Set(coachOrder).size!==coachOrder.length||(data.coachOrder!==undefined&&coachOrder.some(id=>!actualIds.includes(id))))fail(400,'Invalid coach order.');
       const pushPull=incoming.pushPull??old?.pushPull??false;
