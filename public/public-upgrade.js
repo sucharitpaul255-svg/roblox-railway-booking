@@ -4945,6 +4945,27 @@
       }
       if(!['Confirmed','Rejected'].includes(ticket?.status)){
         $('download')?.remove();
+      }else if($('download')){
+        const dlBtn=$('download');
+        dlBtn.type='button';
+        dlBtn.onclick=async()=>{
+          if(dlBtn.disabled)return;
+          const prevLabel=dlBtn.textContent;
+          dlBtn.disabled=true;
+          dlBtn.textContent='Downloading PDF…';
+          $('modalContent')?.querySelectorAll('.sr-pdf-error').forEach(n=>n.remove());
+          try{
+            await window.download(ticket);
+          }catch(err){
+            console.error('Swift Rail PDF download:',err);
+            const errBox=el('p','PDF Download Failed: '+(err?.message||'Please try again.'),'sr-pdf-error');
+            errBox.style.cssText='margin:10px 0 0;padding:10px 12px;border-radius:9px;background:var(--sr-ui-error-bg);color:var(--sr-ui-error);font-weight:650;font-size:13px;';
+            $('modalContent')?.querySelector('.ticket-actions')?.after(errBox);
+          }finally{
+            dlBtn.disabled=false;
+            dlBtn.textContent=prevLabel;
+          }
+        };
       }
       if(ticket?.status==='Rejected'){
         const reason=String(ticket.reason||'').trim()||'Reason not recorded';
@@ -5009,13 +5030,15 @@
       if(!['Confirmed','Rejected'].includes(ticket?.status))throw Error('PDF is available only for confirmed or rejected bookings.');
       const response=await fetch(`/api/bookings/${encodeURIComponent(ticket.pnr)}/pdf`,{credentials:'same-origin',cache:'no-store'});
       if(!response.ok){
-        let message='Could not download this ticket PDF.';
+        let message='Could not download this ticket PDF (HTTP '+response.status+').';
         try{message=(await response.json()).error||message;}catch{}
         throw Error(message);
       }
       if(!(response.headers.get('Content-Type')||'').toLowerCase().includes('application/pdf'))throw Error('Server did not return a PDF.');
-      const url=URL.createObjectURL(await response.blob());
-      const a=el('a');a.href=url;
+      const blob=await response.blob();
+      if(!blob||blob.size<100)throw Error('Generated PDF was empty. Please retry.');
+      const url=URL.createObjectURL(blob);
+      const a=el('a');a.href=url;a.rel='noopener';
       a.download=`Swift-Rail-${ticket.pnr}${ticket.status==='Rejected'?'-Rejected':''}.pdf`;
       document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
     };
