@@ -615,7 +615,7 @@
     { id: 'fleet', label: 'Fleet & Network', items: [['trains', 'Trains'], ['stations', 'Stations']] },
     { id: 'bookings-hub', label: 'Bookings & Queue', items: [['bookings', 'All Bookings'], ['pending', 'Pending'], ['queue', 'RAC / WL'], ['auto-confirm', 'Auto Confirm']] },
     { id: 'controls', label: 'Controls & Charts', items: [['booking-status', 'OPEN / CLOSED'], ['regret-switchboard', 'REGRET'], ['automation', 'Chart Automation']] },
-    { id: 'schedule', label: 'Timetable & Alerts', items: [['timetable', 'Timetable Import'], ['publish-schedule', 'Publish Schedule'], ['halt-time', 'Edit Halt Time'], ['train-booking-notice', 'Booking Notice']] },
+    { id: 'schedule', label: 'Timetable & Alerts', items: [['timetable', 'Timetable Import'], ['cycle-import', 'Cycle Import'], ['publish-schedule', 'Publish Schedule'], ['halt-time', 'Edit Halt Time'], ['train-booking-notice', 'Booking Notice']] },
     { id: 'site', label: 'Site & Content', items: [['destinations', 'Destinations'], ['faqs', 'FAQs'], ['meals', 'Meals'], ['settings', 'Settings']] },
     { id: 'audit', label: 'Audit Log', items: [['audit', 'Audit Log']] }
   ];
@@ -677,6 +677,7 @@
         case 'booking-status': return await bookingStatus(request);
         case 'automation': return await chartAutomation(request);
         case 'timetable': return await timetableImport(request);
+        case 'cycle-import': return await cycleImport(request);
         case 'publish-schedule': return await publishTrainSchedule(request);
         case 'train-booking-notice': return await trainBookingNotice(request);
         case 'halt-time': return await haltTimeEditor(request);
@@ -699,7 +700,8 @@
       btn('All Bookings / Exports', () => changeTab('bookings')),
       btn('Booking Status', () => changeTab('booking-status')),
       btn('Chart Automation', () => changeTab('automation')),
-      btn('Import Timetable', () => changeTab('timetable'))
+      btn('Import Timetable', () => changeTab('timetable')),
+      btn('Cycle Import', () => changeTab('cycle-import'), 'primary')
     ));
     out.append(btn('Export Catalog Backup', () => {
       const u = URL.createObjectURL(new Blob([JSON.stringify(catalog,null,2)],{type:'application/json'}));
@@ -2968,6 +2970,357 @@
     source.append(mode.wrapper,form,detect);
     reviewPanel.append(el('h3','Review & publish'),el('p','Choose a source above to generate the full message and images.','sr-note'));
     await loadSources();
+  }
+
+  async function cycleImport(request){
+    const out=page('Cycle Timetable Import');
+    out.append(el('p','Upload your UP (WLTN → MLD) and DOWN (MLD → WLTN) cycle timetable PDFs once. They stay saved permanently. Pick any single date or date range, choose a cycle number, optionally exclude any trains from that cycle, and publish in one click.','sr-note'));
+
+    // --- Section 1: Saved UP & DOWN Cycle PDFs ---
+    const libraryCard=el('div',undefined,'sr-card');
+    libraryCard.append(el('h3','1. Saved Cycle PDFs (Upload Once, Reuse Anytime)'));
+    const statusGrid=el('div',undefined,'sr-grid');
+    const uploadControls=el('div',undefined,'sr-card');
+    const slotPicker=selectField('Direction Slot',[
+      {value:'AUTO',label:'Auto-detect UP (WLTN → MLD) or DOWN (MLD → WLTN)'},
+      {value:'UP',label:'Force save as UP (WLTN → MLD)'},
+      {value:'DOWN',label:'Force save as DOWN (MLD → WLTN)'}
+    ],'AUTO');
+    const pdfInput=field('Select UP and/or DOWN Cycle PDF (you can pick both together)','','file');
+    pdfInput.input.accept='.pdf,application/pdf';
+    pdfInput.input.multiple=true;
+    const uploadMsg=el('p','','sr-note');
+    const uploadBtn=btn('Upload & Save Cycle PDF(s)',async()=>{
+      const files=[...(pdfInput.input.files||[])];
+      if(!files.length)throw Error('Choose at least one cycle PDF (e.g. WALTAN-MLD.pdf or MLD-WALTAN.pdf).');
+      uploadBtn.disabled=true;
+      uploadMsg.className='sr-note';
+      uploadMsg.textContent='Reading and saving '+files.length+' PDF file(s)…';
+      try{
+        const savedLabels=[];
+        for(const f of files){
+          if(f.size>3*1024*1024)throw Error(f.name+' exceeds the 3 MB limit.');
+          const bytes=new Uint8Array(await f.arrayBuffer());
+          let bin='';
+          for(let i=0;i<bytes.length;i+=16384)bin+=String.fromCharCode(...bytes.subarray(i,i+16384));
+          const res=await api('/api/admin/cycle-timetable/upload','POST',{
+            direction:files.length>1?'AUTO':slotPicker.input.value,
+            name:f.name,data:btoa(bin)
+          });
+          savedLabels.push(res.direction+' ('+res.fromCode+'→'+res.toCode+': '+res.cycles+' cycles, '+res.totalRows+' runs)');
+        }
+        pdfInput.input.value='';
+        uploadMsg.className='sr-good';
+        uploadMsg.textContent='Saved permanently: '+savedLabels.join(' • ');
+        await loadState();
+      }catch(e){
+        uploadMsg.className='sr-error';
+        uploadMsg.textContent=e.message||'Could not read cycle PDF.';
+      }finally{uploadBtn.disabled=false;}
+    },'primary');
+    uploadControls.append(grid(slotPicker.wrapper,pdfInput.wrapper),row(uploadBtn),uploadMsg);
+    libraryCard.append(statusGrid,uploadControls);
+
+    // --- Section 2: Cycle Run Controls (Single Day / Range + Direction + Cycle) ---
+    const runCard=el('div',undefined,'sr-card');
+    runCard.append(el('h3','2. Select Date(s), Direction & Cycle Number'));
+    const today=()=>new Date(Date.now()+19800000).toISOString().slice(0,10);
+    const dateMode=selectField('Date Mode',[
+      {value:'single',label:'Single Day'},
+      {value:'range',label:'Date to Date (Range)'}
+    ],'single');
+    const startDate=field('Journey Date / Start Date (IST)',today(),'date');
+    const endDate=field('End Date (IST)',today(),'date');
+    startDate.input.min=today();endDate.input.min=today();
+    const dirMode=selectField('Directions to Publish',[
+      {value:'BOTH',label:'Both UP & DOWN'},
+      {value:'UP',label:'UP Only (WLTN → MLD)'},
+      {value:'DOWN',label:'DOWN Only (MLD → WLTN)'}
+    ],'BOTH');
+    const cycleSelect=selectField('Cycle Number',[{value:'1',label:'Upload a cycle PDF first'}],'1');
+    const splitCycle=field('Use a different cycle number for DOWN side',false,'checkbox');
+    const downCycleSelect=selectField('DOWN Side Cycle Number',[{value:'1',label:'Cycle 1'}],'1');
+    const preserveBookings=field('Update existing train times — keep all booked tickets',false,'checkbox');
+    const keepOther=field('Keep other direction’s trains already published on these dates',false,'checkbox');
+
+    const previewArea=el('div');
+    let stateData=null,currentPreview=null;
+    const excludedKeys=new Set();
+    const manualOverrides={};
+    let excludeOpen=false;
+
+    function syncControlVisibility(){
+      endDate.wrapper.style.display=dateMode.input.value==='range'?'':'none';
+      const isBoth=dirMode.input.value==='BOTH';
+      splitCycle.wrapper.style.display=isBoth?'':'none';
+      downCycleSelect.wrapper.style.display=(isBoth&&splitCycle.input.checked)?'':'none';
+      keepOther.wrapper.style.display=isBoth?'none':'';
+      if(!isBoth)keepOther.input.checked=true;
+      else keepOther.input.checked=false;
+    }
+    dateMode.input.addEventListener('change',syncControlVisibility);
+    dirMode.input.addEventListener('change',()=>{syncControlVisibility();fillCycleOptions();});
+    splitCycle.input.addEventListener('change',syncControlVisibility);
+    startDate.input.addEventListener('change',()=>{
+      endDate.input.min=startDate.input.value;
+      if(endDate.input.value<startDate.input.value)endDate.input.value=startDate.input.value;
+    });
+
+    function selectedDirs(){
+      return dirMode.input.value==='BOTH'?['UP','DOWN']:[dirMode.input.value];
+    }
+    function fillCycleOptions(){
+      if(!stateData)return;
+      const up=stateData.sources.UP,dn=stateData.sources.DOWN;
+      const dirs=selectedDirs();
+      let nums=[];
+      if(dirs.length===2&&up&&dn)nums=up.cycleNumbers.filter(n=>dn.cycleNumbers.includes(n));
+      else if(dirs.includes('UP')&&up)nums=up.cycleNumbers;
+      else if(dirs.includes('DOWN')&&dn)nums=dn.cycleNumbers;
+      else nums=up?.cycleNumbers||dn?.cycleNumbers||[];
+      const prevVal=cycleSelect.input.value;
+      cycleSelect.input.replaceChildren();
+      if(!nums.length){
+        const opt=el('option','Upload required cycle PDF(s) above');opt.value='';cycleSelect.input.append(opt);
+      }else{
+        for(const n of nums){
+          const uMeta=up?.cycleMeta?.find(x=>x.cycle===n);
+          const dMeta=dn?.cycleMeta?.find(x=>x.cycle===n);
+          const parts=[];
+          if(dirs.includes('UP')&&uMeta)parts.push('UP '+uMeta.firstDeparture+' ('+uMeta.trains+' trains)');
+          if(dirs.includes('DOWN')&&dMeta)parts.push('DOWN '+dMeta.firstDeparture+' ('+dMeta.trains+' trains)');
+          const opt=el('option','Cycle '+n+(parts.length?' · '+parts.join(' | '):''));
+          opt.value=String(n);
+          cycleSelect.input.append(opt);
+        }
+        cycleSelect.input.value=nums.map(String).includes(prevVal)?prevVal:String(nums[0]);
+      }
+      downCycleSelect.input.replaceChildren();
+      const dNums=dn?.cycleNumbers||nums;
+      for(const n of dNums){
+        const dMeta=dn?.cycleMeta?.find(x=>x.cycle===n);
+        const opt=el('option','Cycle '+n+(dMeta?' · DOWN '+dMeta.firstDeparture:''));
+        opt.value=String(n);downCycleSelect.input.append(opt);
+      }
+      if(dNums.length)downCycleSelect.input.value=String(dNums[0]);
+    }
+
+    const loadPreviewBtn=btn('Detect Cycle Trains & Preview',()=>runPreview(true),'primary');
+    runCard.append(
+      grid(dateMode.wrapper,startDate.wrapper,endDate.wrapper),
+      grid(dirMode.wrapper,cycleSelect.wrapper,downCycleSelect.wrapper),
+      splitCycle.wrapper,
+      preserveBookings.wrapper,
+      keepOther.wrapper,
+      row(loadPreviewBtn)
+    );
+    out.append(libraryCard,runCard,previewArea);
+
+    function renderPreview(){
+      if(!currentPreview){previewArea.replaceChildren();return;}
+      const data=currentPreview,allItems=data.items||[];
+      const included=allItems.filter(x=>!excludedKeys.has(x.key));
+      const excludedCount=allItems.length-included.length;
+      const blockedIncluded=included.filter(x=>x.blocked);
+      const wrap=el('div',undefined,'sr-card');
+      wrap.append(el('h3','3. Review Cycle Trains & Exclude Trains'));
+      const summaryLine=el('p',
+        'Dates: '+data.startDate+(data.endDate!==data.startDate?' → '+data.endDate+' ('+data.daysCount+' days)':' (1 day)')+
+        ' • '+included.length+' of '+allItems.length+' trains will be published'+
+        (excludedCount?' • '+excludedCount+' excluded from cycle':''),
+        blockedIncluded.length?'sr-error':'sr-good'
+      );
+      wrap.append(summaryLine);
+
+      // Dedicated "Exclude Trains from Cycle" panel & quick actions
+      const excludeBtn=btn((excludeOpen?'Hide':'Exclude Trains from Cycle')+' ('+excludedCount+' excluded)',()=>{
+        excludeOpen=!excludeOpen;renderPreview();
+      },excludedCount?'danger':'');
+      const quickRow=row(
+        excludeBtn,
+        btn('Include All Trains',()=>{excludedKeys.clear();renderPreview();}),
+        btn('Exclude First 2 (UP)',()=>{
+          const upRows=allItems.filter(x=>x.direction==='UP').slice(0,2);
+          for(const r of upRows)excludedKeys.add(r.key);
+          excludeOpen=true;renderPreview();
+        }),
+        btn('Exclude First 2 (DOWN)',()=>{
+          const dnRows=allItems.filter(x=>x.direction==='DOWN').slice(0,2);
+          for(const r of dnRows)excludedKeys.add(r.key);
+          excludeOpen=true;renderPreview();
+        })
+      );
+      wrap.append(quickRow);
+
+      if(excludeOpen){
+        const exPanel=el('div',undefined,'sr-card');
+        exPanel.style.cssText='border:1px dashed var(--sr-ui-focus);padding:13px;';
+        exPanel.append(
+          el('strong','Exclude Trains from Cycle'),
+          el('p','Check any train below that you DO NOT want to run or show for booking on the selected date(s). Excluded trains will be skipped when publishing.','sr-note')
+        );
+        const exGrid=el('div');
+        exGrid.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px;margin-top:10px;';
+        for(const item of allItems){
+          const isEx=excludedKeys.has(item.key);
+          const lbl=el('label');
+          lbl.style.cssText='display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:10px;border:1px solid '+(isEx?'#c62828':'var(--sr-ui-line)')+';background:'+(isEx?'var(--sr-ui-error-bg)':'var(--sr-ui-control)')+';cursor:pointer;';
+          const cb=el('input');cb.type='checkbox';cb.checked=isEx;
+          cb.style.cssText='width:17px;height:17px;flex:0 0 17px;margin:0;accent-color:#c62828;';
+          cb.addEventListener('change',()=>{
+            if(cb.checked)excludedKeys.add(item.key);else excludedKeys.delete(item.key);
+            renderPreview();
+          });
+          const txt=el('span',item.direction+' #'+item.orderIndex+' · '+item.departure+' · '+(item.trainId?item.trainId+' ':'')+item.pdfTrainName+(isEx?' (EXCLUDED)':''));
+          txt.style.cssText='font-size:12.5px;font-weight:650;line-height:1.35;';
+          lbl.append(cb,txt);exGrid.append(lbl);
+        }
+        exPanel.append(exGrid);wrap.append(exPanel);
+      }
+
+      // Detailed per-direction train cards with inline catalog mapping override & include/exclude toggle
+      const catalogTrains=stateData?.trains||[];
+      for(const dir of data.directions){
+        const rows=allItems.filter(x=>x.direction===dir);
+        if(!rows.length)continue;
+        wrap.append(el('h3',dir+' Side · Cycle '+(dir==='UP'?data.upCycle:data.downCycle)+' ('+rows.filter(x=>!excludedKeys.has(x.key)).length+'/'+rows.length+' included)'));
+        for(const item of rows){
+          const isEx=excludedKeys.has(item.key);
+          const card=el('div',undefined,'sr-card');
+          card.style.opacity=isEx?'0.55':'1';
+          if(isEx)card.style.borderColor='#c62828';
+          const top=el('div');
+          top.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;';
+          const head=el('strong','#'+item.orderIndex+' · '+item.pdfTrainName+(item.runType?' ('+item.runType+')':'')+(isEx?' — EXCLUDED':''));
+          const toggle=btn(isEx?'+ Re-include':'✕ Exclude from Cycle',()=>{
+            if(isEx)excludedKeys.delete(item.key);else excludedKeys.add(item.key);
+            renderPreview();
+          },isEx?'':'danger');
+          top.append(head,toggle);
+          const stopSummary=item.stops?.length
+            ? item.stops.map(s=>s.station+' '+s.arrival+'–'+s.departure+' ('+s.haltMinutes+'m)').join(' | ')
+            : 'Non-stop (Skip intermediate stations)';
+          card.append(
+            top,
+            el('p',item.from+' '+item.departure+' → '+item.to+' '+item.arrival+' ('+item.minutes+' min)'+(item.originDay?' · +1 day':'')+' • Stops: '+stopSummary,'sr-note')
+          );
+          // Train catalog mapping dropdown (pre-selected automatically; admin can override if needed)
+          const mapPicker=selectField('Matched Catalog Train',[{value:'',label:'— Select catalog train —'},...catalogTrains.map(t=>({value:t.id,label:t.id+' · '+t.name+' ('+t.from+' → '+t.to+')'}))],item.trainId||'');
+          mapPicker.input.disabled=isEx;
+          mapPicker.input.addEventListener('change',()=>{
+            manualOverrides[item.key]=mapPicker.input.value;
+            void runPreview(false);
+          });
+          card.append(mapPicker.wrapper);
+          if(!isEx&&item.blocked)card.append(el('p','Action needed: '+item.blocked,'sr-error'));
+          if(!isEx&&item.correction&&(item.correction.bookings||item.correction.efts)){
+            card.append(el('p',item.correction.bookings+' active bookings & '+item.correction.efts+' EFTs will receive updated timings.','sr-note'));
+          }
+          wrap.append(card);
+        }
+      }
+
+      const publishBtn=btn('Publish Cycle Timetable ('+included.length+' trains)',async()=>{
+        if(!included.length)throw Error('All trains are excluded. Include at least one train.');
+        if(blockedIncluded.length)throw Error('Resolve '+blockedIncluded.length+' blocked/unmatched train(s) or exclude them before publishing.');
+        const rangeText=data.startDate+(data.endDate!==data.startDate?' to '+data.endDate:'');
+        const msg='Publish '+included.length+' trains ('+excludedCount+' excluded) for '+rangeText+'?\n\nPassengers on these date(s) will see ONLY the included cycle trains with these exact timings. Existing bookings and coach layouts stay safe.';
+        if(!confirm(msg))return;
+        publishBtn.disabled=true;
+        try{
+          const r=await api('/api/admin/cycle-timetable/apply','POST',{
+            directions:data.directions,
+            upCycle:data.upCycle,
+            downCycle:data.downCycle,
+            mode:dateMode.input.value,
+            startDate:data.startDate,
+            endDate:data.endDate,
+            excludedKeys:[...excludedKeys],
+            overrides:manualOverrides,
+            preserveBookings:preserveBookings.input.checked,
+            keepOtherDirection:keepOther.input.checked,
+            ...(preserveBookings.input.checked?{confirmCorrection:'UPDATE BOOKED TRAIN TIMES'}:{})
+          });
+          await refreshCatalog();
+          if(request!==version)return;
+          previewArea.replaceChildren(
+            el('p','Published '+r.label+' for '+r.startDate+(r.endDate!==r.startDate?' → '+r.endDate:'')+' • '+r.publishedTrains+' trains active ('+r.excludedTrains+' excluded) • '+r.services+' dated services saved!','sr-good'),
+            row(
+              btn('Publish Another Cycle',()=>{currentPreview=null;excludedKeys.clear();previewArea.replaceChildren();},'primary'),
+              btn('Publish Schedule to Discord',()=>changeTab('publish-schedule')),
+              btn('Check Train Visibility',()=>changeTab('trains'))
+            )
+          );
+        }catch(e){showMessage(wrap,e.message||'Failed to publish cycle timetable.');}
+        finally{if(publishBtn.isConnected)publishBtn.disabled=false;}
+      },'primary');
+      publishBtn.disabled=!included.length||blockedIncluded.length>0;
+      wrap.append(row(publishBtn));
+      previewArea.replaceChildren(wrap);
+    }
+
+    async function runPreview(resetExclusions=false){
+      const dirs=selectedDirs();
+      const upCyc=Number(cycleSelect.input.value);
+      const dnCyc=(dirMode.input.value==='BOTH'&&splitCycle.input.checked)?Number(downCycleSelect.input.value):upCyc;
+      if(!upCyc)throw Error('Upload the cycle PDF(s) first and select a cycle number.');
+      if(dateMode.input.value==='range'&&endDate.input.value<startDate.input.value)throw Error('End date must be on or after start date.');
+      if(resetExclusions)excludedKeys.clear();
+      loadPreviewBtn.disabled=true;
+      previewArea.replaceChildren(el('p','Matching cycle trains and checking dates…','sr-note'));
+      try{
+        currentPreview=await api('/api/admin/cycle-timetable/preview','POST',{
+          directions:dirs,
+          upCycle:upCyc,
+          downCycle:dnCyc,
+          mode:dateMode.input.value,
+          startDate:startDate.input.value,
+          endDate:dateMode.input.value==='range'?endDate.input.value:startDate.input.value,
+          preserveBookings:preserveBookings.input.checked,
+          overrides:manualOverrides
+        });
+        if(request!==version)return;
+        renderPreview();
+      }catch(e){
+        previewArea.replaceChildren(el('p',e.message||'Could not preview cycle.','sr-error'));
+      }finally{loadPreviewBtn.disabled=false;}
+    }
+
+    async function loadState(){
+      statusGrid.replaceChildren(el('p','Loading saved cycle PDFs…','sr-note'));
+      const data=await api('/api/admin/cycle-timetable/state');
+      if(request!==version)return;
+      stateData=data;
+      statusGrid.replaceChildren();
+      for(const [dir,title] of [['UP','UP Side (WLTN → MLD)'],['DOWN','DOWN Side (MLD → WLTN)']]){
+        const src=data.sources[dir];
+        const card=el('div',undefined,'sr-card');
+        card.append(el('strong',title));
+        if(src){
+          card.append(
+            el('p',src.name+' • '+src.fromCode+' → '+src.toCode,'sr-good'),
+            el('p',src.cycleNumbers.length+' cycles ('+src.cycleNumbers[0]+'–'+src.cycleNumbers.at(-1)+') • '+src.totalRows+' runs • Saved '+formatIST(src.uploadedAt),'sr-note'),
+            row(btn('Remove '+dir+' PDF',async()=>{
+              if(!confirm('Remove saved '+dir+' cycle PDF ('+src.name+')? Already published schedules will remain intact.'))return;
+              await api('/api/admin/cycle-timetable/source','DELETE',{direction:dir});
+              currentPreview=null;previewArea.replaceChildren();
+              await loadState();
+            },'danger'))
+          );
+        }else{
+          card.append(el('p','Not uploaded yet. Upload the '+dir+' cycle PDF below.','sr-note'));
+        }
+        statusGrid.append(card);
+      }
+      if(!data.sources.UP&&data.sources.DOWN)dirMode.input.value='DOWN';
+      else if(data.sources.UP&&!data.sources.DOWN)dirMode.input.value='UP';
+      else if(data.sources.UP&&data.sources.DOWN)dirMode.input.value='BOTH';
+      syncControlVisibility();
+      fillCycleOptions();
+    }
+
+    syncControlVisibility();
+    await loadState();
   }
 
   async function timetableImport(request){
