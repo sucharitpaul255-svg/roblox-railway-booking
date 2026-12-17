@@ -3976,25 +3976,42 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(typeof pushPull!=='boolean')fail(400,'Invalid push-pull flag.');
       const incomingStops=Array.isArray(data.stops)?data.stops:[];
       if(incomingStops.length>60)fail(400,'Maximum 60 intermediate stops per train.');
-      const endTime=duration(incoming.departure,data.arrival);
-      const selectedStationNames=new Set([stationKey(incoming.from),stationKey(incoming.to)]);
-      const preparedStops=[];let previousDeparture=0;
-      for(const item of incomingStops){
-        const station=stationFor(item.code||item.station);
-        if(!station)fail(400,'Choose an intermediate stop from saved stations.');
-        const stationName=stationKey(station.name);
-        if(selectedStationNames.has(stationName))fail(400,`Duplicate route station: ${station.name}`);
-        selectedStationNames.add(stationName);
-        const rawArrival=timeMinutes(item.arrival),rawDeparture=timeMinutes(item.departure);
-        const originMinutes=timeMinutes(incoming.departure);
-        if(!Number.isFinite(rawArrival)||!Number.isFinite(rawDeparture))fail(400,'Enter a valid arrival and departure time for every stop.');
-        const arrivalOffset=(rawArrival-originMinutes+1440)%1440;
-        const departureOffset=(rawDeparture-originMinutes+1440)%1440;
-        if(arrivalOffset<=previousDeparture||departureOffset<arrivalOffset||departureOffset>=endTime)
-          fail(400,`Invalid stop timing at ${station.name}; check the route order and arrival/departure times.`);
-        preparedStops.push({code:station.code,arrival:item.arrival,departure:item.departure,arrivalOffset,departureOffset});
-        previousDeparture=departureOffset;
-      }
+      // Timings are optional when registering a train (real times come from Timetable / Cycle Import)
+      const baseDeparture=clock(incoming.departure)?String(incoming.departure):(old?.departure&&clock(old.departure)?old.departure:'09:00');
+      const minNeeded=Math.max(120,(incomingStops.length+2)*5);
+      const baseArrival=clock(data.arrival)&&data.arrival!==baseDeparture
+        ? String(data.arrival)
+        : (old&&!data.arrival&&Number(old.minutes)>0?timeAt(baseDeparture,Number(old.minutes)):timeAt(baseDeparture,Math.min(1380,minNeeded)));
+      const endTime=duration(baseDeparture,baseArrival);
+      const buildStopsFor=(stopList,fromName,toName,depTime,totalMin)=>{
+        const usedNames=new Set([stationKey(fromName),stationKey(toName)]);
+        const out=[];let prevDep=0;
+        const originMinutes=timeMinutes(depTime);
+        const step=Math.max(2,Math.floor(totalMin/(stopList.length+1)));
+        stopList.forEach((item,idx)=>{
+          const station=stationFor(item.code||item.station);
+          if(!station)fail(400,'Choose an intermediate stop from saved stations.');
+          const sName=stationKey(station.name);
+          if(usedNames.has(sName))fail(400,`Duplicate route station: ${station.name}`);
+          usedNames.add(sName);
+          let arrivalOffset,departureOffset,arrStr,depStr;
+          if(clock(item.arrival)&&clock(item.departure)){
+            arrivalOffset=(timeMinutes(item.arrival)-originMinutes+1440)%1440;
+            departureOffset=(timeMinutes(item.departure)-originMinutes+1440)%1440;
+            arrStr=item.arrival;depStr=item.departure;
+          }else{
+            arrivalOffset=Math.min(totalMin-2,Math.max(prevDep+1,(idx+1)*step));
+            departureOffset=Math.min(totalMin-1,arrivalOffset+1);
+            arrStr=timeAt(depTime,arrivalOffset);depStr=timeAt(depTime,departureOffset);
+          }
+          if(arrivalOffset<=prevDep||departureOffset<arrivalOffset||departureOffset>=totalMin)
+            fail(400,`Invalid stop timing at ${station.name}; check the route order and arrival/departure times.`);
+          out.push({code:station.code,arrival:arrStr,departure:depStr,arrivalOffset,departureOffset});
+          prevDep=departureOffset;
+        });
+        return out;
+      };
+      const preparedStops=buildStopsFor(incomingStops,incoming.from,incoming.to,baseDeparture,endTime);
       const allowedCore=coachPlan.filter(x=>CORE.has(x.code)).map(x=>x.code);
       // Core domain validation only knows the original seven classes. Keep that
       // schema valid and store extended class types in our separate coach plan.
@@ -4013,9 +4030,27 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!origin||!destination)fail(400,'Choose departure and arrival stations from saved stations.');
       if(origin.code===destination.code)fail(400,'Departure and arrival must be different stations.');
       if(typeof incoming.active!=='boolean')fail(400,'Choose whether this service is active.');
+      const finalOrder=formationCoaches(coachPlan,serviceCoaches,coachOrder).map(c=>c.id);
       const merged={...old,...incoming,id:trainNumber,name:trainName,from:origin.name,to:destination.name,
-        minutes:duration(incoming.departure,data.arrival),classes:legacyClasses,capacity:Number(old?.capacity||72),pushPull,serviceCoaches,coachOrder:formationCoaches(coachPlan,serviceCoaches,coachOrder).map(c=>c.id)};
-      const next={...current,trains:orig?current.trains.map(x=>x.id===orig?merged:x):[...current.trains,merged]};
+        departure:baseDeparture,minutes:endTime,classes:legacyClasses,capacity:Number(old?.capacity||72),pushPull,serviceCoaches,coachOrder:finalOrder};
+      // Optional atomic return-pair train (UP <-> DOWN) when creating a new train
+      let returnMerged=null,preparedReturnStops=[];
+      if(!orig&&data.returnPair&&typeof data.returnPair==='object'){
+        const retId=String(data.returnPair.id||'').trim();
+        const retName=String(data.returnPair.name||'').trim();
+        if(!/^[A-Za-z0-9-]{2,20}$/.test(retId))fail(400,'Return train number must contain 2–20 letters, digits or hyphens.');
+        if(retId===trainNumber)fail(400,'Return train number must be different from the primary train number.');
+        if(current.trains.some(t=>t.id===retId))fail(409,`Return train number ${retId} already exists in Trains.`);
+        if(retName.length<2||retName.length>100||/[<>\x00-\x1F]/.test(retName))fail(400,'Enter a valid return train name (2–100 characters).');
+        const reversedStopInputs=[...incomingStops].reverse().map(st=>({code:st.code||st.station}));
+        preparedReturnStops=buildStopsFor(reversedStopInputs,destination.name,origin.name,baseDeparture,endTime);
+        returnMerged={id:retId,name:retName,from:destination.name,to:origin.name,
+          departure:baseDeparture,minutes:endTime,classes:legacyClasses,capacity:72,active:incoming.active,pushPull,serviceCoaches,coachOrder:finalOrder};
+      }
+      const nextTrains=orig
+        ? current.trains.map(x=>x.id===orig?merged:x)
+        : (returnMerged?[...current.trains,merged,returnMerged]:[...current.trains,merged]);
+      const next={...current,trains:nextTrains};
       // Preserve existing destinations and all other catalog sections verbatim.
       // Station/coach/route constraints are independently enforced above.
       const checked=next;
@@ -4072,14 +4107,20 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         const saved=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?')
           .run(JSON.stringify(checked),current.revision);
         if(saved.changes!==1)fail(409,'Catalog changed while saving. Reopen Train Editor and try again.');
-        db.prepare('INSERT INTO swift_train_limits(train_id,max_bookings) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET max_bookings=excluded.max_bookings').run(merged.id,cap);
-        db.prepare('INSERT INTO swift_train_schedules(train_id,journey_date) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET journey_date=excluded.journey_date').run(merged.id,selectedDate);
-        db.prepare('INSERT INTO swift_train_coach_plans(train_id,plan_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET plan_json=excluded.plan_json').run(merged.id,JSON.stringify(coachPlan));
-        db.prepare('INSERT INTO swift_train_stops(train_id,stops_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET stops_json=excluded.stops_json').run(merged.id,JSON.stringify(preparedStops));
+        const writeMeta=(tid,stopsList)=>{
+          db.prepare('INSERT INTO swift_train_limits(train_id,max_bookings) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET max_bookings=excluded.max_bookings').run(tid,cap);
+          db.prepare('INSERT INTO swift_train_schedules(train_id,journey_date) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET journey_date=excluded.journey_date').run(tid,selectedDate);
+          db.prepare('INSERT INTO swift_train_coach_plans(train_id,plan_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET plan_json=excluded.plan_json').run(tid,JSON.stringify(coachPlan));
+          db.prepare('INSERT INTO swift_train_stops(train_id,stops_json) VALUES(?,?) ON CONFLICT(train_id) DO UPDATE SET stops_json=excluded.stops_json').run(tid,JSON.stringify(stopsList));
+        };
+        writeMeta(merged.id,preparedStops);
+        if(returnMerged)writeMeta(returnMerged.id,preparedReturnStops);
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
-      audit(s,`Train ${merged.id} saved: ${cap} bookings; ${coachPlan.reduce((n,x)=>n+x.count,0)} coaches`);
-      return send(res,200,{ok:true,train:merged,catalog:getCatalog(),coachPlan,maxBookings:cap,journeyDate:selectedDate});
+      audit(s,returnMerged
+        ? `Train pair ${merged.id} & ${returnMerged.id} saved: ${cap} bookings; ${coachPlan.reduce((n,x)=>n+x.count,0)} coaches`
+        : `Train ${merged.id} saved: ${cap} bookings; ${coachPlan.reduce((n,x)=>n+x.count,0)} coaches`);
+      return send(res,200,{ok:true,train:merged,returnTrain:returnMerged,catalog:getCatalog(),coachPlan,maxBookings:cap,journeyDate:selectedDate});
     }
     // Intercept customer cancellation before the legacy router so freeing a
     // berth/queue slot also advances RAC and Waiting List requests.
