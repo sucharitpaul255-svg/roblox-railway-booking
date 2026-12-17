@@ -1175,8 +1175,87 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }
     }finally{scheduleAnnouncing=false;}
   }
+  const autoDeleteConfig=()=>{
+    const clampHours=v=>{const n=Number(v);return Number.isInteger(n)&&n>=1&&n<=720?n:24;};
+    return {
+      bookingsEnabled:setting('auto_delete_bookings_enabled')==='1',
+      bookingsHours:clampHours(setting('auto_delete_bookings_hours')||24),
+      eftEnabled:setting('auto_delete_eft_enabled')==='1',
+      eftHours:clampHours(setting('auto_delete_eft_hours')||24),
+      lastRunAt:setting('auto_delete_last_run')||null,
+      lastDeletedBookings:Number(setting('auto_delete_last_deleted_bookings')||0),
+      lastDeletedEft:Number(setting('auto_delete_last_deleted_eft')||0)
+    };
+  };
+  function autoDeleteDueCounts(cfg=autoDeleteConfig(),now=Date.now()){
+    const bCutoff=now-cfg.bookingsHours*3600000;
+    const eCutoff=now-cfg.eftHours*3600000;
+    let dueBookings=0,dueEft=0;
+    for(const row of db.prepare('SELECT body FROM bookings').all()){
+      try{
+        const b=JSON.parse(row.body);
+        const ts=Date.parse(b.createdAt||'');
+        if(Number.isFinite(ts)&&ts<=bCutoff)dueBookings++;
+      }catch{}
+    }
+    for(const row of db.prepare('SELECT created_at FROM swift_onboard_eft_v1').all()){
+      const ts=Date.parse(row.created_at||'');
+      if(Number.isFinite(ts)&&ts<=eCutoff)dueEft++;
+    }
+    return {dueBookings,dueEft};
+  }
+  let lastAutoDeleteCheck=0;
+  function runAutoDeleteCleanup(force=false,actor={user:{id:'SYSTEM'}}){
+    const now=Date.now();
+    if(!force&&now-lastAutoDeleteCheck<60000)return null;
+    lastAutoDeleteCheck=now;
+    const cfg=autoDeleteConfig();
+    if(!cfg.bookingsEnabled&&!cfg.eftEnabled)return {deletedBookings:0,deletedEft:0,ran:false};
+    const bCutoff=now-cfg.bookingsHours*3600000;
+    const eCutoff=now-cfg.eftHours*3600000;
+    let deletedBookings=0,deletedEft=0;
+    const affectedGroups=new Map();
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      if(cfg.bookingsEnabled){
+        const delBooking=db.prepare('DELETE FROM bookings WHERE pnr=?');
+        for(const row of db.prepare('SELECT pnr,train_id,date,body FROM bookings').all()){
+          try{
+            const b=JSON.parse(row.body);
+            const ts=Date.parse(b.createdAt||'');
+            if(Number.isFinite(ts)&&ts<=bCutoff){
+              deletedBookings+=delBooking.run(row.pnr).changes;
+              affectedGroups.set(row.train_id+'|'+row.date,{trainId:row.train_id,date:row.date});
+            }
+          }catch{}
+        }
+        for(const g of affectedGroups.values())renumberQueues(train(g.trainId,g.date),g.date);
+      }
+      if(cfg.eftEnabled){
+        const delEft=db.prepare('DELETE FROM swift_onboard_eft_v1 WHERE serial=?');
+        for(const row of db.prepare('SELECT serial,created_at FROM swift_onboard_eft_v1').all()){
+          const ts=Date.parse(row.created_at||'');
+          if(Number.isFinite(ts)&&ts<=eCutoff){
+            deletedEft+=delEft.run(row.serial).changes;
+          }
+        }
+      }
+      const stamp=new Date(now).toISOString();
+      if(deletedBookings>0||deletedEft>0||force){
+        setSetting('auto_delete_last_run',stamp);
+        setSetting('auto_delete_last_deleted_bookings',String(deletedBookings));
+        setSetting('auto_delete_last_deleted_eft',String(deletedEft));
+      }
+      if(deletedBookings>0||deletedEft>0){
+        audit(actor,'AUTO-DELETE CLEANUP: '+deletedBookings+' old bookings (>'+cfg.bookingsHours+'h), '+deletedEft+' old EFTs (>'+cfg.eftHours+'h)');
+      }
+      db.exec('COMMIT');
+    }catch(error){db.exec('ROLLBACK');throw error;}
+    return {deletedBookings,deletedEft,ran:true};
+  }
   function automationTick(){
     try{runJourneyCharts();}catch(error){console.warn('Swift Rail journey automation:',String(error.name||'Error'));}
+    try{runAutoDeleteCleanup(false);}catch(error){console.warn('Swift Rail auto-delete cleanup:',String(error.name||'Error'));}
     void tickBookingWindow().catch(error=>console.warn('Swift Rail booking window:',String(error.name||'Error')));
   }
   function routeAvailability(t,date,from,to){
@@ -3063,49 +3142,57 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     const cycleCoreKey=v=>cycleCoreName(v).replace(/\s+/g,'');
     const cycleShortKey=v=>cycleCoreName(v).replace(/\b(express|exp|sf|superfast|special|spl|train)\b/g,' ').replace(/\s+/g,'');
 
+    const cycleDirectionMatches=(t,fromStation,toStation)=>{
+      if(!t||!fromStation||!toStation)return false;
+      const tf=stationFor(t.from),tt=stationFor(t.to);
+      return !!tf&&!!tt&&tf.code===fromStation.code&&tt.code===toStation.code;
+    };
     function matchCycleTrain(pdfTrainName,direction,fromStation,toStation,catalogTrains,savedMap){
       const nameKey=cycleNorm(pdfTrainName);
+      // 1. Saved verified admin mapping (always trusted first if train still exists)
       const savedId=savedMap.get(direction+'|'+nameKey);
       if(savedId){
         const found=catalogTrains.find(t=>String(t.id)===String(savedId));
-        if(found)return {trainId:String(found.id),trainName:found.name,matchedBy:'saved'};
+        if(found)return {trainId:String(found.id),trainName:found.name,matchedBy:'saved',directionMatch:cycleDirectionMatches(found,fromStation,toStation)};
       }
-      const sameDir=catalogTrains.filter(t=>{
-        if(!fromStation||!toStation)return true;
-        const tf=stationFor(t.from),tt=stationFor(t.to);
-        return tf&&tt&&tf.code===fromStation.code&&tt.code===toStation.code;
-      });
-      const pool=sameDir.length?sameDir:catalogTrains;
+      // 2. Strict direction lock: NEVER auto-match a train from the opposite direction!
+      const pool=catalogTrains.filter(t=>cycleDirectionMatches(t,fromStation,toStation));
+      if(!pool.length)return null;
       const targetCore=cycleCoreKey(pdfTrainName);
       const targetShort=cycleShortKey(pdfTrainName);
-      const targetTokens=cycleCoreName(pdfTrainName).split(' ').filter(x=>x.length>=2&&x!=='express');
-      // 1. Exact core match
-      const exact=pool.filter(t=>cycleCoreKey(t.name)===targetCore||(targetShort&&cycleShortKey(t.name)===targetShort));
-      if(exact.length===1)return {trainId:String(exact[0].id),trainName:exact[0].name,matchedBy:'exact'};
-      // 2. Direct substring match
-      const sub=pool.filter(t=>{
-        const ck=cycleCoreKey(t.name);
-        return ck.includes(targetCore)||targetCore.includes(ck)||(targetShort.length>=4&&(ck.includes(targetShort)||cycleShortKey(t.name)===targetShort));
-      });
-      if(sub.length===1)return {trainId:String(sub[0].id),trainName:sub[0].name,matchedBy:'name'};
-      // 3. Token overlap + fuzzy edit distance (catches minor spelling differences like Maharami/Maharani)
-      let best=null,bestScore=-1,tie=false;
-      for(const t of pool){
-        const ck=cycleCoreKey(t.name),sk=cycleShortKey(t.name);
-        const tokens=cycleCoreName(t.name).split(' ').filter(x=>x.length>=2&&x!=='express');
-        let hits=0;
-        for(const tok of targetTokens){
-          if(tokens.some(ct=>ct===tok||cycleLevenshtein(ct,tok)<=1))hits++;
-        }
-        const ratio=targetTokens.length?hits/targetTokens.length:0;
-        const dist=Math.min(cycleLevenshtein(ck,targetCore),targetShort&&sk?cycleLevenshtein(sk,targetShort):99);
-        const score=ratio*100-(dist*8);
-        if(ratio>=0.75||dist<=2){
-          if(score>bestScore+1){best=t;bestScore=score;tie=false;}
-          else if(Math.abs(score-bestScore)<=1)tie=true;
-        }
+      const stopWords=new Set(['express','exp','special','spl','train']);
+      const getTokens=v=>cycleCoreName(v).split(' ').filter(x=>x.length>=2&&!stopWords.has(x));
+      const targetTokens=getTokens(pdfTrainName);
+      // 3. Exact normalized core match (unique only)
+      const exact=pool.filter(t=>cycleCoreKey(t.name)===targetCore||(targetShort.length>=3&&cycleShortKey(t.name)===targetShort));
+      if(exact.length===1)return {trainId:String(exact[0].id),trainName:exact[0].name,matchedBy:'exact',directionMatch:true};
+      // 4. Exact token-set match (every distinctive PDF word must match — keeps CR Rajdhani vs Tejas Rajdhani strictly separate)
+      if(targetTokens.length){
+        const tokExact=pool.filter(t=>{
+          const ct=getTokens(t.name);
+          return ct.length>=targetTokens.length&&targetTokens.every(tok=>ct.includes(tok));
+        });
+        if(tokExact.length===1)return {trainId:String(tokExact[0].id),trainName:tokExact[0].name,matchedBy:'exact',directionMatch:true};
+        // If multiple trains contain targetTokens, prefer the one with exact same token count
+        const tokTight=tokExact.filter(t=>getTokens(t.name).length===targetTokens.length);
+        if(tokTight.length===1)return {trainId:String(tokTight[0].id),trainName:tokTight[0].name,matchedBy:'exact',directionMatch:true};
       }
-      if(best&&!tie)return {trainId:String(best.id),trainName:best.name,matchedBy:'fuzzy'};
+      // 5. Controlled single-character typo tolerance (e.g. Maharami <-> Maharani) ONLY on words >= 6 chars & unique match
+      if(targetTokens.length){
+        const fuzzy=pool.filter(t=>{
+          const ct=getTokens(t.name);
+          if(ct.length!==targetTokens.length)return false;
+          let typos=0;
+          for(const tok of targetTokens){
+            if(ct.includes(tok))continue;
+            const near=ct.find(w=>w.length>=6&&tok.length>=6&&cycleLevenshtein(w,tok)===1);
+            if(near)typos++;else return false;
+          }
+          return typos===1;
+        });
+        if(fuzzy.length===1)return {trainId:String(fuzzy[0].id),trainName:fuzzy[0].name,matchedBy:'fuzzy',directionMatch:true};
+      }
+      // Uncertain or ambiguous -> refuse to guess! Admin picks exact train once and locks it.
       return null;
     }
 
@@ -3236,7 +3323,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           let match=null;
           if(overrideId){
             const found=current.trains.find(t=>String(t.id)===overrideId);
-            if(found)match={trainId:String(found.id),trainName:found.name,matchedBy:'manual'};
+            if(found)match={trainId:String(found.id),trainName:found.name,matchedBy:'manual',directionMatch:cycleDirectionMatches(found,fromSt,toSt)};
           }else{
             match=matchCycleTrain(r.trainName,dir,fromSt,toSt,current.trains,savedMap);
           }
@@ -3261,7 +3348,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           items.push({
             key,direction:dir,cycle:cycNum,orderIndex:idx+1,
             pdfTrainName:r.trainName,runType:r.runType||'',
-            trainId:match?.trainId||'',trainName:match?.trainName||'',matchedBy:match?.matchedBy||'',
+            trainId:match?.trainId||'',trainName:match?.trainName||'',matchedBy:match?.matchedBy||'',directionMatch:match?match.directionMatch!==false:true,
             from:fromSt.name,to:toSt.name,departure:r.departure,arrival:r.arrival,
             minutes:r.minutes,originDay:r.originDay||0,stops:resolvedStops,
             blocked,correction,candidate
@@ -3358,10 +3445,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
           if(seenTrainIds.has(item.trainId))fail(400,'Train '+item.trainId+' is selected twice in the same cycle. Check your train mappings.');
           seenTrainIds.add(item.trainId);
         }
-        // Remember manual overrides for future cycle imports
+        // Permanently lock verified train mappings for future cycle imports
         const saveMap=db.prepare('INSERT INTO swift_cycle_train_map_v1(direction,pdf_name_key,train_id) VALUES(?,?,?) ON CONFLICT(direction,pdf_name_key) DO UPDATE SET train_id=excluded.train_id');
         for(const item of included){
-          if(overrides[item.key])saveMap.run(item.direction,cycleNorm(item.pdfTrainName),item.trainId);
+          saveMap.run(item.direction,cycleNorm(item.pdfTrainName),item.trainId);
         }
         const historyId=crypto.randomBytes(16).toString('hex');
         const snapshots=included.map(item=>({...calendarSnapshot(item.candidate),serviceDate:addDays(startDate,item.originDay||0),serviceEndDate:addDays(endDate,item.originDay||0)}));
@@ -3395,6 +3482,56 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
 
+
+    if(p==='/api/admin/cycle-timetable/save-mapping'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const dir=String(input.direction||'').toUpperCase();
+      const pdfTrainName=String(input.pdfTrainName||'').trim();
+      const trainId=String(input.trainId||'').trim();
+      if((dir!=='UP'&&dir!=='DOWN')||!pdfTrainName)fail(400,'Direction and PDF train name are required.');
+      const key=cycleNorm(pdfTrainName);
+      if(!trainId){
+        db.prepare('DELETE FROM swift_cycle_train_map_v1 WHERE direction=? AND pdf_name_key=?').run(dir,key);
+        return send(res,200,{ok:true,cleared:true});
+      }
+      const found=getCatalog().trains.find(t=>String(t.id)===trainId);
+      if(!found)fail(404,'Selected catalog train does not exist.');
+      db.prepare('INSERT INTO swift_cycle_train_map_v1(direction,pdf_name_key,train_id) VALUES(?,?,?) ON CONFLICT(direction,pdf_name_key) DO UPDATE SET train_id=excluded.train_id').run(dir,key,trainId);
+      audit(admin,'Locked cycle train mapping ('+dir+'): "'+pdfTrainName+'" → '+trainId+' ('+found.name+')');
+      return send(res,200,{ok:true,direction:dir,pdfTrainName,trainId,trainName:found.name});
+    }
+    if(p==='/api/admin/auto-delete-settings'&&(req.method==='GET'||req.method==='PUT')){
+      const admin=await auth(req,true);
+      if(req.method==='GET'){
+        const cfg=autoDeleteConfig(),due=autoDeleteDueCounts(cfg);
+        return send(res,200,{ok:true,...cfg,...due});
+      }
+      csrf(req,admin);
+      const input=await body(req);
+      if(typeof input.bookingsEnabled!=='boolean'||typeof input.eftEnabled!=='boolean')fail(400,'Toggle states must be boolean.');
+      const bHours=Number(input.bookingsHours),eHours=Number(input.eftHours);
+      if(!Number.isInteger(bHours)||bHours<1||bHours>720||!Number.isInteger(eHours)||eHours<1||eHours>720)fail(400,'Auto-delete duration must be between 1 and 720 hours.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        setSetting('auto_delete_bookings_enabled',input.bookingsEnabled?'1':'0');
+        setSetting('auto_delete_bookings_hours',String(bHours));
+        setSetting('auto_delete_eft_enabled',input.eftEnabled?'1':'0');
+        setSetting('auto_delete_eft_hours',String(eHours));
+        audit(admin,'Updated Auto-Delete settings: Bookings='+(input.bookingsEnabled?'ON ('+bHours+'h)':'OFF')+', EFT='+(input.eftEnabled?'ON ('+eHours+'h)':'OFF'));
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      let cleanup=null;
+      if(input.runNow===true)cleanup=runAutoDeleteCleanup(true,admin);
+      const cfg=autoDeleteConfig(),due=autoDeleteDueCounts(cfg);
+      return send(res,200,{ok:true,...cfg,...due,cleanup});
+    }
+    if(p==='/api/admin/auto-delete-run'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const cleanup=runAutoDeleteCleanup(true,admin);
+      const cfg=autoDeleteConfig(),due=autoDeleteDueCounts(cfg);
+      return send(res,200,{ok:true,...cfg,...due,cleanup});
+    }
 
     if(p==='/api/admin/timetable/publish-sources'&&req.method==='GET'){
       await auth(req,true);
