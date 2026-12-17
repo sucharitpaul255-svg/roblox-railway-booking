@@ -35,15 +35,23 @@ const SERVICE_TYPES = {
 // SCBP was the old label in v36. Preserve the saved vehicle counts and positions.
 const normalizeFormationId=id=>typeof id==='string'?id.replace(/^SCBP(?=\d+$)/,'HCPV'):id;
 function formationCoaches(passengerPlan,serviceCoaches={},order=[]){
-  const groups=[{code:'EOG',count:Number(serviceCoaches.EOG)||0},...passengerPlan,{code:'HCPV',count:Number(serviceCoaches.HCPV??serviceCoaches.SCBP)||0}];
-  const coaches=groups.flatMap(group=>{
-    const type=TYPES[group.code]||SERVICE_TYPES[group.code];
-    const design=type.variants?.[Number(group.variant)||0]?.[0]||type.variants?.[0]?.[0]||'';
-    const rakeType=/\bICF\b|Older/i.test(design)?'ICF':(group.code==='GR3A'||group.code==='GRCC')?'GARIB':'LHB';
-    return Array.from({length:group.count},(_,i)=>({
-      id:type.prefix+(i+1),code:group.code,name:type.name,passenger:!type.nonPassenger,design,rakeType
+  const eogCount=Number(serviceCoaches.EOG)||0;
+  const hcpvCount=Number(serviceCoaches.HCPV??serviceCoaches.SCBP)||0;
+  const makeCoaches=(code,count,variantIdx=0,startNum=1)=>{
+    const type=TYPES[code]||SERVICE_TYPES[code];
+    const design=type.variants?.[Number(variantIdx)||0]?.[0]||type.variants?.[0]?.[0]||'';
+    const rakeType=/\bICF\b|Older/i.test(design)?'ICF':(code==='GR3A'||code==='GRCC')?'GARIB':'LHB';
+    return Array.from({length:count},(_,i)=>({
+      id:type.prefix+(startNum+i),code,name:type.name,passenger:!type.nonPassenger,design,rakeType
     }));
-  });
+  };
+  // Place EOG power cars end-to-end (EOG1 right behind leading engine, EOG2+ at rear end)
+  const coaches=[
+    ...makeCoaches('EOG',Math.min(1,eogCount),0,1),
+    ...passengerPlan.flatMap(g=>makeCoaches(g.code,g.count,g.variant,1)),
+    ...makeCoaches('HCPV',hcpvCount,0,1),
+    ...makeCoaches('EOG',Math.max(0,eogCount-1),0,2)
+  ];
   const byId=new Map(coaches.map(c=>[c.id,c]));
   const result=[];
   for(const id of (Array.isArray(order)?order:[]).map(normalizeFormationId))if(byId.has(id)){result.push(byId.get(id));byId.delete(id);}
