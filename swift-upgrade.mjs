@@ -38,8 +38,10 @@ function formationCoaches(passengerPlan,serviceCoaches={},order=[]){
   const groups=[{code:'EOG',count:Number(serviceCoaches.EOG)||0},...passengerPlan,{code:'HCPV',count:Number(serviceCoaches.HCPV??serviceCoaches.SCBP)||0}];
   const coaches=groups.flatMap(group=>{
     const type=TYPES[group.code]||SERVICE_TYPES[group.code];
+    const design=type.variants?.[Number(group.variant)||0]?.[0]||type.variants?.[0]?.[0]||'';
+    const rakeType=/\bICF\b|Older/i.test(design)?'ICF':(group.code==='GR3A'||group.code==='GRCC')?'GARIB':'LHB';
     return Array.from({length:group.count},(_,i)=>({
-      id:type.prefix+(i+1),code:group.code,name:type.name,passenger:!type.nonPassenger
+      id:type.prefix+(i+1),code:group.code,name:type.name,passenger:!type.nonPassenger,design,rakeType
     }));
   });
   const byId=new Map(coaches.map(c=>[c.id,c]));
@@ -164,6 +166,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_stages_v1(id TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,name TEXT NOT NULL,journey_date TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_publication_sources_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,name TEXT NOT NULL,start_date TEXT NOT NULL,end_date TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_timetable_discord_v1(history_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', message_id TEXT, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS swift_cycle_timetables_v1(direction TEXT PRIMARY KEY,name TEXT NOT NULL,from_code TEXT NOT NULL,to_code TEXT NOT NULL,uploaded_at TEXT NOT NULL,body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS swift_cycle_train_map_v1(direction TEXT NOT NULL,pdf_name_key TEXT NOT NULL,train_id TEXT NOT NULL,PRIMARY KEY(direction,pdf_name_key));
     CREATE TABLE IF NOT EXISTS swift_train_booking_notice_v1(token TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT);
     CREATE TABLE IF NOT EXISTS swift_reschedule_notice_v1(history_id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,roles TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT,updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
@@ -3006,6 +3010,388 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
 
         audit(admin,'Imported timetable • '+choices.length+' trains updated • '+choices.map(c=>c.trainId).join(', ').slice(0,240));
         db.exec('COMMIT');return send(res,200,{ok:true,updated:choices.length,historyId,revision:getCatalog().revision});
+      }catch(error){db.exec('ROLLBACK');throw error;}
+    }
+
+
+
+    // =========================================================================
+    // CYCLE-WISE TIMETABLE IMPORT (Saved UP & DOWN PDFs + Exclude Trains)
+    // Existing Timetable Import, bookings, coach plans and TT Tablet untouched.
+    // =========================================================================
+    const cycleNorm=v=>String(v??'').toLowerCase().replace(/[^a-z0-9]/g,'');
+    const cycleStationResolve=code=>{
+      const aliases=[
+        ['wal','wlt','wltn','waltan','walton'],
+        ['mil','mld','milindagar','milindnagar'],
+        ['sul','sulivar','suliver'],
+        ['lub','lubypass','ludhianabypass','ludhianabyp','ludhiyana']
+      ];
+      const key=cycleNorm(code);
+      if(!key)return null;
+      const list=getCatalog().stations||[];
+      const exact=list.find(st=>{
+        const keys=[st.code,st.name,st.fullName].filter(Boolean).map(cycleNorm);
+        for(const g of aliases)if(g.some(x=>keys.includes(x)))keys.push(...g);
+        return keys.includes(key);
+      });
+      if(exact)return exact;
+      const loose=list.filter(st=>{
+        const sc=cycleNorm(st.code);
+        return sc.length>=3&&key.length>=3&&(sc.startsWith(key)||key.startsWith(sc));
+      });
+      return loose.length===1?loose[0]:null;
+    };
+    const cycleLevenshtein=(a,b)=>{
+      if(a===b)return 0;
+      const m=a.length,n=b.length;
+      if(!m)return n;if(!n)return m;
+      let prev=Array.from({length:n+1},(_,i)=>i);
+      for(let i=1;i<=m;i++){
+        const cur=[i];
+        for(let j=1;j<=n;j++){
+          const cost=a[i-1]===b[j-1]?0:1;
+          cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+cost);
+        }
+        prev=cur;
+      }
+      return prev[n];
+    };
+    const cycleCoreName=v=>String(v||'').toLowerCase()
+      .replace(/\b(waltan|walton|milindagar|milindnagar|wltn|mld|terminus|junction|jn|up|dn|down)\b/g,' ')
+      .replace(/[^a-z0-9\s]/g,' ').replace(/\s+/g,' ').trim();
+    const cycleCoreKey=v=>cycleCoreName(v).replace(/\s+/g,'');
+    const cycleShortKey=v=>cycleCoreName(v).replace(/\b(express|exp|sf|superfast|special|spl|train)\b/g,' ').replace(/\s+/g,'');
+
+    function matchCycleTrain(pdfTrainName,direction,fromStation,toStation,catalogTrains,savedMap){
+      const nameKey=cycleNorm(pdfTrainName);
+      const savedId=savedMap.get(direction+'|'+nameKey);
+      if(savedId){
+        const found=catalogTrains.find(t=>String(t.id)===String(savedId));
+        if(found)return {trainId:String(found.id),trainName:found.name,matchedBy:'saved'};
+      }
+      const sameDir=catalogTrains.filter(t=>{
+        if(!fromStation||!toStation)return true;
+        const tf=stationFor(t.from),tt=stationFor(t.to);
+        return tf&&tt&&tf.code===fromStation.code&&tt.code===toStation.code;
+      });
+      const pool=sameDir.length?sameDir:catalogTrains;
+      const targetCore=cycleCoreKey(pdfTrainName);
+      const targetShort=cycleShortKey(pdfTrainName);
+      const targetTokens=cycleCoreName(pdfTrainName).split(' ').filter(x=>x.length>=2&&x!=='express');
+      // 1. Exact core match
+      const exact=pool.filter(t=>cycleCoreKey(t.name)===targetCore||(targetShort&&cycleShortKey(t.name)===targetShort));
+      if(exact.length===1)return {trainId:String(exact[0].id),trainName:exact[0].name,matchedBy:'exact'};
+      // 2. Direct substring match
+      const sub=pool.filter(t=>{
+        const ck=cycleCoreKey(t.name);
+        return ck.includes(targetCore)||targetCore.includes(ck)||(targetShort.length>=4&&(ck.includes(targetShort)||cycleShortKey(t.name)===targetShort));
+      });
+      if(sub.length===1)return {trainId:String(sub[0].id),trainName:sub[0].name,matchedBy:'name'};
+      // 3. Token overlap + fuzzy edit distance (catches minor spelling differences like Maharami/Maharani)
+      let best=null,bestScore=-1,tie=false;
+      for(const t of pool){
+        const ck=cycleCoreKey(t.name),sk=cycleShortKey(t.name);
+        const tokens=cycleCoreName(t.name).split(' ').filter(x=>x.length>=2&&x!=='express');
+        let hits=0;
+        for(const tok of targetTokens){
+          if(tokens.some(ct=>ct===tok||cycleLevenshtein(ct,tok)<=1))hits++;
+        }
+        const ratio=targetTokens.length?hits/targetTokens.length:0;
+        const dist=Math.min(cycleLevenshtein(ck,targetCore),targetShort&&sk?cycleLevenshtein(sk,targetShort):99);
+        const score=ratio*100-(dist*8);
+        if(ratio>=0.75||dist<=2){
+          if(score>bestScore+1){best=t;bestScore=score;tie=false;}
+          else if(Math.abs(score-bestScore)<=1)tie=true;
+        }
+      }
+      if(best&&!tie)return {trainId:String(best.id),trainName:best.name,matchedBy:'fuzzy'};
+      return null;
+    }
+
+    async function extractCyclePdf(bytes,requestedDir='AUTO'){
+      if(!Buffer.from(bytes).subarray(0,5).equals(Buffer.from('%PDF-')))fail(400,'Upload a real text-based PDF file.');
+      const [fsP,osP,pathP,cpP,utilP]=await Promise.all([import('node:fs/promises'),import('node:os'),import('node:path'),import('node:child_process'),import('node:util')]);
+      const run=utilP.promisify(cpP.execFile);
+      const dir=await fsP.mkdtemp(pathP.join(osP.tmpdir(),'swift-cycle-pdf-'));
+      let layout='';
+      try{
+        const file=pathP.join(dir,'cycle.pdf');
+        await fsP.writeFile(file,bytes,{mode:0o600});
+        const {stdout:meta}=await run('pdfinfo',[file],{timeout:6000,maxBuffer:128*1024});
+        const pages=Number(meta.match(/^Pages:\s+(\d+)/m)?.[1]);
+        if(!pages||pages>30)fail(400,'Cycle PDF must contain 1–30 pages.');
+        const {stdout}=await run('pdftotext',['-layout','-enc','UTF-8',file,'-'],{timeout:12000,maxBuffer:3*1024*1024});
+        layout=stdout||'';
+      }finally{await fsP.rm(dir,{recursive:true,force:true});}
+      if(!layout.trim())fail(400,'This PDF has no readable text. Export a text-based cycle timetable PDF.');
+      const lines=layout.split(/\r?\n/);
+      let fromCode='',toCode='',interCodes=[];
+      for(const ln of lines.slice(0,30)){
+        const mDir=ln.match(/\b([A-Z]{2,8})\s*(?:→|->|to)\s*([A-Z]{2,8})\b/);
+        if(mDir&&!fromCode){fromCode=mDir[1].toUpperCase();toCode=mDir[2].toUpperCase();}
+        if(/\bCycle\b/i.test(ln)&&/\bdep\b/i.test(ln)&&/\barr\b/i.test(ln)){
+          const depM=ln.match(/\b([A-Z]{2,8})\s+dep\b/i);
+          const arrMs=[...ln.matchAll(/\b([A-Z]{2,8})\s+arr\b/gi)].map(x=>x[1].toUpperCase());
+          if(depM&&arrMs.length){
+            fromCode=depM[1].toUpperCase();
+            toCode=arrMs[arrMs.length-1];
+            interCodes=arrMs.slice(0,-1);
+          }
+          break;
+        }
+      }
+      if(!fromCode||!toCode)fail(400,'Could not detect origin/destination station codes (e.g. WLTN → MLD) in this PDF.');
+      let direction=String(requestedDir||'AUTO').toUpperCase();
+      if(direction==='AUTO'){
+        const fc=cycleNorm(fromCode),tc=cycleNorm(toCode);
+        if(['wltn','wlt','wal','waltan','walton'].includes(fc))direction='UP';
+        else if(['mld','mil','milindagar'].includes(fc)||['wltn','wlt','wal','waltan','walton'].includes(tc))direction='DOWN';
+        else direction='UP';
+      }
+      if(direction!=='UP'&&direction!=='DOWN')fail(400,'Direction must be UP or DOWN.');
+      const interRe=interCodes.map(()=>'\\s+(Skip|\\d{2}:\\d{2})\\s+(?:[–—-]|(\\d+)\\s*min)').join('');
+      const rowRe=new RegExp('^\\s*(\\d+)\\s+(.+?)\\s+(?:(First run|Return run)\\s+)?(\\d{2}:\\d{2})'+interRe+'\\s+(\\d{2}:\\d{2})(?:\\s+(Next day))?\\s*$','i');
+      const cycles={};
+      let totalRows=0;
+      for(const ln of lines){
+        const m=ln.match(rowRe);
+        if(!m)continue;
+        const cyc=Number(m[1]);
+        const trainName=m[2].replace(/\s+/g,' ').trim();
+        const runType=String(m[3]||'').trim();
+        const dep=m[4],depMin=timeMinutes(dep);
+        if(!Number.isFinite(depMin))continue;
+        const stops=[];
+        let gi=5;
+        for(const sc of interCodes){
+          const stArr=m[gi],stHalt=m[gi+1];gi+=2;
+          if(stArr&&!/^skip$/i.test(stArr)){
+            const arrMin=timeMinutes(stArr);
+            const haltMinutes=stHalt?Number(stHalt):0;
+            const arrivalOffset=(arrMin-depMin+1440)%1440;
+            const departureOffset=arrivalOffset+haltMinutes;
+            stops.push({code:sc,arrival:stArr,departure:timeAt(dep,departureOffset),arrivalOffset,departureOffset,haltMinutes});
+          }
+        }
+        const arr=m[gi],arrMin=timeMinutes(arr);
+        if(!Number.isFinite(arrMin))continue;
+        let minutes=(arrMin-depMin+1440)%1440;
+        if(minutes<=0)minutes=1440;
+        if(!cycles[cyc])cycles[cyc]=[];
+        cycles[cyc].push({cycle:cyc,trainName,runType,departure:dep,arrival:arr,minutes,stops,originDay:0});
+        totalRows++;
+      }
+      const cycleNumbers=Object.keys(cycles).map(Number).filter(n=>Number.isInteger(n)&&cycles[n].length).sort((a,b)=>a-b);
+      if(!cycleNumbers.length||!totalRows)fail(400,'No valid cycle timetable rows were detected in this PDF.');
+      for(const cyc of cycleNumbers){
+        const rows=cycles[cyc];
+        const firstDep=timeMinutes(rows[0].departure);
+        for(const r of rows){
+          const dmin=timeMinutes(r.departure);
+          r.originDay=(firstDep>=720&&dmin<firstDep-360)?1:0;
+        }
+      }
+      return {direction,fromCode,toCode,interCodes,cycleNumbers,cycles,totalRows};
+    }
+
+    function loadCycleSources(){
+      const rows=db.prepare('SELECT direction,name,from_code,to_code,uploaded_at,body FROM swift_cycle_timetables_v1').all();
+      const map={};
+      for(const r of rows){
+        const parsed=JSON.parse(r.body);
+        map[r.direction]={direction:r.direction,name:r.name,fromCode:r.from_code,toCode:r.to_code,uploadedAt:r.uploaded_at,...parsed};
+      }
+      return map;
+    }
+    function loadCycleTrainMap(){
+      const rows=db.prepare('SELECT direction,pdf_name_key,train_id FROM swift_cycle_train_map_v1').all();
+      return new Map(rows.map(r=>[r.direction+'|'+r.pdf_name_key,r.train_id]));
+    }
+    function buildCyclePlan({sources,directions,upCycle,downCycle,startDate,endDate,preserveBookings,overrides={}}){
+      const current=getCatalog(),savedMap=loadCycleTrainMap();
+      const days=calendarRange(startDate,endDate);
+      const items=[];
+      const requestedDirs=directions.filter(d=>d==='UP'||d==='DOWN');
+      if(!requestedDirs.length)fail(400,'Select UP, DOWN or both directions.');
+      for(const dir of requestedDirs){
+        const src=sources[dir];
+        if(!src)fail(400,(dir==='UP'?'UP (WLTN → MLD)':'DOWN (MLD → WLTN)')+' cycle PDF is not uploaded yet.');
+        const cycNum=Number(dir==='UP'?upCycle:downCycle);
+        const rows=src.cycles[String(cycNum)]||src.cycles[cycNum];
+        if(!Array.isArray(rows)||!rows.length)fail(400,'Cycle '+cycNum+' was not found in the saved '+dir+' PDF.');
+        const fromSt=cycleStationResolve(src.fromCode),toSt=cycleStationResolve(src.toCode);
+        if(!fromSt||!toSt)fail(400,'Station code '+src.fromCode+' or '+src.toCode+' does not match a saved station in Stations.');
+        for(let idx=0;idx<rows.length;idx++){
+          const r=rows[idx];
+          const key=dir+':'+cycNum+':'+idx+':'+cycleNorm(r.trainName);
+          const resolvedStops=[];
+          let missingStop='';
+          for(const st of r.stops){
+            const catSt=cycleStationResolve(st.code);
+            if(!catSt){missingStop=st.code;break;}
+            resolvedStops.push({code:catSt.code,station:catSt.name,arrival:st.arrival,departure:st.departure,arrivalOffset:st.arrivalOffset,departureOffset:st.departureOffset,haltMinutes:st.haltMinutes});
+          }
+          const overrideId=overrides[key]?String(overrides[key]).trim():'';
+          let match=null;
+          if(overrideId){
+            const found=current.trains.find(t=>String(t.id)===overrideId);
+            if(found)match={trainId:String(found.id),trainName:found.name,matchedBy:'manual'};
+          }else{
+            match=matchCycleTrain(r.trainName,dir,fromSt,toSt,current.trains,savedMap);
+          }
+          const candidate=match?{
+            trainId:match.trainId,trainName:match.trainName,from:fromSt.name,to:toSt.name,
+            departure:r.departure,arrival:r.arrival,minutes:r.minutes,originDay:r.originDay||0,
+            stops:resolvedStops,pass:[]
+          }:null;
+          let blocked=null,correction=null;
+          if(missingStop)blocked='Intermediate station '+missingStop+' not found in Stations';
+          else if(!candidate)blocked='Train not matched in catalog — select a train from the dropdown or exclude it';
+          else{
+            for(const day of days){
+              const date=addDays(day,candidate.originDay||0);
+              const c=calendarConflict(candidate,date,preserveBookings===true);
+              if(c){blocked=date+': '+c;break;}
+            }
+            if(!blocked&&preserveBookings===true){
+              correction=correctionImpact(candidate,{mode:'calendar',baseDate:startDate,endDate,preserveBookings:true});
+            }
+          }
+          items.push({
+            key,direction:dir,cycle:cycNum,orderIndex:idx+1,
+            pdfTrainName:r.trainName,runType:r.runType||'',
+            trainId:match?.trainId||'',trainName:match?.trainName||'',matchedBy:match?.matchedBy||'',
+            from:fromSt.name,to:toSt.name,departure:r.departure,arrival:r.arrival,
+            minutes:r.minutes,originDay:r.originDay||0,stops:resolvedStops,
+            blocked,correction,candidate
+          });
+        }
+      }
+      return {items,days,current};
+    }
+
+    if(p==='/api/admin/cycle-timetable/state'&&req.method==='GET'){
+      await auth(req,true);
+      const sources=loadCycleSources(),current=getCatalog();
+      const summary={};
+      for(const dir of ['UP','DOWN']){
+        const s=sources[dir];
+        if(!s){summary[dir]=null;continue;}
+        const cycleMeta=s.cycleNumbers.map(n=>{
+          const rows=s.cycles[String(n)]||s.cycles[n]||[];
+          return {cycle:n,trains:rows.length,firstDeparture:rows[0]?.departure||'',lastDeparture:rows.at(-1)?.departure||''};
+        });
+        summary[dir]={direction:dir,name:s.name,fromCode:s.fromCode,toCode:s.toCode,interCodes:s.interCodes||[],uploadedAt:s.uploadedAt,totalRows:s.totalRows,cycleNumbers:s.cycleNumbers,cycleMeta};
+      }
+      return send(res,200,{
+        ok:true,sources:summary,revision:current.revision,
+        trains:current.trains.map(t=>({id:String(t.id),name:t.name,from:t.from,to:t.to,active:!!t.active})).sort((a,b)=>a.id.localeCompare(b.id,undefined,{numeric:true}))
+      });
+    }
+    if(p==='/api/admin/cycle-timetable/upload'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const name=String(input.name||'cycle.pdf').slice(0,180),encoded=String(input.data||'');
+      if(!encoded||encoded.length>4*1024*1024||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))fail(400,'Upload a valid cycle timetable PDF (max 3 MB).');
+      const bytes=Buffer.from(encoded,'base64');
+      if(!bytes.length||bytes.length>3*1024*1024)fail(400,'Maximum cycle PDF size is 3 MB.');
+      const parsed=await extractCyclePdf(bytes,input.direction||'AUTO');
+      if(!cycleStationResolve(parsed.fromCode)||!cycleStationResolve(parsed.toCode))fail(400,'Route stations '+parsed.fromCode+' → '+parsed.toCode+' were not found in Stations. Add them first.');
+      const nowIso=new Date().toISOString();
+      db.prepare('INSERT INTO swift_cycle_timetables_v1(direction,name,from_code,to_code,uploaded_at,body) VALUES(?,?,?,?,?,?) ON CONFLICT(direction) DO UPDATE SET name=excluded.name,from_code=excluded.from_code,to_code=excluded.to_code,uploaded_at=excluded.uploaded_at,body=excluded.body')
+        .run(parsed.direction,name,parsed.fromCode,parsed.toCode,nowIso,JSON.stringify(parsed));
+      audit(admin,'Saved '+parsed.direction+' cycle PDF: '+name+' ('+parsed.cycleNumbers.length+' cycles, '+parsed.totalRows+' runs)');
+      return send(res,200,{ok:true,direction:parsed.direction,name,fromCode:parsed.fromCode,toCode:parsed.toCode,cycles:parsed.cycleNumbers.length,totalRows:parsed.totalRows});
+    }
+    if(p==='/api/admin/cycle-timetable/source'&&req.method==='DELETE'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req),dir=String(input.direction||'').toUpperCase();
+      if(dir!=='UP'&&dir!=='DOWN')fail(400,'Choose UP or DOWN.');
+      db.prepare('DELETE FROM swift_cycle_timetables_v1 WHERE direction=?').run(dir);
+      audit(admin,'Removed saved '+dir+' cycle PDF');
+      return send(res,200,{ok:true,direction:dir});
+    }
+    if(p==='/api/admin/cycle-timetable/preview'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const sources=loadCycleSources();
+      const directions=Array.isArray(input.directions)?input.directions.map(x=>String(x).toUpperCase()):['UP','DOWN'];
+      const startDate=String(input.startDate||istToday()).trim();
+      const endDate=input.mode==='range'?String(input.endDate||startDate).trim():startDate;
+      const upCycle=Number(input.upCycle||input.cycle||1);
+      const downCycle=Number(input.downCycle||input.cycle||1);
+      const preserveBookings=input.preserveBookings===true;
+      const overrides=input.overrides&&typeof input.overrides==='object'?input.overrides:{};
+      const {items,days,current}=buildCyclePlan({sources,directions,upCycle,downCycle,startDate,endDate,preserveBookings,overrides});
+      return send(res,200,{
+        ok:true,directions,upCycle,downCycle,startDate,endDate,daysCount:days.length,revision:current.revision,
+        items:items.map(({candidate:_unused,...rest})=>rest)
+      });
+    }
+    if(p==='/api/admin/cycle-timetable/apply'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const sources=loadCycleSources();
+      const directions=Array.isArray(input.directions)?input.directions.map(x=>String(x).toUpperCase()):['UP','DOWN'];
+      const startDate=String(input.startDate||istToday()).trim();
+      const endDate=input.mode==='range'?String(input.endDate||startDate).trim():startDate;
+      const upCycle=Number(input.upCycle||input.cycle||1);
+      const downCycle=Number(input.downCycle||input.cycle||1);
+      const preserveBookings=input.preserveBookings===true;
+      const keepOtherDirection=input.keepOtherDirection===true;
+      const excluded=new Set(Array.isArray(input.excludedKeys)?input.excludedKeys.map(String):[]);
+      const overrides=input.overrides&&typeof input.overrides==='object'?input.overrides:{};
+      if(preserveBookings&&input.confirmCorrection!=='UPDATE BOOKED TRAIN TIMES')fail(400,'Confirm booked train time correction before applying.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const {items,days,current}=buildCyclePlan({sources,directions,upCycle,downCycle,startDate,endDate,preserveBookings,overrides});
+        const included=items.filter(x=>!excluded.has(x.key));
+        const excludedItems=items.filter(x=>excluded.has(x.key));
+        if(!included.length)fail(400,'All trains in this cycle are excluded. Keep at least one train to publish.');
+        for(const item of included){
+          if(!item.candidate)fail(400,'Train "'+item.pdfTrainName+'" ('+item.direction+') is not matched to a catalog train. Map it or exclude it from the cycle.');
+          if(item.blocked)fail(409,item.trainId+' ('+item.pdfTrainName+'): '+item.blocked);
+        }
+        const seenTrainIds=new Set();
+        for(const item of included){
+          if(seenTrainIds.has(item.trainId))fail(400,'Train '+item.trainId+' is selected twice in the same cycle. Check your train mappings.');
+          seenTrainIds.add(item.trainId);
+        }
+        // Remember manual overrides for future cycle imports
+        const saveMap=db.prepare('INSERT INTO swift_cycle_train_map_v1(direction,pdf_name_key,train_id) VALUES(?,?,?) ON CONFLICT(direction,pdf_name_key) DO UPDATE SET train_id=excluded.train_id');
+        for(const item of included){
+          if(overrides[item.key])saveMap.run(item.direction,cycleNorm(item.pdfTrainName),item.trainId);
+        }
+        const historyId=crypto.randomBytes(16).toString('hex');
+        const snapshots=included.map(item=>({...calendarSnapshot(item.candidate),serviceDate:addDays(startDate,item.originDay||0),serviceEndDate:addDays(endDate,item.originDay||0)}));
+        const correctionTotals={bookings:0,efts:0};
+        const services=saveCalendarAssignments(days,()=>snapshots,historyId,preserveBookings,correctionTotals);
+        // Update public roster per date: excluded trains are intentionally NOT included!
+        const excludedTrainIds=new Set(excludedItems.map(x=>x.trainId).filter(Boolean));
+        const writeRoster=db.prepare('INSERT INTO swift_public_timetable_dates_v1 VALUES(?,?) ON CONFLICT(journey_date) DO UPDATE SET train_ids=excluded.train_ids');
+        const rosterMap=new Map(days.map(d=>[d,new Set()]));
+        if(keepOtherDirection){
+          for(const d of days){
+            const existing=publicRoster(d);
+            if(existing)for(const tid of existing)if(!excludedTrainIds.has(tid))rosterMap.get(d).add(tid);
+          }
+        }
+        for(const day of days)for(const c of snapshots){
+          const date=addDays(day,c.originDay||0);
+          if(!rosterMap.has(date))rosterMap.set(date,new Set());
+          rosterMap.get(date).add(c.trainId);
+        }
+        for(const [date,ids] of rosterMap)writeRoster.run(date,JSON.stringify([...ids]));
+        const idsToActivate=new Set(included.map(x=>x.trainId));
+        const next={...current,trains:current.trains.map(t=>idsToActivate.has(String(t.id))?{...t,active:true}:t)};
+        const written=db.prepare('UPDATE catalog SET body=?,revision=revision+1 WHERE id=1 AND revision=?').run(JSON.stringify(next),current.revision);
+        if(written.changes!==1)fail(409,'Catalog changed while publishing cycle. Please retry.');
+        const label='Cycle '+(directions.length===2&&upCycle===downCycle?upCycle:directions.map(d=>d+' C'+(d==='UP'?upCycle:downCycle)).join(' + '))+' ('+directions.join('+')+')'+(excludedItems.length?' · '+excludedItems.length+' excluded':'');
+        recordTimetable(admin,historyId,label,'calendar',startDate,endDate,{candidates:snapshots,services,preserveBookings,correctionTotals,cycleImport:true,directions,upCycle,downCycle,excludedCount:excludedItems.length});
+        audit(admin,'Published '+label+' for '+startDate+(endDate!==startDate?' → '+endDate:'')+' • '+included.length+' trains • '+services+' services');
+        db.exec('COMMIT');
+        return send(res,200,{ok:true,historyId,label,publishedTrains:included.length,excludedTrains:excludedItems.length,services,days:days.length,startDate,endDate,correctionTotals,revision:getCatalog().revision});
       }catch(error){db.exec('ROLLBACK');throw error;}
     }
 
