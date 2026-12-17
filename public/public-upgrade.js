@@ -1305,6 +1305,7 @@
 
   function trainEditor(index) {
     const existing = index < 0 ? null : catalog.trains[index];
+    const isNew = !existing;
     // Lock token belongs to THIS editor session: background refreshes cannot
     // accidentally allow the editor to overwrite another admin's train edits.
     const editorSignature=existing?trainSignatures[existing.id]:'';
@@ -1313,103 +1314,274 @@
       to:catalog.stations?.[1]?.name||'',departure:'09:00',minutes:120,
       capacity:72,classes:['SL'],active:true
     };
-    const out=page(index<0?'Add Train':'Edit Train');
-    out.append(el('p','Train details, coach composition and formation', 'sr-route-version'));
+    const out=page(isNew?'Quick Add Train (UP + DOWN Pair)':'Edit Train');
+    out.append(el('p',isNew
+      ?'Enter one train number, pick UP/DOWN, route, stops & coaches. Departure/arrival times are handled automatically by Timetable / Cycle Import.'
+      :'Edit train details, stops, coach composition and formation. Timings are preserved automatically unless changed in Timetable Import.', 'sr-route-version'));
     const form=el('form');
-    const id=field('Train Number',initial.id);
-    const name=field('Train Name',initial.name);
-    id.input.required=true;name.input.required=true;
-    // Editing the number is supported: backend migrates PNR links and schedule atomically.
-    id.input.maxLength=20;
+
+    // Helpers for station short names & automatic train name prefixing
+    const shortStationName=full=>{
+      const s=String(full||'').trim();
+      if(!s)return '';
+      const trimmed=s.replace(/\s+(terminus|terminal|junction|jn\.?|station|central|cantt\.?|city)$/i,'').trim();
+      return trimmed.length>=2?trimmed:s;
+    };
+    const composeTrainName=(rawName,fromName,toName,autoPrefixOn)=>{
+      const core=String(rawName||'').trim().replace(/\s+/g,' ');
+      if(!core)return '';
+      if(!autoPrefixOn)return core;
+      const sf=shortStationName(fromName),st=shortStationName(toName);
+      if(!sf||!st)return core;
+      const prefix=sf+' '+st;
+      if(core.toLowerCase().startsWith(prefix.toLowerCase()))return core;
+      return (prefix+' '+core).slice(0,100);
+    };
+    const suggestReturnNumbers=rawId=>{
+      const s=String(rawId||'').trim();
+      const m=s.match(/^(.*?)(\d+)$/);
+      if(!m)return [];
+      const prefix=m[1],digits=m[2],width=digits.length,n=Number(digits);
+      if(!Number.isSafeInteger(n))return [];
+      const outNums=[];
+      if(n>0)outNums.push({val:prefix+String(n-1).padStart(width,'0'),delta:'−1'});
+      outNums.push({val:prefix+String(n+1).padStart(width,'0'),delta:'+1'});
+      return outNums;
+    };
+
+    const id=field('Train Number (One Side)',initial.id);
+    id.input.required=true;id.input.maxLength=20;id.input.placeholder='e.g. 22222 or 02111';
+    const direction=selectField('Direction',[
+      {value:'UP',label:'UP Side'},
+      {value:'DOWN',label:'DOWN Side'}
+    ],'UP');
+    const name=field(isNew?'Core Train Name (station names added automatically)':'Train Name',initial.name);
+    name.input.required=true;name.input.placeholder='e.g. Rajdhani Express or Steel City Express';
+    const autoPrefix=field('Auto-add Departure & Arrival station names before Train Name',isNew,'checkbox');
+
     const from=selectField('Departure Station',stations(),initial.from);
     const to=selectField('Arrival Station',stations(),initial.to);
-    const departure=field('Departure Time',initial.departure,'time');
-    const arrival=field('Arrival Time',clock(initial.departure,initial.minutes),'time');
+    const swapStations=btn('⇄ Swap Departure & Arrival',()=>{
+      const a=from.input.value,b=to.input.value;
+      from.input.value=b;to.input.value=a;
+      repaintStopRows(stopValues().reverse());
+      syncAutoPreview();
+    });
+
     const journeyDay=field('Journey Date (optional)',trainDates[initial.id]||'','date');
-    const pushPull=field('Push-pull train (engine at both ends)',initial.pushPull===true,'checkbox');
-    departure.input.required=true;arrival.input.required=true;
-    const max=field('Total Bookings Per Train (per journey date)',limits[initial.id]??10,'number');
+    const max=field('Total Bookings Per Train (per journey date)',limits[initial.id]??30,'number');
     max.input.min='1';max.input.max='10000';max.input.required=true;
+    const maxPresets=el('div',undefined,'sr-preset-row');
+    for(const qv of [10,20,30,50,100]){
+      maxPresets.append(btn(String(qv),()=>{max.input.value=String(qv);showCapPreview();}));
+    }
+    max.wrapper.append(maxPresets);
+
     const active=selectField('Service Active',[
       {value:'true',label:'Yes'},{value:'false',label:'No'}
     ],String(!!initial.active));
+    const pushPull=field('Push-pull train (engine at both ends)',initial.pushPull===true,'checkbox');
+
+    // Keep base times preserved silently (hidden for Add Train; optional collapsed details for Edit Train)
+    const departure=field('Base Departure Time (optional)',initial.departure||'09:00','time');
+    const arrival=field('Base Arrival Time (optional)',clock(initial.departure||'09:00',initial.minutes||120),'time');
+
+    // Live Train Name Preview + Automatic Return Train Pair Selector (Add Train only)
+    const namePreviewBox=el('div',undefined,'sr-card');
+    namePreviewBox.style.cssText='grid-column:1/-1;margin:2px 0;border-left:4px solid var(--sr-ui-primary);';
+    const primaryNameLine=el('p','','sr-note');
+    const returnNameLine=el('p','','sr-note');
+
+    let returnPairEnabled=null,returnNumberInput=null,returnOptionsRow=null,returnPairCard=null;
+    let selectedReturnChoice='';
+    const existingIds=new Set((catalog.trains||[]).map(t=>String(t.id)));
+
+    if(isNew){
+      returnPairCard=el('div',undefined,'sr-card');
+      returnPairCard.style.cssText='grid-column:1/-1;margin:4px 0;border:1px solid var(--sr-ui-primary);';
+      const rpTitle=el('h3','⚡ Auto-Add Return Train Pair (UP + DOWN Together)');
+      returnPairEnabled=field('Also auto-create the return DOWN train with reversed route, reversed stops & same coaches',true,'checkbox');
+      returnOptionsRow=el('div',undefined,'sr-actions');
+      returnNumberInput=field('Return Train Number (pick −1 / +1 option above or edit)','');
+      returnNumberInput.input.maxLength=20;returnNumberInput.input.placeholder='Auto-suggested from Train Number…';
+      const rpHelp=el('p','Type your train number above (e.g. 22222) and pick either −1 (22221) or +1 (22223). Both UP and DOWN trains will be saved together in 1 click!','sr-note');
+      returnPairCard.append(rpTitle,returnPairEnabled.wrapper,returnOptionsRow,returnNumberInput.wrapper,rpHelp);
+    }
+
+    function syncReturnNumberOptions(autoPick=false){
+      if(!isNew)return;
+      const otherDir=direction.input.value==='UP'?'DOWN':'UP';
+      const txtNode=returnPairEnabled.wrapper.querySelector('.sr-check-text');
+      if(txtNode)txtNode.textContent='Also auto-create the return '+otherDir+' train (reversed route, reversed stops & same coaches)';
+      const on=returnPairEnabled.input.checked;
+      returnOptionsRow.style.display=on?'flex':'none';
+      returnNumberInput.wrapper.style.display=on?'flex':'none';
+      if(!on){syncAutoPreview();return;}
+      const opts=suggestReturnNumbers(id.input.value);
+      returnOptionsRow.replaceChildren();
+      if(!opts.length){
+        returnOptionsRow.append(el('span','Type a train number above to see −1 / +1 return number options.','sr-note'));
+        if(autoPick)returnNumberInput.input.value='';
+        syncAutoPreview();return;
+      }
+      if(autoPick||!opts.some(o=>o.val===returnNumberInput.input.value.trim())){
+        const freeOpt=opts.find(o=>!existingIds.has(o.val))||opts[0];
+        selectedReturnChoice=freeOpt.val;
+        returnNumberInput.input.value=freeOpt.val;
+      }else{
+        selectedReturnChoice=returnNumberInput.input.value.trim();
+      }
+      for(const opt of opts){
+        const taken=existingIds.has(opt.val);
+        const chosen=returnNumberInput.input.value.trim()===opt.val;
+        const b=btn(opt.val+' ('+opt.delta+(taken?' · Already exists':' · '+otherDir)+')',()=>{
+          selectedReturnChoice=opt.val;
+          returnNumberInput.input.value=opt.val;
+          syncReturnNumberOptions(false);
+        },chosen?'primary':'');
+        if(taken)b.style.opacity='0.65';
+        returnOptionsRow.append(b);
+      }
+      syncAutoPreview();
+    }
+
+    function syncAutoPreview(){
+      const pDir=direction.input.value,rDir=pDir==='UP'?'DOWN':'UP';
+      const pNum=id.input.value.trim()||'—';
+      const pName=composeTrainName(name.input.value,from.input.value,to.input.value,autoPrefix.input.checked)||'—';
+      primaryNameLine.textContent=pDir+' ('+pNum+'): '+pName+'  ['+(from.input.value||'From')+' → '+(to.input.value||'To')+']';
+      primaryNameLine.className='sr-good';
+      if(isNew&&returnPairEnabled?.input.checked){
+        const rNum=returnNumberInput.input.value.trim()||'—';
+        const rName=composeTrainName(name.input.value,to.input.value,from.input.value,autoPrefix.input.checked)||'—';
+        returnNameLine.textContent=rDir+' ('+rNum+'): '+rName+'  ['+(to.input.value||'To')+' → '+(from.input.value||'From')+']';
+        returnNameLine.className='sr-good';
+        returnNameLine.hidden=false;
+      }else{
+        returnNameLine.hidden=true;
+      }
+    }
+    namePreviewBox.append(el('strong','Final Train Name Preview'),primaryNameLine,returnNameLine);
+
+    if(isNew){
+      id.input.addEventListener('input',()=>syncReturnNumberOptions(true));
+      direction.input.addEventListener('change',()=>syncReturnNumberOptions(false));
+      returnPairEnabled.input.addEventListener('change',()=>{syncReturnNumberOptions(false);repaintStopRows(stopValues());});
+      returnNumberInput.input.addEventListener('input',()=>syncReturnNumberOptions(false));
+    }
+    for(const inp of [id.input,name.input,from.input,to.input,autoPrefix.input,direction.input]){
+      inp.addEventListener('input',syncAutoPreview);
+      inp.addEventListener('change',syncAutoPreview);
+    }
+
     const capPreview=el('section',undefined,'sr-card sr-cap-preview');
     capPreview.style.cssText='grid-column:1/-1;margin:4px 0 14px;padding:16px;border:1px solid var(--sr-ui-info-line);background:var(--sr-ui-info-bg);color:var(--sr-ui-info);border-radius:13px;';
-    form.append(grid(id.wrapper,name.wrapper,from.wrapper,to.wrapper,departure.wrapper,arrival.wrapper,journeyDay.wrapper,max.wrapper,capPreview,active.wrapper,pushPull.wrapper));
-    form.append(el('p','Leave the journey date blank to register the train for later timetable imports. Passengers can only book published services on their selected date.','sr-note'));
+    const topGridItems=[id.wrapper,direction.wrapper,name.wrapper,autoPrefix.wrapper,from.wrapper,to.wrapper];
+    form.append(grid(...topGridItems),row(swapStations),namePreviewBox);
+    if(returnPairCard)form.append(returnPairCard);
+    form.append(grid(journeyDay.wrapper,max.wrapper,active.wrapper,pushPull.wrapper),capPreview);
 
-    // Ordered intermediate station editor. Station choices always come from
-    // the existing station catalog, excluding the train's endpoints.
+    if(!isNew){
+      const advTimes=el('details');advTimes.style.margin='8px 0 12px';
+      advTimes.append(el('summary','Optional: Base Departure / Arrival Time (usually updated via Timetable / Cycle Import)'),grid(departure.wrapper,arrival.wrapper));
+      form.append(advTimes);
+    }
+    form.append(el('p','Timings come automatically from Timetable Import / Cycle Import. Leave Journey Date blank to register the train(s) for future imports.','sr-note'));
+
+    // Fast Intermediate Stop Picker — NO stop timing inputs needed!
     const routeSection=el('section',undefined,'sr-route-section');
     routeSection.id='sr-route-section';
     routeSection.append(el('h3','Stop Stations • Train Route'));
-    routeSection.append(el('p','Select intermediate stations from your saved station list. The departure and arrival stations are excluded automatically. Arrange stops in travel order, and set arrival/departure times.','sr-note'));
+    routeSection.append(el('p','Click any station chip below to add/remove intermediate stops in travel order. No stop timings needed — Timetable / Cycle Import fills real times automatically.','sr-note'));
+    const quickStopBar=el('div',undefined,'sr-actions');
     const routeSummary=el('div',undefined,'sr-route-summary');
     routeSummary.setAttribute('aria-live','polite');
-    routeSection.append(routeSummary);
+    routeSection.append(quickStopBar,routeSummary);
     const stopRows=el('div',undefined,'sr-stop-rows');
     routeSection.append(stopRows);
     form.append(routeSection);
     const existingStops=trainStopPlans[initial.id]||[];
-    const stopValues=()=>Array.from(stopRows.querySelectorAll('[data-stop-row]')).map(row=>({
-      code:row.querySelector('[data-stop-station]')?.value||'',
-      arrival:row.querySelector('[data-stop-arrival]')?.value||'',
-      departure:row.querySelector('[data-stop-departure]')?.value||''
-    }));
+    let currentStopCodes=existingStops.map(s=>s.code).filter(Boolean);
+    const stopValues=()=>currentStopCodes.map(code=>({code}));
     const repaintStopRows=values=>{
-      stopRows.replaceChildren();
+      currentStopCodes=values.map(v=>v.code).filter(Boolean);
       const savedStations=catalog.stations||[];
-      const readable=code=>savedStations.find(st=>st.code===code)?.name||code;
-      const countLabel=values.length===0?'Direct (0 stops)':values.length===1?'1 stop':`${values.length} stops`;
-      routeSummary.textContent=`Route: ${from.input.value||'Departure'} → ${values.map(v=>readable(v.code)).join(' → ')}${values.length?' → ':''}${to.input.value||'Arrival'} • ${countLabel}`;
       const allowed=savedStations.filter(st=>![from.input.value,to.input.value].includes(st.name));
-      values.forEach((value,i)=>{
+      const allowedSet=new Set(allowed.map(st=>st.code));
+      currentStopCodes=currentStopCodes.filter(c=>allowedSet.has(c));
+      const readable=code=>savedStations.find(st=>st.code===code)?.name||code;
+      const countLabel=currentStopCodes.length===0?'Direct (0 stops)':currentStopCodes.length===1?'1 stop':`${currentStopCodes.length} stops`;
+      const mainRoute=`${direction.input.value}: ${from.input.value||'Departure'} → ${currentStopCodes.map(readable).join(' → ')}${currentStopCodes.length?' → ':''}${to.input.value||'Arrival'} • ${countLabel}`;
+      if(isNew&&returnPairEnabled?.input.checked){
+        const revDir=direction.input.value==='UP'?'DOWN':'UP';
+        const revStops=[...currentStopCodes].reverse();
+        routeSummary.textContent=mainRoute+'\n'+`${revDir}: ${to.input.value||'Arrival'} → ${revStops.map(readable).join(' → ')}${revStops.length?' → ':''}${from.input.value||'Departure'} • ${countLabel}`;
+        routeSummary.style.whiteSpace='pre-line';
+      }else{
+        routeSummary.textContent='Route: '+mainRoute;
+      }
+      // 1-click toggle chips for every eligible intermediate station
+      quickStopBar.replaceChildren();
+      if(!allowed.length){
+        quickStopBar.append(el('span','Add more stations in Stations tab to select intermediate stops.','sr-note'));
+      }else{
+        for(const st of allowed){
+          const added=currentStopCodes.includes(st.code);
+          quickStopBar.append(btn((added?'✓ ':'+ ')+(st.fullName||st.name)+' ('+st.code+')',()=>{
+            if(added)repaintStopRows(currentStopCodes.filter(c=>c!==st.code).map(code=>({code})));
+            else repaintStopRows([...currentStopCodes,st.code].map(code=>({code})));
+          },added?'primary':''));
+        }
+        if(currentStopCodes.length){
+          quickStopBar.append(btn('Clear Stops',()=>repaintStopRows([]),'danger'));
+        }
+      }
+      // Ordered stop list with simple Up/Down/Remove
+      stopRows.replaceChildren();
+      currentStopCodes.forEach((code,i)=>{
         const item=el('div',undefined,'sr-card');item.dataset.stopRow=String(i);
-        const title=el('strong',`Stop ${i+1}`);
-        const options=allowed.map(st=>({value:st.code,label:`${st.fullName||st.name} (${st.code})`}));
-        if(value.code && !options.some(x=>x.value===value.code))options.unshift({value:value.code,label:`${value.code} — remove or change`});
-        const choice=selectField('Station',options,value.code);
-        const at=field('Arrival Time',value.arrival||'10:00','time');
-        const dep=field('Departure Time',value.departure||value.arrival||'10:05','time');
-        choice.input.dataset.stopStation='1';at.input.dataset.stopArrival='1';dep.input.dataset.stopDeparture='1';
-        choice.input.required=true;at.input.required=true;dep.input.required=true;
-        item.append(title,grid(choice.wrapper,at.wrapper,dep.wrapper),row(
-          btn('Move Up',()=>{const arr=stopValues();if(i>0){[arr[i-1],arr[i]]=[arr[i],arr[i-1]];repaintStopRows(arr);}}),
-          btn('Move Down',()=>{const arr=stopValues();if(i<arr.length-1){[arr[i+1],arr[i]]=[arr[i],arr[i+1]];repaintStopRows(arr);}}),
-          btn('Remove Stop',()=>repaintStopRows(stopValues().filter((_,index)=>index!==i)),'danger')
-        ));
+        item.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;';
+        item.append(
+          el('strong',`Stop ${i+1}: ${readable(code)} (${code})`),
+          row(
+            btn('↑ Up',()=>{if(i>0){const arr=[...currentStopCodes];[arr[i-1],arr[i]]=[arr[i],arr[i-1]];repaintStopRows(arr.map(c=>({code:c})));}}),
+            btn('↓ Down',()=>{if(i<currentStopCodes.length-1){const arr=[...currentStopCodes];[arr[i+1],arr[i]]=[arr[i],arr[i+1]];repaintStopRows(arr.map(c=>({code:c})));}}),
+            btn('✕ Remove',()=>repaintStopRows(currentStopCodes.filter((_,idx)=>idx!==i).map(c=>({code:c}))),'danger')
+          )
+        );
         stopRows.append(item);
       });
     };
-    const stopRowButton=btn('+ Add Intermediate Stop',()=>{
-      const values=stopValues();
-      if(values.length>=60)throw Error('Maximum 60 intermediate stops.');
-      const used=new Set(values.map(x=>x.code));
-      const options=(catalog.stations||[]).filter(st=>![from.input.value,to.input.value].includes(st.name)&&!used.has(st.code));
-      if(!options.length)throw Error('Add another eligible station in Stations first.');
-      const minutesOf=value=>{const parts=String(value||'').split(':').map(Number);return Number.isFinite(parts[0])&&Number.isFinite(parts[1])?parts[0]*60+parts[1]:NaN;};
-      const start=minutesOf(departure.input.value),end=minutesOf(arrival.input.value);
-      const duration=(end-start+1440)%1440;
-      if(!Number.isFinite(duration)||duration<3)throw Error('Set valid departure/arrival times at least 3 minutes apart before adding a stop.');
-      const prior=values.length?(minutesOf(values.at(-1).departure)-start+1440)%1440:0;
-      const remaining=duration-prior;
-      if(remaining<3)throw Error('Not enough travel time for another stop. Adjust stop or train arrival times.');
-      const arrive=prior+Math.floor(remaining/2),leave=arrive+1;
-      const timeOf=offset=>{const total=(start+offset)%1440;return `${String(Math.floor(total/60)).padStart(2,'0')}:${String(total%60).padStart(2,'0')}`;};
-      values.push({code:options[0].code,arrival:timeOf(arrive),departure:timeOf(leave)});
-      repaintStopRows(values);
-    },'sr-add-stop');
-    stopRowButton.id='sr-add-stop';
-    routeSection.append(stopRowButton);
-    from.input.addEventListener('change',()=>repaintStopRows(stopValues()));
-    to.input.addEventListener('change',()=>repaintStopRows(stopValues()));
+    from.input.addEventListener('change',()=>{repaintStopRows(stopValues());syncAutoPreview();});
+    to.input.addEventListener('change',()=>{repaintStopRows(stopValues());syncAutoPreview();});
     repaintStopRows(existingStops);
 
-    form.append(el('h3','Automatic RAC / Waiting List'));
-    form.append(el('p','RAC and WL positions are allocated automatically according to this train’s booking capacity and coach composition. No manual RAC/WL settings are required. This is a Swift Rail simulation, not the official reservation system.','sr-note'));
+    form.append(el('h3','Coach Composition • Quick Presets & Auto-Numbered'));
+    form.append(el('p','Click a Quick Rake preset below or tap default coach numbers on any class card (you can also type any custom number).','sr-note'));
 
-    form.append(el('h3','Coach Composition • Auto-numbered'));
-    form.append(el('p','Enter the number of coaches for each class. Example: 3AC = 5 → B1–B5, Sleeper = 10 → S1–S10. Choose the actual rake variant; berth capacities differ between ICF and LHB.','sr-note'));
+    // One-click full rake presets for super-fast train creation
+    const rakePresetsBox=el('div',undefined,'sr-card');
+    rakePresetsBox.append(el('strong','⚡ One-Click Full Rake Presets'));
+    const rakePresetsRow=el('div',undefined,'sr-actions');
+    const applyRakePreset=map=>{
+      for(const [code,ctrl] of Object.entries(controls)){
+        ctrl.count.value=String(map[code]??0);
+      }
+      previewCount();showCapPreview();renderFormation(true);syncCoachPresetHighlights();
+    };
+    for(const [lbl,cfg] of [
+      ['20× 3A + 2 EOG',{'3A':20,'EOG':2}],
+      ['24× 3A + 2 EOG',{'3A':24,'EOG':2}],
+      ['12× 3A + 2 EOG',{'3A':12,'EOG':2}],
+      ['10× 3A + 2 EOG',{'3A':10,'EOG':2}],
+      ['12× SL + 6× 3A + 2 EOG',{'SL':12,'3A':6,'EOG':2}],
+      ['Clear All (0)',{}]
+    ]){
+      rakePresetsRow.append(btn(lbl,()=>applyRakePreset(cfg)));
+    }
+    rakePresetsBox.append(rakePresetsRow);
+    form.append(rakePresetsBox);
+
     const composition=el('div',undefined,'sr-grid sr-coach-composition');
     const saved=new Map((coachPlans[initial.id]||[]).map(x=>[x.code,x]));
     const controls={};
@@ -1452,7 +1624,7 @@
         return {code,count,seats};
       }).filter(item=>item.count>0&&item.seats>0);
       if(!selected.length){
-        capPreview.append(el('p','Add your coach composition to calculate actual berth capacity and the booking thresholds.','sr-note'));return;
+        capPreview.append(el('p','Pick a Quick Rake preset or coach count below to calculate berth capacity.','sr-note'));return;
       }
       const physicalTotal=selected.reduce((sum,item)=>sum+item.count*item.seats,0);
       const confirmed=Math.min(cap,physicalTotal);
@@ -1476,11 +1648,7 @@
         stat('REGRET',String(regretAt)+'+', 'Booking '+regretAt+' onward','var(--sr-ui-error)')
       );
       capPreview.append(cards);
-      capPreview.append(el('p',
-        'Train-wide quota: '+confirmed+' Pending/Confirmed seat reservations + up to '+rac+' RAC + '+wl+' Waiting List. RAC/WL pools are shared across ALL coaches and classes, not multiplied per coach.','sr-note'));
       if(cap>physicalTotal)capPreview.append(el('p','Physical coach capacity is only '+physicalTotal+', so confirmed capacity is lower than the entered cap. Add coaches or reduce the limit.','sr-error'));
-      if(selected.length>1)capPreview.append(el('p','Mixed coach classes: RAC is available only for eligible berth classes. Other classes may enter WL earlier; individual class thresholds can differ.','sr-note'));
-      capPreview.append(el('p','The displayed limit controls NEW public booking admission only. Staff may allot any physically vacant GREEN berth to an existing ticket even above this limit. RAC/WL are queue places, not confirmed seats. Cancelled/rejected bookings and older queues can change current availability.','sr-note'));
     };
     const previewCount=()=>{
       for(const [code,control] of Object.entries(controls)){
@@ -1492,6 +1660,28 @@
           : 'No coaches selected';
       }
     };
+    const coachPresetsMap={
+      '3A':[0,10,12,16,20,24],
+      'EOG':[0,1,2],
+      'HCPV':[0,1,2,3,5],
+      'SL':[0,6,8,10,12,16],
+      '3E':[0,4,8,12,16,20],
+      '2A':[0,1,2,3,4,6],
+      '1A':[0,1,2,4],
+      'CC':[0,6,8,10,12,16],
+      'EC':[0,1,2,4],
+      '2S':[0,2,4,6,8,10],
+      'GR3A':[0,8,12,16,20],
+      'GRCC':[0,8,12,16]
+    };
+    const syncCoachPresetHighlights=()=>{
+      for(const ctrl of Object.values(controls)){
+        const val=Number(ctrl.count.value)||0;
+        for(const {b,n} of ctrl.presetBtns){
+          b.classList.toggle('primary',n===val&&n>0);
+        }
+      }
+    };
     const featuredCoachCodes=['3A','EOG','HCPV'];
     const coachEntries=[...featuredCoachCodes.filter(code=>coachTypes[code]),...Object.keys(coachTypes).filter(code=>!featuredCoachCodes.includes(code))].map(code=>[code,coachTypes[code]]);
     for(const [code,type] of coachEntries){
@@ -1500,25 +1690,35 @@
       card.append(el('strong',`${type.name} (${code}) — ${type.prefix}1…`));
       const count=field('Number of coaches',prior?.count||0,'number');
       count.input.min='0';count.input.max='30';count.input.step='1';
+      const presetRow=el('div',undefined,'sr-preset-row');
+      const presetNums=coachPresetsMap[code]||[0,1,2,4];
+      const presetBtns=[];
+      for(const n of presetNums){
+        const pb=btn(String(n),()=>{
+          count.input.value=String(n);
+          previewCount();showCapPreview();renderFormation();syncCoachPresetHighlights();
+        });
+        presetBtns.push({b:pb,n});
+        presetRow.append(pb);
+      }
       const variation=selectField(type.nonPassenger?'Coach design':'Coach design / capacity',type.variants.map((v,i)=>({value:i,label:v[0]+(type.nonPassenger?'':` • ${v[1]} seats`)})),prior?.variant||0);
       const preview=el('p','','sr-coach-preview');
-      controls[code]={count:count.input,variant:variation.input,preview};
-      count.input.addEventListener('input',()=>{previewCount();showCapPreview();renderFormation();});
+      controls[code]={count:count.input,variant:variation.input,preview,presetBtns};
+      count.input.addEventListener('input',()=>{previewCount();showCapPreview();renderFormation();syncCoachPresetHighlights();});
       variation.input.addEventListener('change',()=>{previewCount();showCapPreview();renderFormation();});
-      card.append(count.wrapper,variation.wrapper,preview);
+      card.append(count.wrapper,presetRow,variation.wrapper,preview);
       composition.append(card);
     }
     form.append(composition,formation);
-    previewCount();showCapPreview();renderFormation();
+    previewCount();showCapPreview();renderFormation();syncCoachPresetHighlights();
+    if(isNew)syncReturnNumberOptions(true);else syncAutoPreview();
     max.input.addEventListener('input',showCapPreview);
-    form.append(el('p','Coach IDs and berth types are generated automatically. For coach-specific deviations or unusual tourist rakes, check the actual rake chart before using the preset.','sr-note'));
-    const save=el('button','Save Train, Stops & Coaches','primary');save.type='submit';
+    const save=el('button',isNew?'Save Train(s), Stops & Coaches':'Save Train Changes','primary');save.type='submit';
     form.append(row(save,btn('Back',()=>changeTab('trains'))));
     form.addEventListener('submit',async event=>{
       event.preventDefault();if(save.disabled)return;save.disabled=true;
       try{
         if(!from.input.value||!to.input.value||from.input.value===to.input.value)throw Error('Choose two different stations.');
-        if(!departure.input.value||!arrival.input.value||departure.input.value===arrival.input.value)throw Error('Enter different departure and arrival times.');
         const quota=Number(max.input.value);
         if(!Number.isInteger(quota)||quota<1||quota>10000)throw Error('Total bookings must be 1–10,000.');
         const all=Object.entries(controls).map(([code,c])=>({code,count:Number(c.count.value),variant:Number(c.variant.value)}));
@@ -1527,13 +1727,32 @@
         const serviceCoaches=Object.fromEntries(all.filter(x=>coachTypes[x.code].nonPassenger).map(x=>[x.code,x.count]));
         if(all.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
         renderFormation();
-        if(!plan.length)throw Error('Select at least one reserved coach.');
-        if(plan.some(x=>!Number.isInteger(x.count)||x.count<1||x.count>30))throw Error('Each coach count must be between 0 and 30.');
-        if(plan.reduce((n,x)=>n+x.count,0)>100)throw Error('Maximum 100 coaches per train.');
-        const next={...initial,id:id.input.value.trim(),name:name.input.value.trim(),from:from.input.value,to:to.input.value,departure:departure.input.value,active:active.input.value==='true',pushPull:pushPull.input.checked};
-        const result=await api('/api/admin/train-with-limit','PUT',{train:next,originalId:existing?.id||null,arrival:arrival.input.value,journeyDate:journeyDay.input.value,maxBookings:quota,revision:catalog.revision,expectedSignature:editorSignature,coachPlan:plan,serviceCoaches,coachOrder:formationOrder,stops:stopValues()});
+        if(!plan.length)throw Error('Select at least one reserved coach (e.g. click 20 on 3A or use a Quick Rake preset).');
+        const finalName=composeTrainName(name.input.value,from.input.value,to.input.value,autoPrefix.input.checked);
+        if(!finalName)throw Error('Enter a train name.');
+        let returnPair=null;
+        if(isNew&&returnPairEnabled?.input.checked){
+          const retId=returnNumberInput.input.value.trim();
+          const retName=composeTrainName(name.input.value,to.input.value,from.input.value,autoPrefix.input.checked);
+          if(!retId)throw Error('Select or enter the return train number (−1 or +1 option), or untick Auto-create return train.');
+          returnPair={id:retId,name:retName};
+        }
+        const next={...initial,id:id.input.value.trim(),name:finalName,from:from.input.value,to:to.input.value,departure:isNew?'':departure.input.value,active:active.input.value==='true',pushPull:pushPull.input.checked};
+        const result=await api('/api/admin/train-with-limit','PUT',{
+          train:next,originalId:existing?.id||null,
+          arrival:isNew?'':arrival.input.value,
+          journeyDate:journeyDay.input.value,maxBookings:quota,
+          revision:catalog.revision,expectedSignature:editorSignature,
+          coachPlan:plan,serviceCoaches,coachOrder:formationOrder,
+          stops:stopValues(),returnPair
+        });
         await refreshCatalog();
         collection('trains');
+        if(result.returnTrain){
+          showMessage($('sr-content'),'Added train pair: '+result.train.id+' ('+result.train.name+') & '+result.returnTrain.id+' ('+result.returnTrain.name+')!',true);
+        }else{
+          showMessage($('sr-content'),'Saved train '+result.train.id+' ('+result.train.name+').',true);
+        }
       }catch(e){error(e);}finally{save.disabled=false;}
     });
     out.append(form);
