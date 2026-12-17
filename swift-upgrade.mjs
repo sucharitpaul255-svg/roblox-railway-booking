@@ -2228,13 +2228,11 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     }
     if(p==='/api/coach-types'&&req.method==='GET')return send(res,200,{types:{'3A':TYPES['3A'],...SERVICE_TYPES,...TYPES}});
     if(p==='/api/public/coach-positions'&&req.method==='GET'){
-      const date=String(url.searchParams.get('date')||istToday());
-      if(!validDay(date))fail(400,'Choose a valid journey date.');
-      const trains=publicTrainsForDate(date).map(t=>({
+      const trains=getCatalog().trains.filter(t=>t.active).map(t=>({
         id:t.id,name:t.name,from:t.from,to:t.to,departure:t.departure,pushPull:t.pushPull===true,
         coaches:formationCoaches(plan(t),t.serviceCoaches,t.coachOrder)
-      }));
-      return send(res,200,{date,trains,updatedAt:new Date().toISOString(),notice:'Coach positions reflect the latest configured rake, not GPS. Actual coach positions may differ or be reversed. Please check the coach-position display at the station before boarding.'});
+      })).sort((a,b)=>String(a.id).localeCompare(String(b.id),undefined,{numeric:true}));
+      return send(res,200,{trains,updatedAt:new Date().toISOString(),notice:'Coach positions reflect the latest configured rake, not GPS. Actual coach positions may differ or be reversed. Please check the coach-position display at the station before boarding.'});
     }
     if(p==='/api/catalog'&&req.method==='GET'){
       const source=getCatalog();const trains=source.trains.map(t=>({...t,journeyDate:journeyDate(t),classes:plan(t).map(p=>p.code),stops:routePoints(t).slice(1,-1).map(p=>p.station)}));
