@@ -53,9 +53,6 @@
 .sr-cp-train-number { color:#fff;background:#c63927;padding:5px 10px;border-radius:7px;font-weight:800;font-size:13px;font-variant-numeric:tabular-nums;letter-spacing:.03em; }
 .sr-cp-route { display:flex;gap:10px;align-items:center;font-weight:750;font-size:14px;flex-wrap:wrap; }
 .sr-cp-route-arrow { color:var(--accent); }
-.sr-cp-legend { display:flex;flex-wrap:wrap;gap:7px;margin-top:6px; }
-.sr-cp-swatch { display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:var(--muted);background:var(--surface2);border:1px solid var(--line);border-radius:99px;padding:4px 10px; }
-.sr-cp-swatch i { display:inline-block;width:14px;height:9px;border-radius:3px;border:1px solid #0003; }
 .sr-cp-formation { border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--surface2); }
 .sr-cp-formation-tools { display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 18px;flex-wrap:wrap; }
 .sr-cp-navigation { display:flex;align-items:center;gap:6px;min-width:0; }
@@ -460,18 +457,7 @@
     const route=el('div',undefined,'sr-cp-route');
     route.append(el('span',t.from),el('span','→','sr-cp-route-arrow'),el('span',t.to));
     const details=el('p',t.departure+' IST · '+t.coaches.length+' coaches · '+(t.pushPull?'Push-pull':'Single locomotive'),'sr-cp-meta');
-    const legend=el('div',undefined,'sr-cp-legend');
-    const seenLegend=new Set();
-    for(const v of vehicles){
-      const [,livName,swatch]=coachLivery(v,t);
-      if(seenLegend.has(livName))continue;
-      seenLegend.add(livName);
-      const chip=el('span',undefined,'sr-cp-swatch');
-      const dot=el('i');dot.style.background=swatch;
-      chip.append(dot,document.createTextNode(livName));
-      legend.append(chip);
-    }
-    journey.append(summary,route,details,legend);
+    journey.append(summary,route,details);
     const section=el('section',undefined,'sr-cp-formation');
     const tools=el('div',undefined,'sr-cp-formation-tools');
     const caption=el('div');caption.append(el('h4','Train formation'),el('p','Front to rear · Real-life Indian Railways coach liveries · Select a coach for details.','sr-cp-meta'));
