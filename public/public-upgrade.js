@@ -23,10 +23,14 @@
     #sr-panel * { box-sizing:border-box; }
     #sr-panel .sr-layout { display:grid; grid-template-columns:218px minmax(0,1fr); gap:20px; align-items:start; }
     #sr-panel .sr-nav { display:flex; flex-direction:column; gap:6px; position:sticky; top:0; padding:10px; border-radius:16px; background:var(--sr-ui-card); border:1px solid var(--sr-ui-line); }
-    #sr-panel button { cursor:pointer; border:1px solid var(--sr-ui-line); padding:9px 13px; border-radius:10px; background:var(--sr-ui-control); color:var(--sr-ui-ink); font:600 13px var(--body,system-ui,sans-serif); }
-    #sr-panel button:disabled { cursor:not-allowed; opacity:.5; }
-    #sr-panel button.selected,#sr-panel button.primary { background:var(--sr-ui-primary); border-color:var(--sr-ui-primary); color:var(--sr-ui-primary-text); box-shadow:0 6px 18px rgba(217,83,30,.24); }
-    #sr-panel button.danger { background:#c62828; border-color:#c62828; color:#fff; }
+    #sr-panel button { cursor:pointer; border:1px solid var(--sr-ui-line); padding:9px 15px !important; min-height:40px !important; border-radius:10px !important; background:var(--sr-ui-control); color:var(--sr-ui-ink); font:700 13px/1.25 var(--display,var(--body,system-ui,sans-serif)) !important; letter-spacing:.01em; display:inline-flex; align-items:center; justify-content:center; gap:7px; box-shadow:0 2px 6px rgba(2,6,23,.10); transition:transform .16s ease,box-shadow .18s ease,background-color .18s ease,border-color .18s ease,filter .18s ease; }
+    #sr-panel button:hover:not(:disabled) { transform:translateY(-1px); border-color:var(--sr-ui-focus); box-shadow:0 6px 16px rgba(2,6,23,.18); }
+    #sr-panel button:active:not(:disabled) { transform:translateY(0); }
+    #sr-panel button:disabled { cursor:not-allowed; opacity:.5; transform:none !important; box-shadow:none !important; }
+    #sr-panel button.selected,#sr-panel button.primary { background:linear-gradient(135deg,var(--sr-ui-primary) 0%,var(--accent-strong,#c44412) 100%); border-color:var(--sr-ui-primary); color:var(--sr-ui-primary-text); box-shadow:0 6px 18px rgba(217,83,30,.28); }
+    #sr-panel button.primary:hover:not(:disabled),#sr-panel button.selected:hover:not(:disabled) { filter:brightness(1.07); box-shadow:0 9px 22px rgba(217,83,30,.38); }
+    #sr-panel button.danger { background:linear-gradient(135deg,#dc2626 0%,#a91c1c 100%); border-color:#ef4444; color:#fff; box-shadow:0 5px 15px rgba(185,28,28,.26); }
+    #sr-panel button.danger:hover:not(:disabled) { filter:brightness(1.09); border-color:#f87171; box-shadow:0 8px 20px rgba(185,28,28,.38); }
     #sr-panel .sr-nav button { text-align:left; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:11px 13px; border-radius:11px; border-color:transparent; background:transparent; }
     #sr-panel .sr-nav button:hover:not(.selected) { background:var(--sr-ui-hover); border-color:var(--sr-ui-line); }
     #sr-panel .sr-nav button .sr-nav-badge { font-size:10px; font-weight:700; opacity:.75; padding:2px 6px; border-radius:99px; background:var(--sr-ui-hover); color:var(--sr-ui-ink); }
@@ -40,7 +44,21 @@
     #sr-panel .sr-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
     #sr-panel .sr-field { display:flex; flex-direction:column; gap:5px; margin:8px 0; font-size:12px; font-weight:650; }
     #sr-panel .sr-field input,#sr-panel .sr-field select,#sr-panel .sr-field textarea { width:100%; min-width:0; padding:10px 12px; border-radius:10px; border:1px solid var(--sr-ui-line); background:var(--sr-ui-control); color:var(--sr-ui-ink); font:14px var(--body,system-ui,sans-serif); }
-    #sr-panel .sr-field input[type=checkbox] { width:auto; }
+    #sr-panel .sr-field input[type=checkbox] { width:18px !important; height:18px !important; flex:0 0 18px; margin:0; accent-color:var(--sr-ui-primary); cursor:pointer; }
+    #sr-panel .sr-check-field { display:flex !important; flex-direction:row !important; align-items:center !important; justify-content:flex-start !important; gap:11px !important; padding:11px 14px; margin:8px 0; border-radius:11px; border:1px solid var(--sr-ui-line); background:var(--sr-ui-control); cursor:pointer; text-transform:none !important; letter-spacing:normal !important; font:600 13.5px/1.4 var(--body,system-ui,sans-serif) !important; color:var(--sr-ui-ink) !important; transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease; }
+    #sr-panel .sr-check-field:hover { border-color:var(--sr-ui-focus); }
+    #sr-panel .sr-check-field:has(input:checked) { border-color:var(--sr-ui-primary); box-shadow:0 0 0 2px rgba(255,133,66,.16); }
+    #sr-panel .sr-check-field .sr-check-text { flex:1; min-width:0; }
+    #sr-panel .sr-range-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:8px 0 4px; }
+    #sr-panel .sr-range-row input[type=range] { flex:1 1 180px; min-width:140px; height:6px; cursor:pointer; accent-color:var(--sr-ui-primary); }
+    #sr-panel .sr-range-pill { font:700 12px/1 var(--mono,ui-monospace,monospace); padding:6px 10px; border-radius:8px; background:var(--sr-ui-primary); color:var(--sr-ui-primary-text); min-width:74px; text-align:center; }
+    #sr-panel .sr-preset-row { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0 2px; }
+    #sr-panel .sr-preset-row button { min-height:30px !important; padding:5px 10px !important; font-size:11.5px !important; border-radius:8px !important; }
+    #sr-panel .sr-match-badge { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:99px; font:700 11px/1.2 var(--mono,ui-monospace,monospace); }
+    #sr-panel .sr-match-badge.good { background:var(--sr-ui-good-bg); color:var(--sr-ui-good); }
+    #sr-panel .sr-match-badge.warn { background:var(--sr-ui-warn-bg); color:var(--sr-ui-warn); }
+    #sr-panel .sr-match-badge.bad { background:var(--sr-ui-error-bg); color:var(--sr-ui-error); }
+    #sr-panel .sr-match-badge.info { background:var(--sr-ui-info-bg); color:var(--sr-ui-info); }
     #sr-panel .sr-field textarea { min-height:80px; }
     #sr-panel .sr-note { color:var(--sr-ui-muted); font-size:12.5px; }
     #sr-panel .sr-error { color:var(--sr-ui-error); background:var(--sr-ui-error-bg); padding:11px 13px; border-radius:10px; margin:10px 0; border:1px solid rgba(180,35,44,.25); }
@@ -517,11 +535,18 @@
     return g;
   };
   const field = (label, value = '', kind = 'text') => {
+    if (kind === 'checkbox') {
+      const wrapper = el('label', undefined, 'sr-field sr-check-field');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = !!value;
+      wrapper.append(input, el('span', label, 'sr-check-text'));
+      return { wrapper, input };
+    }
     const wrapper = el('label', label, 'sr-field');
     const input = el(kind === 'textarea' ? 'textarea' : kind === 'select' ? 'select' : 'input');
     if (!['textarea', 'select'].includes(kind)) input.type = kind;
-    if (kind === 'checkbox') input.checked = !!value;
-    else if (kind !== 'select') input.value = value ?? '';
+    if (kind !== 'select') input.value = value ?? '';
     wrapper.append(input);
     return { wrapper, input };
   };
@@ -2005,8 +2030,112 @@
       exportButton.setAttribute('aria-expanded','false');
       toolbar.append(btn('Clear All Bookings',()=>clearAllBookings(stats.total),'danger'),exportButton);
       const clearEft=btn('Delete All EFT',()=>clearAdminData('eft',clearEft),'danger');
-      toolbar.append(clearEft);
-      out.append(toolbar,archive,el('p','Export a backup before clearing bookings. Deletion is permanent.','sr-note'));
+      const autoDelToggleBtn=btn('⏱ Auto-Delete Settings',()=>{
+        autoDelBox.hidden=!autoDelBox.hidden;
+        autoDelToggleBtn.setAttribute('aria-expanded',String(!autoDelBox.hidden));
+      });
+      autoDelToggleBtn.setAttribute('aria-expanded','true');
+      toolbar.append(clearEft,autoDelToggleBtn);
+
+      // Auto-Delete Bookings & EFT Card (tick/untick + adjustable hours slider bar)
+      const autoDelBox=el('div',undefined,'sr-card');
+      autoDelBox.style.borderLeft='4px solid var(--sr-ui-primary)';
+      autoDelBox.append(
+        el('h3','Automatic Old Data Cleanup (Auto-Delete)'),
+        el('p','Tick to automatically delete old Bookings and/or EFT records after your chosen number of hours. Adjust the slider bar anytime (1 hour to 7 days).','sr-note')
+      );
+      const adStatus=el('p','Loading auto-delete settings…','sr-note');
+      const adGrid=el('div',undefined,'sr-grid');
+
+      const fmtHours=h=>h>=24&&h%24===0?(h+' hrs ('+(h/24)+'d)'):h+' hrs';
+      function makeRetentionControl(title,checkboxLabel){
+        const box=el('div',undefined,'sr-card');
+        box.style.margin='0';
+        const chk=field(checkboxLabel,false,'checkbox');
+        const rangeRow=el('div',undefined,'sr-range-row');
+        const slider=el('input');slider.type='range';slider.min='1';slider.max='168';slider.step='1';slider.value='24';
+        const pill=el('span','24 hrs (1d)','sr-range-pill');
+        rangeRow.append(slider,pill);
+        const presets=el('div',undefined,'sr-preset-row');
+        const dueNote=el('p','','sr-note');
+        const sync=()=>{
+          const h=Number(slider.value)||24;
+          pill.textContent=fmtHours(h);
+          slider.disabled=!chk.input.checked;
+          box.style.borderColor=chk.input.checked?'var(--sr-ui-primary)':'var(--sr-ui-line)';
+        };
+        for(const hr of [6,12,24,48,72,168]){
+          const pb=btn(hr===168?'7d':hr+'h',()=>{chk.input.checked=true;slider.value=String(hr);sync();});
+          presets.append(pb);
+        }
+        chk.input.addEventListener('change',sync);
+        slider.addEventListener('input',sync);
+        box.append(el('strong',title),chk.wrapper,rangeRow,presets,dueNote);
+        sync();
+        return {box,chk,slider,dueNote,sync};
+      }
+
+      const adBookings=makeRetentionControl('Auto-Delete Bookings','Enable Auto-Delete for Old Bookings');
+      const adEft=makeRetentionControl('Auto-Delete EFT','Enable Auto-Delete for Old EFTs');
+      adGrid.append(adBookings.box,adEft.box);
+
+      const adFeedback=el('p','','sr-note');
+      const adSaveBtn=btn('Save Auto-Delete Settings',async()=>{
+        adSaveBtn.disabled=true;adRunBtn.disabled=true;
+        try{
+          const r=await api('/api/admin/auto-delete-settings','PUT',{
+            bookingsEnabled:adBookings.chk.input.checked,
+            bookingsHours:Number(adBookings.slider.value),
+            eftEnabled:adEft.chk.input.checked,
+            eftHours:Number(adEft.slider.value)
+          });
+          applyAutoDeleteState(r);
+          adFeedback.className='sr-good';
+          adFeedback.textContent='Saved! Auto-Delete Bookings: '+(r.bookingsEnabled?'ON ('+fmtHours(r.bookingsHours)+')':'OFF')+' • Auto-Delete EFT: '+(r.eftEnabled?'ON ('+fmtHours(r.eftHours)+')':'OFF');
+        }catch(e){adFeedback.className='sr-error';adFeedback.textContent=e.message||'Could not save settings.';}
+        finally{adSaveBtn.disabled=false;adRunBtn.disabled=false;}
+      },'primary');
+      const adRunBtn=btn('Run Cleanup Now',async()=>{
+        if(!adBookings.chk.input.checked&&!adEft.chk.input.checked)throw Error('Tick Auto-Delete Bookings and/or Auto-Delete EFT first.');
+        if(!confirm('Save these hours and immediately delete all records older than the selected limit?'))return;
+        adSaveBtn.disabled=true;adRunBtn.disabled=true;
+        try{
+          const r=await api('/api/admin/auto-delete-settings','PUT',{
+            bookingsEnabled:adBookings.chk.input.checked,
+            bookingsHours:Number(adBookings.slider.value),
+            eftEnabled:adEft.chk.input.checked,
+            eftHours:Number(adEft.slider.value),
+            runNow:true
+          });
+          applyAutoDeleteState(r);
+          const c=r.cleanup||{deletedBookings:0,deletedEft:0};
+          await changeTab('bookings');
+          showMessage($('sr-content'),'Cleanup complete: '+c.deletedBookings+' old bookings and '+c.deletedEft+' old EFTs deleted.',true);
+        }catch(e){adFeedback.className='sr-error';adFeedback.textContent=e.message||'Cleanup failed.';}
+        finally{adSaveBtn.disabled=false;adRunBtn.disabled=false;}
+      });
+
+      function applyAutoDeleteState(r){
+        adBookings.chk.input.checked=!!r.bookingsEnabled;
+        adBookings.slider.value=String(Math.min(168,Math.max(1,Number(r.bookingsHours)||24)));
+        adBookings.sync();
+        adBookings.dueNote.textContent=(r.bookingsEnabled?'ACTIVE':'OFF')+' • Deletes bookings created more than '+fmtHours(r.bookingsHours)+' ago ('+(r.dueBookings||0)+' currently older)';
+        adEft.chk.input.checked=!!r.eftEnabled;
+        adEft.slider.value=String(Math.min(168,Math.max(1,Number(r.eftHours)||24)));
+        adEft.sync();
+        adEft.dueNote.textContent=(r.eftEnabled?'ACTIVE':'OFF')+' • Deletes EFTs created more than '+fmtHours(r.eftHours)+' ago ('+(r.dueEft||0)+' currently older)';
+        const activeCount=(r.bookingsEnabled?1:0)+(r.eftEnabled?1:0);
+        autoDelToggleBtn.textContent=activeCount?'⏱ Auto-Delete: ON':'⏱ Auto-Delete: OFF';
+        adStatus.textContent=r.lastRunAt
+          ? 'Last auto-cleanup: '+formatIST(r.lastRunAt)+' ('+r.lastDeletedBookings+' bookings, '+r.lastDeletedEft+' EFTs removed)'
+          : 'Auto-cleanup runs automatically in the background every minute when enabled.';
+      }
+      autoDelBox.append(adStatus,adGrid,row(adSaveBtn,adRunBtn),adFeedback);
+      void api('/api/admin/auto-delete-settings').then(r=>{
+        if(autoDelBox.isConnected)applyAutoDeleteState(r);
+      }).catch(e=>{if(adStatus.isConnected)adStatus.textContent='Auto-delete settings unavailable: '+(e.message||e);});
+
+      out.append(toolbar,archive,autoDelBox,el('p','Export a backup before clearing bookings. Deletion is permanent.','sr-note'));
       const panel=el('div',undefined,'sr-card');
       const filters=el('div');filters.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;align-items:end;';
       const trainField=selectField('Filter by Train',
@@ -3191,12 +3320,22 @@
           if(isEx)card.style.borderColor='#c62828';
           const top=el('div');
           top.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;';
+          const headWrap=el('div');
+          headWrap.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
           const head=el('strong','#'+item.orderIndex+' · '+item.pdfTrainName+(item.runType?' ('+item.runType+')':'')+(isEx?' — EXCLUDED':''));
+          const badgeInfo=!item.trainId?['bad','✕ Unmatched — Pick Exact Train']
+            :item.directionMatch===false?['bad','⚠ Wrong Direction Train!']
+            :item.matchedBy==='saved'?['good','✓ Locked Mapping']
+            :item.matchedBy==='exact'?['good','✓ Exact Match']
+            :item.matchedBy==='manual'?['info','✓ Selected (Will Lock)']
+            :['warn','⚠ Fuzzy Match — Verify'];
+          const badge=el('span',badgeInfo[1],'sr-match-badge '+badgeInfo[0]);
+          headWrap.append(head,badge);
           const toggle=btn(isEx?'+ Re-include':'✕ Exclude from Cycle',()=>{
             if(isEx)excludedKeys.delete(item.key);else excludedKeys.add(item.key);
             renderPreview();
           },isEx?'':'danger');
-          top.append(head,toggle);
+          top.append(headWrap,toggle);
           const stopSummary=item.stops?.length
             ? item.stops.map(s=>s.station+' '+s.arrival+'–'+s.departure+' ('+s.haltMinutes+'m)').join(' | ')
             : 'Non-stop (Skip intermediate stations)';
@@ -3204,14 +3343,41 @@
             top,
             el('p',item.from+' '+item.departure+' → '+item.to+' '+item.arrival+' ('+item.minutes+' min)'+(item.originDay?' · +1 day':'')+' • Stops: '+stopSummary,'sr-note')
           );
-          // Train catalog mapping dropdown (pre-selected automatically; admin can override if needed)
-          const mapPicker=selectField('Matched Catalog Train',[{value:'',label:'— Select catalog train —'},...catalogTrains.map(t=>({value:t.id,label:t.id+' · '+t.name+' ('+t.from+' → '+t.to+')'}))],item.trainId||'');
-          mapPicker.input.disabled=isEx;
-          mapPicker.input.addEventListener('change',()=>{
-            manualOverrides[item.key]=mapPicker.input.value;
+          // Direction-grouped catalog train selector so UP/DOWN trains never get mixed up!
+          const mapWrap=el('label','Matched Catalog Train ('+item.from+' → '+item.to+')','sr-field');
+          const mapSelect=el('select');
+          const blankOpt=el('option','— Select exact catalog train —');blankOpt.value='';mapSelect.append(blankOpt);
+          const sameDirTrains=catalogTrains.filter(t=>String(t.from||'').toLowerCase()===String(item.from||'').toLowerCase()&&String(t.to||'').toLowerCase()===String(item.to||'').toLowerCase());
+          const otherDirTrains=catalogTrains.filter(t=>!sameDirTrains.includes(t));
+          if(sameDirTrains.length){
+            const og1=el('optgroup');og1.label='✓ Matching Direction ('+item.from+' → '+item.to+')';
+            for(const t of sameDirTrains){
+              const o=el('option',t.id+' · '+t.name);o.value=t.id;if(String(t.id)===String(item.trainId))o.selected=true;og1.append(o);
+            }
+            mapSelect.append(og1);
+          }
+          if(otherDirTrains.length){
+            const og2=el('optgroup');og2.label='⚠ Other Route / Direction (Verify carefully)';
+            for(const t of otherDirTrains){
+              const o=el('option',t.id+' · '+t.name+' ('+t.from+' → '+t.to+')');o.value=t.id;if(String(t.id)===String(item.trainId))o.selected=true;og2.append(o);
+            }
+            mapSelect.append(og2);
+          }
+          mapSelect.disabled=isEx;
+          mapSelect.addEventListener('change',async()=>{
+            const chosenId=mapSelect.value;
+            manualOverrides[item.key]=chosenId;
+            if(chosenId){
+              try{await api('/api/admin/cycle-timetable/save-mapping','POST',{direction:item.direction,pdfTrainName:item.pdfTrainName,trainId:chosenId});}
+              catch(err){console.warn('Cycle mapping lock:',err.message);}
+            }
             void runPreview(false);
           });
-          card.append(mapPicker.wrapper);
+          mapWrap.append(mapSelect);
+          card.append(mapWrap);
+          if(!isEx&&item.trainId&&item.directionMatch===false){
+            card.append(el('p','Warning: This catalog train’s base route does not match '+item.from+' → '+item.to+'. Please pick the correct direction train number from the top group.','sr-error'));
+          }
           if(!isEx&&item.blocked)card.append(el('p','Action needed: '+item.blocked,'sr-error'));
           if(!isEx&&item.correction&&(item.correction.bookings||item.correction.efts)){
             card.append(el('p',item.correction.bookings+' active bookings & '+item.correction.efts+' EFTs will receive updated timings.','sr-note'));

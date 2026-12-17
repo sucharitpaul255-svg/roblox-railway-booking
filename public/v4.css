@@ -1424,3 +1424,32 @@ button, a, input, select, textarea, summary {
   *, *:before, *:after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   .motion-control, .scroll-progress { display: none; }
 }
+
+/* Admin Portal V6.1 — Uniform crisp buttons, inline checkbox pills & sleek sliders */
+#sr-panel .sr-actions { align-items: center; gap: 9px; }
+#sr-panel button.primary { min-height: 40px !important; padding: 9px 16px !important; font-size: 13px !important; border-radius: 10px !important; }
+#sr-panel button.primary:after { display: none; }
+#sr-panel label.sr-check-field {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 11px !important;
+  font-family: var(--body) !important;
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  text-transform: none !important;
+  letter-spacing: normal !important;
+  color: var(--ink) !important;
+  margin: 8px 0 !important;
+}
+#sr-panel label.sr-check-field input[type="checkbox"] {
+  width: 18px !important;
+  height: 18px !important;
+  flex: 0 0 18px !important;
+  margin: 0 !important;
+}
+#sr-panel .sr-nav button { min-height: 42px !important; justify-content: space-between !important; box-shadow: none !important; }
+#sr-panel .sr-nav button.selected { box-shadow: 0 6px 18px rgba(217, 83, 30, 0.28) !important; }
+#sr-panel .sr-subtabs button { min-height: 36px !important; padding: 7px 14px !important; box-shadow: none !important; }
+#sr-panel .sr-subtabs button.selected { box-shadow: 0 4px 14px rgba(217, 83, 30, 0.24) !important; }
