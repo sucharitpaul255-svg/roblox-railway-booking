@@ -38,7 +38,7 @@
 .sr-cp-close:hover,.sr-cp-arrow:hover { border-color:var(--accent);color:var(--accent); }
 .sr-cp-button { padding:12px 18px;font-size:13px;font-weight:700;min-height:44px;white-space:nowrap; }
 .sr-cp-arrow:disabled,.sr-cp-button:disabled { opacity:.6;cursor:default; }
-.sr-cp-controls { display:grid;grid-template-columns:minmax(130px,1fr) minmax(180px,2.2fr) auto;align-items:end;gap:12px; }
+.sr-cp-controls { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px; }
 .sr-cp-controls label { display:flex;flex-direction:column;gap:7px;color:var(--muted);font-size:12px;font-weight:700;min-width:0; }
 .sr-cp-controls input,.sr-cp-controls select,.sr-cp-navigation select { box-sizing:border-box;min-width:0;width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--cp-surface);color:var(--ink);font:inherit;font-size:14px; }
 #sr-coach-positions .sr-cp-warning { display:flex;gap:10px;align-items:flex-start;border:1px solid #b7803d;border-radius:9px;background:#e6a74712;color:var(--ink);padding:11px 13px;font-size:12px;line-height:1.6;margin:16px 0 8px; }
@@ -129,8 +129,7 @@
 #sr-coach-positions .sr-cp-selected-description p { font-size:12px;line-height:1.5;color:var(--muted);margin:4px 0 0; }
 @media(max-width:720px) {
   #sr-coach-positions { max-height:94dvh;padding:14px; }
-  .sr-cp-controls { grid-template-columns:1fr 1fr; }.sr-cp-controls label:nth-child(2) { grid-row:2;grid-column:1/-1; }
-  .sr-cp-button { grid-row:1;grid-column:2; }
+  .sr-cp-controls { grid-template-columns:minmax(0,1fr) auto; }
   .sr-cp-formation-tools { padding:12px; }.sr-cp-navigation { width:100%; }.sr-cp-navigation select { flex:1;width:auto; }
   .sr-cp-track { margin:0 7px 8px; }.sr-cp-info { padding:10px;gap:8px; }
   .sr-cp-journey { padding:12px; }.sr-cp-head { margin-bottom:15px; }
@@ -144,7 +143,6 @@
   const el=(tag,txt,cls)=>{const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n;};
   const button=(text,cls)=>{const b=el('button',text,cls);b.type='button';return b;};
   const field=(label,control)=>{const n=el('label',label);n.append(control);return n;};
-  const date=el('input');date.type='date';
   const choice=el('select');choice.disabled=true;
   const refresh=button('Refresh','sr-cp-button');
   const close=button('×','sr-cp-close');close.setAttribute('aria-label','Close coach positions');
@@ -152,7 +150,7 @@
   const title=el('h2','Coach position');title.id='sr-cp-title';
   const head=el('header',undefined,'sr-cp-head');
   const headText=el('div');headText.append(title,el('p','Locate your coach before boarding.','sr-cp-meta'));head.append(headText,close);
-  const controls=el('div',undefined,'sr-cp-controls');controls.append(field('Journey date (IST)',date),field('Select train',choice),refresh);
+  const controls=el('div',undefined,'sr-cp-controls');controls.append(field('Select train',choice),refresh);
   const warning=el('p','Coach positions reflect the latest configured rake. Actual positions may differ or be reversed. Please check the coach-position display at the station before boarding.','sr-cp-warning');warning.setAttribute('role','note');
   const status=el('p','','sr-cp-status');status.setAttribute('role','status');
   const content=el('div',undefined,'sr-cp-content');
@@ -265,12 +263,12 @@
     select(selectedVehicle||vehicles.find(v=>v.passenger)?.id||frontId);
   }
   async function load(){
-    if(!dialog.open||!date.value)return;
-    const request=++sequence,day=date.value,selected=choice.value;
+    if(!dialog.open)return;
+    const request=++sequence,selected=choice.value;
     refresh.disabled=true;
     if(!trains.length)status.textContent='Loading coach positions…';
     try{
-      const response=await fetch('/api/public/coach-positions?'+new URLSearchParams({date:day}),{cache:'no-store'});
+      const response=await fetch('/api/public/coach-positions',{cache:'no-store'});
       if(!response.ok)throw Error('Coach positions are unavailable (HTTP '+response.status+'). Please refresh.');
       const data=await response.json();
       if(request!==sequence||!dialog.open)return;
@@ -278,13 +276,13 @@
       trains=data.trains;
       choice.replaceChildren();
       if(!trains.length){
-        const empty=el('option','No trains published');empty.value='';choice.append(empty);
+        const empty=el('option','No trains configured');empty.value='';choice.append(empty);
       }else{
         for(const t of trains){const opt=el('option',t.id+' · '+t.name);opt.value=String(t.id);choice.append(opt);}
         choice.value=trains.some(t=>String(t.id)===selected)?selected:String(trains[0].id);
       }
       choice.disabled=!trains.length;
-      status.textContent=trains.length?trains.length+' published trains · Updated '+new Date(data.updatedAt||Date.now()).toLocaleTimeString('en-GB',{timeZone:'Asia/Kolkata'})+' IST':'No trains are published for this journey date.';
+      status.textContent=trains.length?trains.length+' trains · Updated '+new Date(data.updatedAt||Date.now()).toLocaleTimeString('en-GB',{timeZone:'Asia/Kolkata'})+' IST':'No trains configured yet.';
       warning.textContent=data.notice||warning.textContent;
       render();
     }catch(error){
@@ -295,11 +293,9 @@
   launch.addEventListener('click',()=>{
     if(dialog.open)return;
     reset();dialog.dataset.theme=document.documentElement?.dataset?.theme==='dark'?'dark':'light';
-    date.value=document.getElementById('date')?.value||new Date(Date.now()+19800000).toISOString().slice(0,10);
     dialog.showModal();void load();clearInterval(timer);timer=setInterval(()=>{if(!document.hidden)void load();},30000);
   });
   close.addEventListener('click',()=>dialog.close());
-  date.addEventListener('change',()=>{reset();sequence++;refresh.disabled=false;if(date.value)void load();else status.textContent='Choose a journey date.';});
   choice.addEventListener('change',()=>{selectedVehicle='';render({force:true});content.querySelector('.sr-cp-rake')?.scrollTo({left:0});});
   refresh.addEventListener('click',load);
   dialog.addEventListener('close',()=>{clearInterval(timer);sequence++;});
