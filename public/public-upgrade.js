@@ -1587,16 +1587,38 @@
     const controls={};
     let formationOrder=Array.isArray(initial.coachOrder)?initial.coachOrder.map(id=>String(id).replace(/^SCBP(?=\d+$)/,'HCPV')):[];
     const formation=el('section',undefined,'sr-card');
-    formation.append(el('h3','Coach position order'),el('p','Arrange the coaches from the leading engine towards the rear. EOG and HCPV are non-passenger vehicles. A push-pull train automatically adds another engine at the rear.','sr-note'));
+    formation.append(el('h3','Coach position order'),el('p','EOG power cars are placed end-to-end automatically (EOG1 at the front next to the leading engine, EOG2 at the rear end of the coaches). Use the controls below to fine-tune any coach position.','sr-note'));
     const positionPicker=selectField('Select a coach to move',[],'');
     const formationPreview=el('div',undefined,'sr-formation-preview');
     const selectedIds=()=>Object.entries(controls).flatMap(([code,c])=>Array.from({length:Math.min(30,Math.max(0,Math.floor(Number(c.count.value)||0)))},(_,i)=>coachTypes[code].prefix+(i+1)));
+    const defaultFormation=ids=>{
+      const eogs=ids.filter(id=>id.startsWith('EOG'));
+      const passenger=ids.filter(id=>!id.startsWith('EOG')&&!id.startsWith('HCPV'));
+      const hcpvs=ids.filter(id=>id.startsWith('HCPV'));
+      return [...eogs.slice(0,1),...passenger,...hcpvs,...eogs.slice(1)];
+    };
     function renderFormation(reset=false,chosen=positionPicker.input.value){
       const ids=selectedIds(),valid=new Set(ids);
       const order=reset?[]:formationOrder.filter(id=>valid.has(id));
-      const missing=ids.filter(id=>!order.includes(id));
-      formationOrder=[...missing.filter(id=>id.startsWith('EOG')),...order,...missing.filter(id=>!id.startsWith('EOG'))];
-      if(reset||!order.length)formationOrder=[...ids.filter(id=>id.startsWith('EOG')),...ids.filter(id=>!id.startsWith('EOG')&&!id.startsWith('HCPV')),...ids.filter(id=>id.startsWith('HCPV'))];
+      if(reset||!order.length){
+        formationOrder=defaultFormation(ids);
+      }else{
+        const missing=ids.filter(id=>!order.includes(id));
+        if(!missing.length){
+          formationOrder=order;
+        }else{
+          const missEogs=missing.filter(id=>id.startsWith('EOG'));
+          const missPass=missing.filter(id=>!id.startsWith('EOG')&&!id.startsWith('HCPV'));
+          const missHcpv=missing.filter(id=>id.startsWith('HCPV'));
+          const hasFrontEog=order[0]?.startsWith('EOG');
+          const frontAdd=hasFrontEog?[]:missEogs.slice(0,1);
+          const rearAdd=hasFrontEog?missEogs:missEogs.slice(1);
+          // Insert newly added passenger/HCPV coaches before any trailing rear EOGs
+          let splitAt=order.length;
+          while(splitAt>(hasFrontEog?1:0)&&order[splitAt-1].startsWith('EOG'))splitAt--;
+          formationOrder=[...frontAdd,...order.slice(0,splitAt),...missPass,...missHcpv,...order.slice(splitAt),...rearAdd];
+        }
+      }
       positionPicker.input.replaceChildren(...formationOrder.map((id,index)=>{
         const o=el('option',(index+1)+'. '+id);o.value=id;o.selected=id===chosen;return o;
       }));
