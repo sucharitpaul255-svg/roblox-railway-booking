@@ -205,6 +205,8 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     );
 
   `);
+  try{db.exec("ALTER TABLE swift_whats_new_v1 ADD COLUMN color TEXT DEFAULT 'orange'");}catch{}
+  try{db.exec("ALTER TABLE swift_whats_new_v1 ADD COLUMN updated_at TEXT");}catch{}
   // Content-addressed photos keep catalog payloads small and prevent the
   // old data:image/base64 catalog-bloat issue from recurring.
   db.prepare("INSERT OR IGNORE INTO swift_settings(key,value) VALUES('pdf_qr_secret',?)")
@@ -3930,11 +3932,26 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       };
     }
 
+    const whatsNewColorName=num=>{
+      const n=Number(num);
+      if(n===0x2563eb)return 'blue';
+      if(n===0x16a34a)return 'green';
+      if(n===0x7c3aed)return 'purple';
+      return 'orange';
+    };
+    const parseDiscordMessageLink=raw=>{
+      const m=/^https:\/\/(?:www\.|canary\.|ptb\.)?discord(?:app)?\.com\/channels\/(\d{16,22})\/(\d{16,22})\/(\d{16,22})\/?$/.exec(String(raw||'').trim());
+      if(!m||m[1]!==String(env.DISCORD_GUILD_ID))fail(400,'Paste a valid Discord message link from the Swift Rail server.');
+      return {channelId:m[2],messageId:m[3]};
+    };
+    const extractRoleMentions=content=>[...new Set([...String(content||'').matchAll(/<@&(\d{16,22})>/g)].map(m=>m[1]))].slice(0,10);
+
     if(p==='/api/admin/whats-new/options'&&req.method==='GET'){
       await auth(req,true);
       const features=buildWhatsNewFeatures();
-      const history=db.prepare('SELECT id,created_at,actor,title,feature_ids,channel_id,role_ids,status,message_id FROM swift_whats_new_v1 ORDER BY created_at DESC LIMIT 15').all().map(r=>({
-        id:r.id,createdAt:r.created_at,actor:r.actor,title:r.title,
+      const history=db.prepare('SELECT id,created_at,updated_at,actor,title,feature_ids,channel_id,role_ids,description,color,status,message_id FROM swift_whats_new_v1 ORDER BY created_at DESC LIMIT 20').all().map(r=>({
+        id:r.id,createdAt:r.created_at,updatedAt:r.updated_at||null,actor:r.actor,title:r.title,
+        description:r.description||'',color:r.color||'orange',
         featureIds:JSON.parse(r.feature_ids||'[]'),channelId:r.channel_id,
         roleIds:timetableRoleIds(r.role_ids),status:r.status,messageId:r.message_id||null
       }));
@@ -3961,6 +3978,32 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const built=buildWhatsNewEmbed(input,features);
       return send(res,200,{ok:true,...built,characterCount:built.embed.description.length});
     }
+    if(p==='/api/admin/whats-new/fetch'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const {channelId,messageId}=parseDiscordMessageLink(input.link);
+      const channel=await discordRequest('/channels/'+channelId);
+      if(String(channel.guild_id)!==String(env.DISCORD_GUILD_ID))fail(400,'Choose a message from the configured Swift Rail server.');
+      const [msg,bot]=await Promise.all([
+        discordRequest('/channels/'+channelId+'/messages/'+messageId),
+        discordRequest('/users/@me')
+      ]);
+      if(String(msg.author?.id)!==String(bot.id))fail(400,'Only messages sent by this Swift Rail bot can be edited.');
+      const prior=msg.embeds?.[0];
+      if(!prior)fail(400,'The linked Discord message does not contain an embed.');
+      const existing=db.prepare('SELECT id,feature_ids,color FROM swift_whats_new_v1 WHERE channel_id=? AND message_id=?').get(channelId,messageId);
+      return send(res,200,{
+        ok:true,
+        id:existing?.id||null,
+        channelId,messageId,
+        channelName:channel.name||channelId,
+        title:String(prior.title||"✨ SWIFT RAIL | WHAT'S NEW UPDATE"),
+        description:String(prior.description||''),
+        color:existing?.color||whatsNewColorName(prior.color),
+        roleIds:extractRoleMentions(msg.content),
+        featureIds:existing?JSON.parse(existing.feature_ids||'[]'):[]
+      });
+    }
     if(p==='/api/admin/whats-new/send'&&req.method==='POST'){
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req);
@@ -3975,6 +4018,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!channel||roles.some(id=>!available.roles.some(r=>r.id===id)))fail(400,'Selected Discord channel or role is not in the configured server.');
       const id=crypto.randomBytes(16).toString('hex');
       const nowIso=new Date().toISOString();
+      const colorName=['orange','blue','green','purple'].includes(String(input.color||''))?String(input.color):'orange';
       const embed={...built.embed,timestamp:nowIso};
       const content=roles.map(r=>'<@&'+r+'>').join(' ');
       const posted=await discordRequest('/channels/'+encodeURIComponent(channelId)+'/messages',{
@@ -3991,12 +4035,97 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       try{
         setSetting('whats_new_channel_id',channelId);
         setSetting('whats_new_role_ids',roles.join(','));
-        db.prepare("INSERT INTO swift_whats_new_v1(id,created_at,actor,title,feature_ids,channel_id,role_ids,description,status,message_id) VALUES(?,?,?,?,?,?,?,?,'sent',?)")
-          .run(id,nowIso,String(admin.user.id),embed.title,JSON.stringify(built.featureIds),channelId,roles.join(','),embed.description,posted.id);
+        db.prepare("INSERT INTO swift_whats_new_v1(id,created_at,updated_at,actor,title,feature_ids,channel_id,role_ids,description,color,status,message_id) VALUES(?,?,?,?,?,?,?,?,?,?,'sent',?)")
+          .run(id,nowIso,null,String(admin.user.id),embed.title,JSON.stringify(built.featureIds),channelId,roles.join(','),embed.description,colorName,posted.id);
         audit(admin,'Published What\'s New update to #'+channel.name+' ('+built.itemCount+' items) • msg '+posted.id);
         db.exec('COMMIT');
       }catch(error){db.exec('ROLLBACK');throw error;}
       return send(res,200,{ok:true,id,status:'sent',messageId:posted.id,channelName:channel.name});
+    }
+    if(p==='/api/admin/whats-new/edit'&&req.method==='PUT'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      let channelId=String(input.channelId||'').trim();
+      let messageId=String(input.messageId||'').trim();
+      let existing=input.id?db.prepare('SELECT * FROM swift_whats_new_v1 WHERE id=?').get(String(input.id)):null;
+      if(existing){
+        if(existing.status==='deleted')fail(409,'This message was already deleted from Discord.');
+        channelId=existing.channel_id;
+        messageId=existing.message_id;
+      }else if(input.link){
+        const parsed=parseDiscordMessageLink(input.link);
+        channelId=parsed.channelId;messageId=parsed.messageId;
+        existing=db.prepare('SELECT * FROM swift_whats_new_v1 WHERE channel_id=? AND message_id=?').get(channelId,messageId);
+      }else if(snowflake(channelId)&&snowflake(messageId)){
+        existing=db.prepare('SELECT * FROM swift_whats_new_v1 WHERE channel_id=? AND message_id=?').get(channelId,messageId);
+      }
+      if(!snowflake(channelId)||!snowflake(messageId))fail(400,'Select a sent What\'s New message or paste a valid Discord message link.');
+      const roles=Array.isArray(input.roleIds)?[...new Set(input.roleIds.map(String))]:[];
+      if(roles.length>10||roles.some(id=>!snowflake(id)||id===env.DISCORD_GUILD_ID))fail(400,'Select up to 10 valid server roles (cannot ping @everyone).');
+      const features=buildWhatsNewFeatures();
+      const built=buildWhatsNewEmbed(input,features);
+      const available=await announcementChoices();
+      if(roles.some(id=>!available.roles.some(r=>r.id===id)))fail(400,'One or more selected roles are not in the configured server.');
+      const channel=await discordRequest('/channels/'+channelId);
+      if(String(channel.guild_id)!==String(env.DISCORD_GUILD_ID))fail(400,'Choose a message from the configured Swift Rail server.');
+      const route='/channels/'+channelId+'/messages/'+messageId;
+      const [oldMsg,bot]=await Promise.all([discordRequest(route),discordRequest('/users/@me')]);
+      if(String(oldMsg.author?.id)!==String(bot.id))fail(400,'Only messages sent by this Swift Rail bot can be edited.');
+      const embed={...built.embed};
+      if(oldMsg.embeds?.[0]?.timestamp)embed.timestamp=oldMsg.embeds[0].timestamp;
+      else embed.timestamp=new Date().toISOString();
+      const content=roles.map(r=>'<@&'+r+'>').join(' ');
+      await discordRequest(route,{
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          content,embeds:[embed],
+          allowed_mentions:{parse:[],roles,users:[],replied_user:false}
+        })
+      });
+      const nowIso=new Date().toISOString();
+      const colorName=['orange','blue','green','purple'].includes(String(input.color||''))?String(input.color):'orange';
+      const savedId=existing?.id||crypto.randomBytes(16).toString('hex');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        if(existing){
+          db.prepare("UPDATE swift_whats_new_v1 SET title=?,feature_ids=?,role_ids=?,description=?,color=?,updated_at=?,status='sent' WHERE id=?")
+            .run(embed.title,JSON.stringify(built.featureIds),roles.join(','),embed.description,colorName,nowIso,existing.id);
+        }else{
+          db.prepare("INSERT INTO swift_whats_new_v1(id,created_at,updated_at,actor,title,feature_ids,channel_id,role_ids,description,color,status,message_id) VALUES(?,?,?,?,?,?,?,?,?,?,'sent',?)")
+            .run(savedId,nowIso,nowIso,String(admin.user.id),embed.title,JSON.stringify(built.featureIds),channelId,roles.join(','),embed.description,colorName,messageId);
+        }
+        audit(admin,'Edited What\'s New update in #'+(channel.name||channelId)+' • msg '+messageId);
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,id:savedId,status:'edited',channelId,messageId,channelName:channel.name||channelId});
+    }
+    if(p==='/api/admin/whats-new/message'&&req.method==='DELETE'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      let existing=input.id?db.prepare('SELECT * FROM swift_whats_new_v1 WHERE id=?').get(String(input.id)):null;
+      let channelId=existing?.channel_id||String(input.channelId||'').trim();
+      let messageId=existing?.message_id||String(input.messageId||'').trim();
+      if(!snowflake(channelId)||!snowflake(messageId))fail(400,'Invalid Discord message reference.');
+      const channel=await discordRequest('/channels/'+channelId);
+      if(String(channel.guild_id)!==String(env.DISCORD_GUILD_ID))fail(400,'Message must belong to the configured Swift Rail server.');
+      const route='/channels/'+channelId+'/messages/'+messageId;
+      try{
+        const [oldMsg,bot]=await Promise.all([discordRequest(route),discordRequest('/users/@me')]);
+        if(String(oldMsg.author?.id)!==String(bot.id))fail(400,'Only messages sent by this Swift Rail bot can be deleted here.');
+        await discordRequest(route,{method:'DELETE'});
+      }catch(err){
+        if(!/HTTP 404/i.test(String(err?.message||'')))throw err;
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        if(existing){
+          db.prepare("UPDATE swift_whats_new_v1 SET status='deleted',updated_at=? WHERE id=?").run(new Date().toISOString(),existing.id);
+        }
+        audit(admin,'Deleted What\'s New Discord message in #'+(channel.name||channelId)+' • msg '+messageId);
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,status:'deleted',channelId,messageId,channelName:channel.name||channelId});
     }
 
     if(p==='/api/admin/timetable/discord-config'&&req.method==='GET'){
