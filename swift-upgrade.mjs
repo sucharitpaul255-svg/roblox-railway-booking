@@ -472,14 +472,33 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     return new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(epoch)).replace(',','')+' IST';
   }
   const formatJourneyDate=value=>new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',weekday:'long',day:'2-digit',month:'long',year:'numeric'}).format(new Date(value+'T00:00:00+05:30'));
+  const formatJourneyRange=(start,end)=>{
+    if(!start)return 'Follow the published timetable.';
+    if(end&&end!==start)return formatJourneyDate(start)+' – '+formatJourneyDate(end);
+    return formatJourneyDate(start);
+  };
+  function parseJourneyRange(rawStart,rawEnd,required=false){
+    const journeyDate=String(rawStart||'').trim();
+    let journeyEndDate=String(rawEnd||'').trim();
+    if(required&&!validDay(journeyDate))fail(400,'Choose a valid journey date.');
+    if(journeyDate&&!validDay(journeyDate))fail(400,'Choose a valid journey start date.');
+    if(journeyEndDate){
+      if(!journeyDate)fail(400,'Choose a journey start date before selecting an end date.');
+      if(!validDay(journeyEndDate))fail(400,'Choose a valid journey end date.');
+      if(journeyEndDate<journeyDate)fail(400,'Journey end date must be on or after the start date.');
+      if(journeyEndDate===journeyDate)journeyEndDate='';
+    }
+    return {journeyDate,journeyEndDate};
+  }
   // One source of truth for preview and real Discord messages.
   function buildBookingAnnouncement(isNowOpen,schedule=null){
     const window=!!schedule&&Number.isFinite(schedule.openAt)&&Number.isFinite(schedule.closeAt)&&schedule.openAt<schedule.closeAt;
+    const journeyText=formatJourneyRange(schedule?.journeyDate,schedule?.journeyEndDate);
     const description=isNowOpen?[
       '**Swift Rail ticket bookings are now OPEN!** 🚆\nYour next railway adventure starts here.',
       '🎟️ Pick your favourite train, choose your coach and reserve your free virtual ticket. Make every journey feel like a real railway adventure!',
       window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 **Closing time:** Not scheduled. Follow official updates.',
-      '📅 **Select Date of Journey:** '+(schedule?.journeyDate?formatJourneyDate(schedule.journeyDate):'Follow the published timetable.'),
+      '📅 **Select Date of Journey:** '+journeyText,
       '🔁 **Plan your round trip**\nBook both Walton → Milindagar and Milindagar → Walton services to enjoy the complete Swift Rail experience. You may book more than one ticket for distinct journeys, subject to availability.',
       '⚡ **Live Automatic Seat Allotment**\nAvailable seats are assigned instantly. Normal bookings do not require manual pending approval. Eligible passengers may receive RAC or Waiting List when confirmed seats are unavailable.',
       '📋 **Final Reservation Chart**\nRAC and Waiting List are reviewed at chart preparation against available berths. Confirmation is not guaranteed. Check PNR Status and download a fresh PDF after chart preparation. Individual services may stop accepting bookings before the global window closes.',
@@ -490,7 +509,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     ].join('\n\n'):[
       '**Swift Rail virtual ticket booking is now CLOSED.** 🔒',
       window?'🕒 **Booking opens:** '+bookingAnnouncementDate(schedule.openAt)+'\n🔒 **Booking closes:** '+bookingAnnouncementDate(schedule.closeAt):'🕒 The booking window has been closed manually.',
-      '📅 **Select Date of Journey:** '+(schedule?.journeyDate?formatJourneyDate(schedule.journeyDate):'Follow the published timetable.'),
+      '📅 **Select Date of Journey:** '+journeyText,
       '🎟️ General reservations are currently unavailable. Authorized staff may still book Duty Pass tickets, subject to train availability and departure cutoff. Existing tickets remain subject to their reservation status. RAC and Waiting List passengers should check their latest PNR after chart preparation.',
       '🔔 Enable Discord Direct Messages for ticket updates. If unavailable, use **/myticket** in a server channel where application commands are enabled.',
       '📢 Please follow this channel for the next booking announcement.',
@@ -2384,20 +2403,21 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(req.method!=='POST')fail(405,'POST required.');
       const admin=await auth(req,true);csrf(req,admin);
       const input=await body(req);let schedule=null;
+      const range=parseJourneyRange(input?.journeyDate,input?.journeyEndDate,false);
       if(input?.mode==='scheduled'){
         const openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
         if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt)fail(400,'Choose valid opening and closing times (IST).');
-        const journeyDate=String(input.journeyDate||'');if(journeyDate&&!validDay(journeyDate))fail(400,'Choose a valid journey date.');
-        schedule={openAt,closeAt,journeyDate};
+        schedule={openAt,closeAt,...range};
       }else if(input?.mode!=='manual')fail(400,'Choose manual or scheduled preview.');
-      else if(input.journeyDate){if(!validDay(input.journeyDate))fail(400,'Choose a valid journey date.');schedule={journeyDate:input.journeyDate};}
+      else if(range.journeyDate){schedule=range;}
       // No setting changes, audit writes or Discord calls.
       return send(res,200,{opening:buildBookingAnnouncement(true,schedule),closing:buildBookingAnnouncement(false,schedule),roleId:announceSetting('announce_role_id'),channelId:announceSetting('announce_channel_id')});
     }
     if(p==='/api/admin/booking-schedule'&&req.method==='PUT'){
       const admin=await auth(req,true);csrf(req,admin);
-      const input=await body(req),openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes),journeyDate=String(input.journeyDate||'');
-      if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt||!validDay(journeyDate))fail(400,'Choose valid IST times and a journey date.');
+      const input=await body(req),openAt=parseISTDateTime(input.opens),closeAt=parseISTDateTime(input.closes);
+      if(!Number.isFinite(openAt)||!Number.isFinite(closeAt)||closeAt<=openAt)fail(400,'Choose valid IST opening and closing times.');
+      const {journeyDate,journeyEndDate}=parseJourneyRange(input.journeyDate,input.journeyEndDate,true);
       if(scheduleAnnouncing)fail(409,'A scheduled announcement is being processed. Please retry.');
       const rows=bookingSchedules(),existing=input.id?rows.find(row=>row.id===input.id):null,now=Date.now();
       if(input.id&&!existing)fail(404,'Schedule not found.');
@@ -2406,7 +2426,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(existing&&existing.openAttempted&&openAt>now)fail(400,'An already announced opening cannot be moved into the future.');
       if(existing&&existing.closeAt>now&&closeAt<=now)fail(400,'Use Cancel schedule to stop an active window.');
       if(!existing?.cancelledAt&&rows.some(row=>row.id!==existing?.id&&!row.cancelledAt&&openAt<row.closeAt&&closeAt>row.openAt))fail(409,'Booking schedules cannot overlap.');
-      const schedule={...existing,id:existing?.id||crypto.randomUUID(),opens:String(input.opens),closes:String(input.closes),openAt,closeAt,journeyDate};
+      const schedule={...existing,id:existing?.id||crypto.randomUUID(),opens:String(input.opens),closes:String(input.closes),openAt,closeAt,journeyDate,journeyEndDate};
       db.exec('BEGIN IMMEDIATE');
       try{
         saveBookingSchedules(existing?rows.map(row=>row.id===existing.id?schedule:row):[...rows,schedule]);
@@ -2439,11 +2459,10 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       scheduleAnnouncing=true;
       try{
         if(input.legacy){
-          const journeyDate=String(input.journeyDate||'');
-          if(!validDay(journeyDate))fail(400,'Choose a valid journey date.');
+          const range=parseJourneyRange(input.journeyDate,input.journeyEndDate,true);
           const match=/^https:\/\/(?:www\.|canary\.|ptb\.)?discord(?:app)?\.com\/channels\/(\d{16,22})\/(\d{16,22})\/(\d{16,22})\/?$/.exec(String(input.link||'').trim());
           if(!match||match[1]!==String(env.DISCORD_GUILD_ID))fail(400,'Paste a Discord message link from the Swift Rail server.');
-          await editBookingEmbed(match[2],match[3],null,{journeyDate},true);
+          await editBookingEmbed(match[2],match[3],null,range,true);
           audit(admin,'Edited existing legacy booking announcement '+match[3]);
           return send(res,200,{ok:true,edited:1});
         }
@@ -2469,8 +2488,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       const changed=isOpen()!==b.open;
       const wasScheduled=scheduledClosure();
       if(scheduleAnnouncing)fail(409,'A scheduled announcement is being processed. Please retry.');
-      const journeyDate=String(b.journeyDate||'');
-      if(journeyDate&&!validDay(journeyDate))fail(400,'Choose a valid journey date.');
+      const range=parseJourneyRange(b.journeyDate,b.journeyEndDate,false);
       db.exec('BEGIN IMMEDIATE');
       try{
         setSetting('booking_open',b.open?'1':'0');
@@ -2487,7 +2505,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
       if(!snowflake(channel)||!snowflake(role))
         return send(res,200,{open:b.open,announcement:'not_configured',message:'Booking status updated. Set an announcement channel and role in Settings to notify Discord.'});
       try{
-        const posted=await postBookingAnnouncement(b.open,channel,role,{journeyDate});
+        const posted=await postBookingAnnouncement(b.open,channel,role,range);
         audit(s,`Discord ${b.open?'open':'close'} announcement posted to ${channel}`);
         return send(res,200,{open:b.open,announcement:'sent',messageId:posted.id||null});
       }catch(error){
