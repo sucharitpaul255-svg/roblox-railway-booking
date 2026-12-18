@@ -640,7 +640,7 @@
     { id: 'fleet', label: 'Fleet & Network', items: [['trains', 'Trains'], ['stations', 'Stations']] },
     { id: 'bookings-hub', label: 'Bookings & Queue', items: [['bookings', 'All Bookings'], ['pending', 'Pending'], ['queue', 'RAC / WL'], ['auto-confirm', 'Auto Confirm']] },
     { id: 'controls', label: 'Controls & Charts', items: [['booking-status', 'OPEN / CLOSED'], ['regret-switchboard', 'REGRET'], ['automation', 'Chart Automation']] },
-    { id: 'schedule', label: 'Timetable & Alerts', items: [['timetable', 'Timetable Import'], ['cycle-import', 'Cycle Import'], ['publish-schedule', 'Publish Schedule'], ['halt-time', 'Edit Halt Time'], ['train-booking-notice', 'Booking Notice']] },
+    { id: 'schedule', label: 'Timetable & Alerts', items: [['timetable', 'Timetable Import'], ['cycle-import', 'Cycle Import'], ['publish-schedule', 'Publish Schedule'], ['halt-time', 'Edit Halt Time'], ['train-booking-notice', 'Booking Notice'], ['whats-new', "What's New"]] },
     { id: 'site', label: 'Site & Content', items: [['destinations', 'Destinations'], ['faqs', 'FAQs'], ['meals', 'Meals'], ['settings', 'Settings']] },
     { id: 'audit', label: 'Audit Log', items: [['audit', 'Audit Log']] }
   ];
@@ -705,6 +705,7 @@
         case 'cycle-import': return await cycleImport(request);
         case 'publish-schedule': return await publishTrainSchedule(request);
         case 'train-booking-notice': return await trainBookingNotice(request);
+        case 'whats-new': return await whatsNewUpdate(request);
         case 'halt-time': return await haltTimeEditor(request);
         case 'auto-confirm': return autoConfirm();
         case 'audit': return await audit(request);
@@ -726,7 +727,8 @@
       btn('Booking Status', () => changeTab('booking-status')),
       btn('Chart Automation', () => changeTab('automation')),
       btn('Import Timetable', () => changeTab('timetable')),
-      btn('Cycle Import', () => changeTab('cycle-import'), 'primary')
+      btn('Cycle Import', () => changeTab('cycle-import'), 'primary'),
+      btn("✨ What's New Update", () => changeTab('whats-new'), 'primary')
     ));
     out.append(btn('Export Catalog Backup', () => {
       const u = URL.createObjectURL(new Blob([JSON.stringify(catalog,null,2)],{type:'application/json'}));
@@ -3024,6 +3026,293 @@
           });
           resultArea.insertBefore(editor,resultArea.children[1]||null);
         }
+  }
+
+  async function whatsNewUpdate(request){
+    page("What's New Update").append(el('p','Loading live passenger features and Discord channels…','sr-note'));
+    const data=await api('/api/admin/whats-new/options');
+    if(request!==version)return;
+    const out=page("What's New Update");
+    out.append(el('p','Automatically drafts clear, passenger-friendly Discord release notes showing what changed on the website and exact steps on where to find each feature. Just choose the updates, pick your Discord channel & role ping, and send.','sr-note'));
+
+    const features=Array.isArray(data.features)?data.features:[];
+    const unannounced=features.filter(f=>!f.announced);
+    // Default selection: auto-pick up to the 3 newest unannounced passenger features
+    const selectedIds=new Set(unannounced.slice(0,3).map(f=>f.id));
+    if(!selectedIds.size&&features.length)selectedIds.add(features[0].id);
+    const customItems=[];
+    let manualDescription='';
+
+    // --- Step 1: Auto-Detected Passenger Updates ---
+    const featCard=el('div',undefined,'sr-card');
+    featCard.append(el('h3','1. Passenger Updates (Auto-Detected from Website)'));
+    const featStats=el('p','','sr-note');
+    const featGrid=el('div');
+    featGrid.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px;margin:10px 0;';
+
+    function renderFeatureList(){
+      featStats.textContent=selectedIds.size+' selected • '+unannounced.length+' unannounced (NEW) passenger features available';
+      featGrid.replaceChildren();
+      for(const f of features){
+        const checked=selectedIds.has(f.id);
+        const card=el('label');
+        card.style.cssText='display:flex;align-items:flex-start;gap:10px;padding:12px;border-radius:12px;border:1px solid '+(checked?'var(--sr-ui-primary)':'var(--sr-ui-line)')+';background:'+(checked?'var(--sr-ui-info-bg)':'var(--sr-ui-control)')+';cursor:pointer;text-transform:none;letter-spacing:normal;';
+        const cb=el('input');cb.type='checkbox';cb.checked=checked;
+        cb.style.cssText='width:18px;height:18px;flex:0 0 18px;margin:2px 0 0;accent-color:var(--sr-ui-primary);cursor:pointer;';
+        cb.addEventListener('change',()=>{
+          if(cb.checked)selectedIds.add(f.id);else selectedIds.delete(f.id);
+          manualDescription='';
+          renderFeatureList();schedulePreview();
+        });
+        const body=el('div');body.style.cssText='flex:1;min-width:0;display:grid;gap:5px;';
+        const topLine=el('div');topLine.style.cssText='display:flex;align-items:center;gap:7px;flex-wrap:wrap;';
+        const titleEl=el('strong',f.icon+' '+f.title);titleEl.style.fontSize='13.5px';
+        const badge=el('span',f.announced?'✓ Announced':'✨ NEW','sr-match-badge '+(f.announced?'info':'good'));
+        topLine.append(titleEl,badge);
+        const desc=el('p',f.summary,'sr-note');desc.style.cssText='margin:0;line-height:1.45;';
+        const where=el('p','📍 Where: '+f.whereToFind.replace(/\*\*/g,''),'sr-note');
+        where.style.cssText='margin:0;font-weight:650;color:var(--sr-ui-ink);font-size:12px;';
+        body.append(topLine,desc,where);
+        card.append(cb,body);
+        featGrid.append(card);
+      }
+    }
+    featCard.append(
+      featStats,
+      row(
+        btn('✨ Select New (Unannounced)',()=>{
+          selectedIds.clear();
+          for(const f of unannounced)selectedIds.add(f.id);
+          manualDescription='';renderFeatureList();schedulePreview();
+        },'primary'),
+        btn('Select All',()=>{
+          for(const f of features)selectedIds.add(f.id);
+          manualDescription='';renderFeatureList();schedulePreview();
+        }),
+        btn('Clear Selection',()=>{
+          selectedIds.clear();manualDescription='';renderFeatureList();schedulePreview();
+        })
+      ),
+      featGrid
+    );
+
+    // --- Step 2: Add Custom Passenger Update (Auto-Formatted) ---
+    const customCard=el('div',undefined,'sr-card');
+    customCard.append(
+      el('h3','2. Add Custom Website Update (Optional)'),
+      el('p','Want to announce a brand-new change not listed above? Just enter the feature name, where passengers can find it, and a short line — it will be formatted automatically into the Discord embed.','sr-note')
+    );
+    const customList=el('div');customList.style.cssText='display:grid;gap:10px;margin:10px 0;';
+    function renderCustomItems(){
+      customList.replaceChildren();
+      customItems.forEach((item,idx)=>{
+        const box=el('div',undefined,'sr-card');
+        box.style.margin='0';
+        const tField=field('Feature Name',item.title);
+        tField.input.placeholder='e.g. Live Train Platform Display';
+        tField.input.maxLength=100;
+        const wField=field('Where to find it on website',item.whereToFind);
+        wField.input.placeholder='e.g. Home Page → Search Bar → Platform Display';
+        wField.input.maxLength=220;
+        const dField=field('What it does (passenger-friendly note)',item.details,'textarea');
+        dField.input.placeholder='e.g. Passengers can now see platform numbers before boarding.';
+        dField.input.maxLength=420;
+        const syncCustom=()=>{
+          item.title=tField.input.value;item.whereToFind=wField.input.value;item.details=dField.input.value;
+          manualDescription='';schedulePreview();
+        };
+        for(const inp of [tField.input,wField.input,dField.input])inp.addEventListener('input',syncCustom);
+        box.append(
+          grid(tField.wrapper,wField.wrapper),
+          dField.wrapper,
+          row(btn('✕ Remove',()=>{customItems.splice(idx,1);manualDescription='';renderCustomItems();schedulePreview();},'danger'))
+        );
+        customList.append(box);
+      });
+    }
+    customCard.append(
+      customList,
+      row(btn('+ Add Custom Update',()=>{
+        if(customItems.length>=12)throw Error('Maximum 12 custom updates per announcement.');
+        customItems.push({title:'',whereToFind:'',details:''});
+        renderCustomItems();
+      }))
+    );
+
+    // --- Step 3: Discord Channel, Ping & Style ---
+    const configCard=el('div',undefined,'sr-card');
+    configCard.append(el('h3','3. Discord Channel, Ping & Style'));
+    const titleField=field('Announcement Title',"✨ SWIFT RAIL | WHAT'S NEW UPDATE");
+    titleField.input.maxLength=220;
+    const colorField=selectField('Embed Accent Color',[
+      {value:'orange',label:'Swift Rail Orange'},
+      {value:'blue',label:'Royal Blue'},
+      {value:'green',label:'Emerald Green'},
+      {value:'purple',label:'Royal Purple'}
+    ],'orange');
+    const channel=selectField('Send update to Discord channel',[
+      {value:'',label:'Choose Discord channel'},
+      ...(data.channels||[]).map(c=>({value:c.id,label:'# '+c.name}))
+    ],data.channelId||'');
+    const savedRoleSet=new Set(data.roleIds||[]);
+    const ping=selectField('Mention / Ping Preference',[
+      {value:'none',label:'No ping (quiet announcement)'},
+      {value:'roles',label:'Ping selected roles'}
+    ],savedRoleSet.size?'roles':'none');
+    const roleSearch=field('Search Discord roles','','text');
+    roleSearch.input.placeholder='Search role name…';
+    const roleBox=el('div',undefined,'sr-card');
+    const roleList=el('div');
+    roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;max-height:220px;overflow:auto;padding:2px;';
+    const roleInputs=[],pingText=el('p','','sr-note');
+    function refreshRoles(){
+      roleBox.hidden=ping.input.value!=='roles';
+      const q=roleSearch.input.value.trim().toLowerCase();
+      for(const x of roleInputs)x.wrapper.hidden=!x.name.toLowerCase().includes(q);
+      const chosen=roleInputs.filter(x=>x.input.checked);
+      pingText.textContent=ping.input.value==='roles'&&chosen.length
+        ? 'Will ping: '+chosen.map(x=>'@'+x.name).join(', ')
+        : 'No role ping';
+    }
+    for(const role of data.roles||[]){
+      const x=field(role.name,savedRoleSet.has(role.id),'checkbox');
+      roleInputs.push({id:role.id,name:role.name,input:x.input,wrapper:x.wrapper});
+      x.input.addEventListener('change',()=>{
+        if(roleInputs.filter(r=>r.input.checked).length>10)x.input.checked=false;
+        refreshRoles();
+      });
+      roleList.append(x.wrapper);
+    }
+    roleSearch.input.addEventListener('input',refreshRoles);
+    roleBox.append(roleSearch.wrapper,roleList,row(btn('Clear selected roles',()=>{
+      for(const x of roleInputs)x.input.checked=false;refreshRoles();
+    })));
+    ping.input.addEventListener('change',refreshRoles);
+    refreshRoles();
+    if(data.error)configCard.append(el('p','Discord list unavailable: '+data.error,'sr-error'));
+    configCard.append(grid(titleField.wrapper,colorField.wrapper),grid(channel.wrapper,ping.wrapper),roleBox,pingText);
+
+    // --- Step 4: Live Auto-Written Discord Preview & Send ---
+    const previewCard=el('div',undefined,'sr-card');
+    previewCard.style.borderColor='var(--sr-ui-primary)';
+    previewCard.append(el('h3','4. Live Discord Preview (Auto-Written)'));
+    const charMeta=el('p','','sr-note');
+    const previewArea=el('div');
+    const editDetails=el('details');editDetails.style.margin='12px 0';
+    editDetails.append(el('summary','✏️ Optional: Fine-tune auto-written message text'));
+    const customDescField=field('Message Body (leave untouched for automatic writing)','','textarea');
+    customDescField.input.style.minHeight='170px';
+    const resetAutoBtn=btn('↺ Reset to Auto-Written',()=>{
+      manualDescription='';customDescField.input.value='';schedulePreview(true);
+    });
+    customDescField.input.addEventListener('input',()=>{
+      manualDescription=customDescField.input.value;
+      schedulePreview();
+    });
+    editDetails.append(customDescField.wrapper,row(resetAutoBtn));
+    const sendStatus=el('p','','sr-note');
+    const sendBtn=btn("🚀 Send What's New Update to Discord",async()=>{
+      if(!channel.input.value)throw Error('Choose a Discord channel first.');
+      const roleIds=ping.input.value==='roles'?roleInputs.filter(r=>r.input.checked).map(r=>r.id):[];
+      if(ping.input.value==='roles'&&!roleIds.length)throw Error('Select at least one role to ping, or switch to No ping.');
+      const chName=(data.channels||[]).find(c=>c.id===channel.input.value)?.name||channel.input.value;
+      const confirmMsg="Post this What's New update to #"+chName+'?'+(roleIds.length?'\nWill ping '+roleIds.length+' role(s).':'\nNo role ping.');
+      if(!confirm(confirmMsg))return;
+      sendBtn.disabled=true;
+      sendStatus.className='sr-note';
+      sendStatus.textContent="Sending What's New update to Discord…";
+      try{
+        const res=await api('/api/admin/whats-new/send','POST',{
+          title:titleField.input.value,
+          color:colorField.input.value,
+          featureIds:[...selectedIds],
+          customItems,
+          customDescription:manualDescription,
+          channelId:channel.input.value,
+          roleIds
+        });
+        await changeTab('whats-new');
+        showMessage($('sr-content'),"What's New update sent to #"+res.channelName+'! (Message ID: '+res.messageId+')',true);
+      }catch(e){
+        sendStatus.className='sr-error';
+        sendStatus.textContent=e.message||'Failed to send update.';
+      }finally{if(sendBtn.isConnected)sendBtn.disabled=false;}
+    },'primary');
+    previewCard.append(charMeta,previewArea,editDetails,row(sendBtn,btn('Refresh Preview',()=>refreshPreview())),sendStatus);
+
+    // --- History Card ---
+    const histCard=el('div',undefined,'sr-card');
+    histCard.append(el('h3',"Recent What's New Announcements"));
+    if(!(data.history||[]).length){
+      histCard.append(el('p',"No What's New updates sent yet.",'sr-note'));
+    }else{
+      for(const h of data.history){
+        const entry=el('div',undefined,'sr-card');
+        entry.append(
+          el('strong',h.title),
+          el('p',formatIST(h.createdAt)+' • '+h.status+(h.messageId?' • Message ID '+h.messageId:'')+(h.featureIds?.length?' • '+h.featureIds.length+' feature(s)':''),'sr-note')
+        );
+        histCard.append(entry);
+      }
+    }
+
+    out.append(featCard,customCard,configCard,previewCard,histCard);
+
+    let previewSeq=0,previewTimer=null;
+    function renderEmbedBox(embed){
+      const box=el('div');
+      Object.assign(box.style,{background:'#24272e',color:'#f3f4f6',borderLeft:'4px solid #'+Number(embed.color||0xe85d04).toString(16).padStart(6,'0'),borderRadius:'10px',padding:'16px',marginTop:'10px',overflowWrap:'anywhere'});
+      const heading=el('strong',embed.title);heading.style.fontSize='15.5px';
+      box.append(heading);
+      const content=el('div');
+      content.style.whiteSpace='pre-wrap';content.style.lineHeight='1.55';content.style.margin='12px 0';
+      for(const part of String(embed.description||'').split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g)){
+        if(part.startsWith('**')&&part.endsWith('**'))content.append(el('strong',part.slice(2,-2)));
+        else if(part.startsWith('*')&&part.endsWith('*'))content.append(el('em',part.slice(1,-1)));
+        else content.append(document.createTextNode(part));
+      }
+      const footer=el('small',embed.footer?.text||'');footer.style.color='#c5c9d2';
+      box.append(content,footer);
+      return box;
+    }
+    async function refreshPreview(){
+      if(request!==version||!previewCard.isConnected)return;
+      const seq=++previewSeq;
+      if(!selectedIds.size&&!customItems.some(c=>c.title.trim()&&c.details.trim())&&!manualDescription.trim()){
+        charMeta.textContent='Select at least one passenger update above to auto-generate the Discord announcement.';
+        previewArea.replaceChildren();
+        sendBtn.disabled=true;
+        return;
+      }
+      sendBtn.disabled=false;
+      previewArea.replaceChildren(el('p','Auto-writing Discord preview…','sr-note'));
+      try{
+        const res=await api('/api/admin/whats-new/preview','POST',{
+          title:titleField.input.value,
+          color:colorField.input.value,
+          featureIds:[...selectedIds],
+          customItems,
+          customDescription:manualDescription
+        });
+        if(seq!==previewSeq||request!==version||!previewCard.isConnected)return;
+        charMeta.textContent=res.characterCount+' / 4096 characters • '+res.itemCount+' update(s) included';
+        if(!manualDescription)customDescField.input.value=res.autoDescription;
+        previewArea.replaceChildren(renderEmbedBox(res.embed));
+      }catch(e){
+        if(seq===previewSeq&&request===version&&previewCard.isConnected){
+          previewArea.replaceChildren(el('p',e.message||'Preview failed.','sr-error'));
+        }
+      }
+    }
+    function schedulePreview(immediate=false){
+      clearTimeout(previewTimer);
+      previewTimer=setTimeout(()=>void refreshPreview(),immediate?10:350);
+    }
+    titleField.input.addEventListener('input',()=>schedulePreview());
+    colorField.input.addEventListener('change',()=>schedulePreview(true));
+    renderFeatureList();
+    renderCustomItems();
+    void refreshPreview();
   }
 
   async function trainBookingNotice(request){
