@@ -45,6 +45,7 @@
     #sr-panel .sr-field { display:flex; flex-direction:column; gap:5px; margin:8px 0; font-size:12px; font-weight:650; }
     #sr-panel .sr-field input,#sr-panel .sr-field select,#sr-panel .sr-field textarea { width:100%; min-width:0; padding:10px 12px; border-radius:10px; border:1px solid var(--sr-ui-line); background:var(--sr-ui-control); color:var(--sr-ui-ink); font:14px var(--body,system-ui,sans-serif); }
     #sr-panel .sr-field input[type=checkbox] { width:18px !important; height:18px !important; flex:0 0 18px; margin:0; accent-color:var(--sr-ui-primary); cursor:pointer; }
+    #sr-panel [hidden], #sr-panel .sr-check-field[hidden] { display:none !important; }
     #sr-panel .sr-check-field { display:flex !important; flex-direction:row !important; align-items:center !important; justify-content:flex-start !important; gap:11px !important; padding:11px 14px; margin:8px 0; border-radius:11px; border:1px solid var(--sr-ui-line); background:var(--sr-ui-control); cursor:pointer; text-transform:none !important; letter-spacing:normal !important; font:600 13.5px/1.4 var(--body,system-ui,sans-serif) !important; color:var(--sr-ui-ink) !important; transition:border-color .18s ease,background-color .18s ease,box-shadow .18s ease; }
     #sr-panel .sr-check-field:hover { border-color:var(--sr-ui-focus); }
     #sr-panel .sr-check-field:has(input:checked) { border-color:var(--sr-ui-primary); box-shadow:0 0 0 2px rgba(255,133,66,.16); }
@@ -3176,7 +3177,8 @@
     const roleBox=el('div',undefined,'sr-card');
     const roleList=el('div');
     roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;max-height:220px;overflow:auto;padding:2px;';
-    const roleInputs=[],pingText=el('p','','sr-note');
+    const roleInputs=[],pingText=el('p','','sr-note'),roleNoMatch=el('p','','sr-note');
+    roleNoMatch.hidden=true;
     const getSelectedRoleIds=()=>ping.input.value==='roles'?roleInputs.filter(r=>r.input.checked).map(r=>r.id):[];
     function setSelectedRoles(ids){
       const set=new Set(Array.isArray(ids)?ids.map(String):[]);
@@ -3186,8 +3188,16 @@
     }
     function refreshRoles(){
       roleBox.hidden=ping.input.value!=='roles';
-      const q=roleSearch.input.value.trim().toLowerCase();
-      for(const x of roleInputs)x.wrapper.hidden=!x.name.toLowerCase().includes(q);
+      const q=roleSearch.input.value.trim().replace(/^@+/,'').toLowerCase();
+      let visibleCount=0;
+      for(const x of roleInputs){
+        const match=!q||x.name.toLowerCase().includes(q);
+        x.wrapper.hidden=!match;
+        x.wrapper.style.display=match?'':'none';
+        if(match)visibleCount++;
+      }
+      roleNoMatch.hidden=visibleCount>0||!roleInputs.length;
+      if(!roleNoMatch.hidden)roleNoMatch.textContent='No Discord roles matching "'+roleSearch.input.value.trim()+'"';
       const chosen=roleInputs.filter(x=>x.input.checked);
       pingText.textContent=ping.input.value==='roles'&&chosen.length
         ? 'Role ping: '+chosen.map(x=>'@'+x.name).join(', ')
@@ -3204,7 +3214,7 @@
       roleList.append(x.wrapper);
     }
     roleSearch.input.addEventListener('input',refreshRoles);
-    roleBox.append(roleSearch.wrapper,roleList,row(btn('Clear selected roles',()=>{
+    roleBox.append(roleSearch.wrapper,roleNoMatch,roleList,row(btn('Clear selected roles',()=>{
       for(const x of roleInputs)x.input.checked=false;refreshRoles();
     })));
     ping.input.addEventListener('change',refreshRoles);
@@ -3489,7 +3499,7 @@
         const invalidate=()=>{previewSequence++;previewArea.replaceChildren();};
         function refreshTrains(){
           const q=trainSearch.input.value.trim().toLowerCase();
-          for(const x of trainInputs)x.wrapper.hidden=!x.label.toLowerCase().includes(q);
+          for(const x of trainInputs){const m=!q||x.label.toLowerCase().includes(q);x.wrapper.hidden=!m;x.wrapper.style.display=m?'':'none';}
           trainCount.textContent=trainInputs.filter(x=>x.input.checked).length+' trains selected';
         }
         for(const t of data.trains||[]){
@@ -3507,8 +3517,8 @@
         roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;max-height:240px;overflow:auto';
         function refreshRoles(){
           roleBox.hidden=ping.input.value!=='roles';
-          const q=roleSearch.input.value.trim().toLowerCase();
-          for(const x of roleInputs)x.wrapper.hidden=!x.name.toLowerCase().includes(q);
+          const q=roleSearch.input.value.trim().replace(/^@+/,'').toLowerCase();
+          for(const x of roleInputs){const m=!q||x.name.toLowerCase().includes(q);x.wrapper.hidden=!m;x.wrapper.style.display=m?'':'none';}
           const selected=roleInputs.filter(x=>x.input.checked);
           pingText.textContent=ping.input.value==='roles'&&selected.length?'Ping: '+selected.map(x=>'@'+x.name).join(', '):'No role ping';
         }
