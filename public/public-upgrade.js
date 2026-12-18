@@ -3033,15 +3033,27 @@
     const data=await api('/api/admin/whats-new/options');
     if(request!==version)return;
     const out=page("What's New Update");
-    out.append(el('p','Automatically drafts clear, passenger-friendly Discord release notes showing what changed on the website and exact steps on where to find each feature. Just choose the updates, pick your Discord channel & role ping, and send.','sr-note'));
+    out.append(el('p',"Automatically drafts clear, passenger-friendly Discord release notes showing what changed on the website and exact steps on where to find each feature. You can also edit any already-sent What's New message (fix a wrong role ping, title, color, or text) right here.",'sr-note'));
 
     const features=Array.isArray(data.features)?data.features:[];
     const unannounced=features.filter(f=>!f.announced);
-    // Default selection: auto-pick up to the 3 newest unannounced passenger features
+    const channelNameById=new Map((data.channels||[]).map(c=>[c.id,c.name]));
+    const roleNameById=new Map((data.roles||[]).map(r=>[r.id,r.name]));
     const selectedIds=new Set(unannounced.slice(0,3).map(f=>f.id));
     if(!selectedIds.size&&features.length)selectedIds.add(features[0].id);
     const customItems=[];
     let manualDescription='';
+    let editingTarget=null;
+
+    // --- Editing Banner (visible only when editing an existing sent Discord message) ---
+    const editBanner=el('div',undefined,'sr-card');
+    editBanner.hidden=true;
+    editBanner.style.cssText='border:2px solid var(--sr-ui-primary);background:var(--sr-ui-warn-bg);color:var(--sr-ui-warn);';
+    const editBannerTitle=el('strong','');
+    const editBannerSub=el('p','','sr-note');
+    editBannerSub.style.color='inherit';
+    const cancelEditBtn=btn('✕ Cancel Edit (Create New Instead)',()=>exitEditMode());
+    editBanner.append(editBannerTitle,editBannerSub,row(cancelEditBtn));
 
     // --- Step 1: Auto-Detected Passenger Updates ---
     const featCard=el('div',undefined,'sr-card');
@@ -3165,14 +3177,22 @@
     const roleList=el('div');
     roleList.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px;max-height:220px;overflow:auto;padding:2px;';
     const roleInputs=[],pingText=el('p','','sr-note');
+    const getSelectedRoleIds=()=>ping.input.value==='roles'?roleInputs.filter(r=>r.input.checked).map(r=>r.id):[];
+    function setSelectedRoles(ids){
+      const set=new Set(Array.isArray(ids)?ids.map(String):[]);
+      ping.input.value=set.size?'roles':'none';
+      for(const x of roleInputs)x.input.checked=set.has(x.id);
+      refreshRoles();
+    }
     function refreshRoles(){
       roleBox.hidden=ping.input.value!=='roles';
       const q=roleSearch.input.value.trim().toLowerCase();
       for(const x of roleInputs)x.wrapper.hidden=!x.name.toLowerCase().includes(q);
       const chosen=roleInputs.filter(x=>x.input.checked);
       pingText.textContent=ping.input.value==='roles'&&chosen.length
-        ? 'Will ping: '+chosen.map(x=>'@'+x.name).join(', ')
+        ? 'Role ping: '+chosen.map(x=>'@'+x.name).join(', ')
         : 'No role ping';
+      updatePreviewPingLine();
     }
     for(const role of data.roles||[]){
       const x=field(role.name,savedRoleSet.has(role.id),'checkbox');
@@ -3188,18 +3208,19 @@
       for(const x of roleInputs)x.input.checked=false;refreshRoles();
     })));
     ping.input.addEventListener('change',refreshRoles);
-    refreshRoles();
     if(data.error)configCard.append(el('p','Discord list unavailable: '+data.error,'sr-error'));
     configCard.append(grid(titleField.wrapper,colorField.wrapper),grid(channel.wrapper,ping.wrapper),roleBox,pingText);
 
-    // --- Step 4: Live Auto-Written Discord Preview & Send ---
+    // --- Step 4: Live Auto-Written Discord Preview & Send / Update ---
     const previewCard=el('div',undefined,'sr-card');
     previewCard.style.borderColor='var(--sr-ui-primary)';
     previewCard.append(el('h3','4. Live Discord Preview (Auto-Written)'));
     const charMeta=el('p','','sr-note');
+    const previewPingLine=el('p','','sr-note');
+    previewPingLine.style.fontWeight='700';
     const previewArea=el('div');
     const editDetails=el('details');editDetails.style.margin='12px 0';
-    editDetails.append(el('summary','✏️ Optional: Fine-tune auto-written message text'));
+    editDetails.append(el('summary','✏️ Optional: Fine-tune message text directly'));
     const customDescField=field('Message Body (leave untouched for automatic writing)','','textarea');
     customDescField.input.style.minHeight='170px';
     const resetAutoBtn=btn('↺ Reset to Auto-Written',()=>{
@@ -3211,11 +3232,42 @@
     });
     editDetails.append(customDescField.wrapper,row(resetAutoBtn));
     const sendStatus=el('p','','sr-note');
+    const cancelEditBottomBtn=btn('✕ Cancel Edit',()=>exitEditMode());
+    cancelEditBottomBtn.hidden=true;
     const sendBtn=btn("🚀 Send What's New Update to Discord",async()=>{
-      if(!channel.input.value)throw Error('Choose a Discord channel first.');
-      const roleIds=ping.input.value==='roles'?roleInputs.filter(r=>r.input.checked).map(r=>r.id):[];
+      const roleIds=getSelectedRoleIds();
       if(ping.input.value==='roles'&&!roleIds.length)throw Error('Select at least one role to ping, or switch to No ping.');
-      const chName=(data.channels||[]).find(c=>c.id===channel.input.value)?.name||channel.input.value;
+      if(editingTarget){
+        const chName=editingTarget.channelName||channelNameById.get(editingTarget.channelId)||editingTarget.channelId;
+        const confirmMsg='Update existing Discord message in #'+chName+' (ID: '+editingTarget.messageId+')?\n'+
+          (roleIds.length?'Updated role mention text: '+roleIds.map(id=>'@'+(roleNameById.get(id)||id)).join(', '):'Role mentions will be cleared (No ping).')+
+          '\nNote: Discord edits the message in place without sending a duplicate message or second push ping.';
+        if(!confirm(confirmMsg))return;
+        sendBtn.disabled=true;
+        sendStatus.className='sr-note';
+        sendStatus.textContent='Updating existing Discord message…';
+        try{
+          const res=await api('/api/admin/whats-new/edit','PUT',{
+            id:editingTarget.id,
+            channelId:editingTarget.channelId,
+            messageId:editingTarget.messageId,
+            title:titleField.input.value,
+            color:colorField.input.value,
+            featureIds:[...selectedIds],
+            customItems,
+            customDescription:manualDescription,
+            roleIds
+          });
+          await changeTab('whats-new');
+          showMessage($('sr-content'),"Existing What's New message updated in #"+res.channelName+'! (Message ID: '+res.messageId+')',true);
+        }catch(e){
+          sendStatus.className='sr-error';
+          sendStatus.textContent=e.message||'Failed to update message.';
+        }finally{if(sendBtn.isConnected)sendBtn.disabled=false;}
+        return;
+      }
+      if(!channel.input.value)throw Error('Choose a Discord channel first.');
+      const chName=channelNameById.get(channel.input.value)||channel.input.value;
       const confirmMsg="Post this What's New update to #"+chName+'?'+(roleIds.length?'\nWill ping '+roleIds.length+' role(s).':'\nNo role ping.');
       if(!confirm(confirmMsg))return;
       sendBtn.disabled=true;
@@ -3238,9 +3290,88 @@
         sendStatus.textContent=e.message||'Failed to send update.';
       }finally{if(sendBtn.isConnected)sendBtn.disabled=false;}
     },'primary');
-    previewCard.append(charMeta,previewArea,editDetails,row(sendBtn,btn('Refresh Preview',()=>refreshPreview())),sendStatus);
+    previewCard.append(charMeta,previewPingLine,previewArea,editDetails,row(sendBtn,cancelEditBottomBtn,btn('Refresh Preview',()=>refreshPreview())),sendStatus);
 
-    // --- History Card ---
+    function updatePreviewPingLine(){
+      const ids=getSelectedRoleIds();
+      previewPingLine.textContent=ids.length
+        ? '🔔 Ping line: '+ids.map(id=>'@'+(roleNameById.get(id)||id)).join(' ')
+        : '🔕 Ping line: No role ping';
+    }
+    function enterEditMode(item){
+      editingTarget={
+        id:item.id||null,
+        channelId:item.channelId,
+        messageId:item.messageId,
+        channelName:item.channelName||channelNameById.get(item.channelId)||item.channelId
+      };
+      selectedIds.clear();
+      for(const fid of (item.featureIds||[]))if(features.some(f=>f.id===fid))selectedIds.add(fid);
+      customItems.length=0;renderCustomItems();
+      titleField.input.value=item.title||"✨ SWIFT RAIL | WHAT'S NEW UPDATE";
+      colorField.input.value=['orange','blue','green','purple'].includes(item.color)?item.color:'orange';
+      if(channel.input.querySelector('option[value="'+item.channelId+'"]'))channel.input.value=item.channelId;
+      channel.input.disabled=true;
+      setSelectedRoles(item.roleIds||[]);
+      manualDescription=item.description||'';
+      customDescField.input.value=manualDescription;
+      editDetails.open=true;
+      editBanner.hidden=false;
+      editBannerTitle.textContent='✏️ Editing Existing Message in #'+editingTarget.channelName+' (ID: '+editingTarget.messageId+')';
+      editBannerSub.textContent='Fix any typo, add/remove updates, or fix wrong role mentions below, then click Update Existing Discord Message. Note: Discord edits mention text silently without sending a second push ping — if you need a fresh ping, use Delete from Discord in History and send again.';
+      sendBtn.textContent='💾 Update Existing Discord Message';
+      cancelEditBottomBtn.hidden=false;
+      renderFeatureList();
+      schedulePreview(true);
+      editBanner.scrollIntoView({block:'start',behavior:'smooth'});
+    }
+    function exitEditMode(){
+      editingTarget=null;
+      channel.input.disabled=false;
+      channel.input.value=data.channelId||'';
+      titleField.input.value="✨ SWIFT RAIL | WHAT'S NEW UPDATE";
+      colorField.input.value='orange';
+      selectedIds.clear();
+      for(const f of unannounced.slice(0,3))selectedIds.add(f.id);
+      if(!selectedIds.size&&features.length)selectedIds.add(features[0].id);
+      customItems.length=0;renderCustomItems();
+      setSelectedRoles(data.roleIds||[]);
+      manualDescription='';customDescField.input.value='';
+      editDetails.open=false;
+      editBanner.hidden=true;
+      sendBtn.textContent="🚀 Send What's New Update to Discord";
+      cancelEditBottomBtn.hidden=true;
+      sendStatus.textContent='';
+      renderFeatureList();
+      schedulePreview(true);
+    }
+
+    // --- Step 5: Edit Any Sent Message by Discord Message Link ---
+    const linkCard=el('div',undefined,'sr-card');
+    linkCard.append(
+      el('h3','Edit Any Sent Message via Discord Link'),
+      el('p',"Right-click any What's New message sent by this bot in Discord → Copy Message Link → paste it here to load its current text, embed, and role pings into the editor above.",'sr-note')
+    );
+    const linkField=field('Discord Message Link','','url');
+    linkField.input.placeholder='https://discord.com/channels/.../.../...';
+    const linkMsg=el('p','','sr-note');
+    const loadLinkBtn=btn('🔍 Load Message to Edit',async()=>{
+      const link=linkField.input.value.trim();
+      if(!link)throw Error('Paste a Discord message link first.');
+      loadLinkBtn.disabled=true;
+      linkMsg.className='sr-note';linkMsg.textContent='Loading message from Discord…';
+      try{
+        const loaded=await api('/api/admin/whats-new/fetch','POST',{link});
+        linkMsg.className='sr-good';
+        linkMsg.textContent='Loaded message from #'+loaded.channelName+'. Make your changes above and click Update Existing Discord Message.';
+        enterEditMode(loaded);
+      }catch(e){
+        linkMsg.className='sr-error';linkMsg.textContent=e.message||'Could not load message.';
+      }finally{loadLinkBtn.disabled=false;}
+    });
+    linkCard.append(linkField.wrapper,row(loadLinkBtn),linkMsg);
+
+    // --- History Card (Edit Sent Message / Delete from Discord) ---
     const histCard=el('div',undefined,'sr-card');
     histCard.append(el('h3',"Recent What's New Announcements"));
     if(!(data.history||[]).length){
@@ -3248,15 +3379,34 @@
     }else{
       for(const h of data.history){
         const entry=el('div',undefined,'sr-card');
-        entry.append(
-          el('strong',h.title),
-          el('p',formatIST(h.createdAt)+' • '+h.status+(h.messageId?' • Message ID '+h.messageId:'')+(h.featureIds?.length?' • '+h.featureIds.length+' feature(s)':''),'sr-note')
-        );
+        const chLabel=channelNameById.get(h.channelId)?'#'+channelNameById.get(h.channelId):h.channelId;
+        const roleLabel=h.roleIds?.length?h.roleIds.map(id=>'@'+(roleNameById.get(id)||id)).join(', '):'No ping';
+        const metaParts=[
+          formatIST(h.createdAt),
+          chLabel,
+          'Ping: '+roleLabel,
+          h.status==='deleted'?'DELETED':(h.updatedAt?'Edited '+formatIST(h.updatedAt):'Sent')
+        ];
+        if(h.messageId)metaParts.push('Msg '+h.messageId);
+        entry.append(el('strong',h.title),el('p',metaParts.join(' • '),'sr-note'));
+        if(h.status!=='deleted'&&h.messageId){
+          const editBtn=btn('✏️ Edit Message / Ping',()=>enterEditMode(h),'primary');
+          const delBtn=btn('🗑️ Delete from Discord',async()=>{
+            if(!confirm('Delete this Discord message in '+chLabel+' (ID: '+h.messageId+')?\nUse this if you sent to the wrong channel or pinged the wrong role and want to repost cleanly.'))return;
+            delBtn.disabled=true;
+            try{
+              const res=await api('/api/admin/whats-new/message','DELETE',{id:h.id,channelId:h.channelId,messageId:h.messageId});
+              await changeTab('whats-new');
+              showMessage($('sr-content'),'Deleted Discord message in #'+res.channelName+'. You can now send a fresh update.',true);
+            }catch(e){delBtn.disabled=false;throw e;}
+          },'danger');
+          entry.append(row(editBtn,delBtn));
+        }
         histCard.append(entry);
       }
     }
 
-    out.append(featCard,customCard,configCard,previewCard,histCard);
+    out.append(editBanner,featCard,customCard,configCard,previewCard,linkCard,histCard);
 
     let previewSeq=0,previewTimer=null;
     function renderEmbedBox(embed){
@@ -3278,6 +3428,7 @@
     async function refreshPreview(){
       if(request!==version||!previewCard.isConnected)return;
       const seq=++previewSeq;
+      updatePreviewPingLine();
       if(!selectedIds.size&&!customItems.some(c=>c.title.trim()&&c.details.trim())&&!manualDescription.trim()){
         charMeta.textContent='Select at least one passenger update above to auto-generate the Discord announcement.';
         previewArea.replaceChildren();
@@ -3310,6 +3461,7 @@
     }
     titleField.input.addEventListener('input',()=>schedulePreview());
     colorField.input.addEventListener('change',()=>schedulePreview(true));
+    refreshRoles();
     renderFeatureList();
     renderCustomItems();
     void refreshPreview();
