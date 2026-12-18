@@ -177,6 +177,7 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
     CREATE TABLE IF NOT EXISTS swift_cycle_timetables_v1(direction TEXT PRIMARY KEY,name TEXT NOT NULL,from_code TEXT NOT NULL,to_code TEXT NOT NULL,uploaded_at TEXT NOT NULL,body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_cycle_train_map_v1(direction TEXT NOT NULL,pdf_name_key TEXT NOT NULL,train_id TEXT NOT NULL,PRIMARY KEY(direction,pdf_name_key));
     CREATE TABLE IF NOT EXISTS swift_train_booking_notice_v1(token TEXT PRIMARY KEY,owner TEXT NOT NULL,created_at INTEGER NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT);
+    CREATE TABLE IF NOT EXISTS swift_whats_new_v1(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,actor TEXT NOT NULL,title TEXT NOT NULL,feature_ids TEXT NOT NULL,channel_id TEXT NOT NULL,role_ids TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT);
     CREATE TABLE IF NOT EXISTS swift_reschedule_notice_v1(history_id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,roles TEXT NOT NULL,status TEXT NOT NULL,message_id TEXT,updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS swift_onboard_eft_v1(serial TEXT PRIMARY KEY,train_id TEXT NOT NULL,journey_date TEXT NOT NULL,passenger_roblox_id TEXT NOT NULL,passenger_username TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(train_id,journey_date,passenger_roblox_id));
     CREATE INDEX IF NOT EXISTS swift_onboard_eft_service_v1 ON swift_onboard_eft_v1(train_id,journey_date);
@@ -3761,6 +3762,241 @@ export function createSwiftUpgrade({db,env,auth,csrf,body,json,fail,getCatalog,a
         db.prepare("UPDATE swift_train_booking_notice_v1 SET status='uncertain' WHERE token=?").run(token);
         fail(502,'Discord delivery could not be confirmed. Check the selected channel before creating another notice. '+String(error.message||error).slice(0,160));
       }
+    }
+
+    // =========================================================================
+    // WHAT'S NEW UPDATE — Auto-Formatted Passenger Release Notes to Discord
+    // Detects live passenger-facing features, tracks what's already announced,
+    // writes clear "What's new + Where to find it" copy, and posts to Discord.
+    // =========================================================================
+    const whatsNewSafe=v=>String(v??'').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g,'').replace(/@/g,'＠').trim();
+    const whatsNewInline=v=>whatsNewSafe(v).replace(/[\r\n]+/g,' ').replace(/([\\*_~\x60>|])/g,'\\$1');
+    function buildWhatsNewFeatures(){
+      const current=getCatalog();
+      const activeTrains=(current.trains||[]).filter(t=>t.active);
+      const coachPosCount=activeTrains.filter(t=>plan(t).length>0).length;
+      const eogCount=activeTrains.filter(t=>(Number(t.serviceCoaches?.EOG)||0)>0).length;
+      const meals=storedFoodOptions();
+      const mealPreview=meals.slice(0,5).join(', ')+(meals.length>5?' & more':'');
+      const sentRows=db.prepare("SELECT feature_ids,created_at FROM swift_whats_new_v1 WHERE status='sent' ORDER BY created_at DESC").all();
+      const announcedAt=new Map();
+      for(const r of sentRows){
+        try{
+          for(const fid of JSON.parse(r.feature_ids||'[]')){
+            if(!announcedAt.has(fid))announcedAt.set(fid,r.created_at);
+          }
+        }catch{}
+      }
+      const catalog=[
+        {
+          id:'coach-positions',
+          icon:'🚆',
+          category:'New Feature',
+          title:'Coach Positions Viewer',
+          summary:'Check the complete engine-to-engine coach arrangement for active trains before reaching the platform — featuring authentic Indian Railways coach liveries (LHB, ICF, Garib Rath), push-pull engines, and end-to-end EOG power cars'+(coachPosCount?' across '+coachPosCount+' active train(s)':'')+(eogCount?' ('+eogCount+' with EOG formation)':'')+'.',
+          whereToFind:'Home Page → Search Bar → click the **Coach positions** tab'
+        },
+        {
+          id:'ers-pdf-qr',
+          icon:'📄',
+          category:'Improvement',
+          title:'Instant ERS Ticket PDF & QR Code Download',
+          summary:'Download your Electronic Reservation Slip (ERS) PDF directly from your ticket card with the Swift Rail crest, full passenger & berth details, and a scannable QR code so you can grab your ticket on any device.',
+          whereToFind:'Top Menu → **My tickets** → click **View ↗** on a confirmed ticket → **Download PDF ↓**'
+        },
+        {
+          id:'live-chart-status',
+          icon:'📋',
+          category:'Improvement',
+          title:'Live Final Reservation Chart Status on Tickets',
+          summary:'Track whether the Final Reservation Chart is prepared or pending directly inside your ticket, along with the chart preparation deadline (1 hour before origin departure) and a one-click refresh button.',
+          whereToFind:'**My tickets** or **PNR status** → open your ticket → check **Final Reservation Chart** & click **Refresh PNR / Chart Status**'
+        },
+        {
+          id:'live-seat-map',
+          icon:'🗺️',
+          category:'Passenger Feature',
+          title:'Live Interactive Train Seat Map',
+          summary:'Inspect cabin-by-cabin live seat and berth availability (Green = Available, Red = Booked) for every coach and travel class before booking your ticket.',
+          whereToFind:'Search any route in **Find a train** → click **◉ View Seat Map** right below any coach class tile'
+        },
+        {
+          id:'boarding-station',
+          icon:'🚉',
+          category:'Passenger Feature',
+          title:'Flexible Boarding Station Selection',
+          summary:'Book from an earlier station and choose to board from any later scheduled stop along your train route without losing your reserved berth.',
+          whereToFind:'Book Now → Step 1 (**Passenger Details**) → **Boarding At / Boarding Station** dropdown'
+        },
+        {
+          id:'meal-preferences',
+          icon:'🍽️',
+          category:'Passenger Feature',
+          title:'Meal / Food Preference on Tickets',
+          summary:'Pick your preferred onboard meal ('+mealPreview+') during booking. Your choice is saved directly on your ticket card and printed on your ERS PDF.',
+          whereToFind:'Book Now → Step 1 (**Passenger Details**) → **Food Preference** dropdown'
+        },
+        {
+          id:'vikalp-alternate',
+          icon:'🔄',
+          category:'Passenger Feature',
+          title:'VIKALP Alternate Train Option (RAC / WL)',
+          summary:'When your booking enters RAC or Waiting List, you can opt in to VIKALP so Swift Rail staff can consider transferring you to an eligible alternate train on the same date, route, and class.',
+          whereToFind:'Book Now → Step 1 (**Passenger Details**) → tick **VIKALP • Alternate Train Option** (shown automatically for RAC / WL)'
+        },
+        {
+          id:'discord-dm-myticket',
+          icon:'🔔',
+          category:'Passenger Feature',
+          title:'Automatic Discord DM Alerts & /myticket Command',
+          summary:'Receive instant private Discord DMs when your ticket is booked, confirmed, promoted, or updated — plus automatic boarding reminders 2 hours, 1 hour, and 30 minutes before departure.',
+          whereToFind:'Enable Server DMs in Discord Privacy Settings, or run **/myticket** in Discord anytime'
+        },
+        {
+          id:'live-ist-clock',
+          icon:'🕒',
+          category:'Passenger Feature',
+          title:'Live Synchronized IST Clock & Station Departure Cutoff',
+          summary:'See the exact server-synchronized Indian Standard Time (IST) clock in the header. Trains automatically mark themselves as departed once they leave your selected boarding station.',
+          whereToFind:'Top navigation bar (**INDIAN STANDARD TIME** live clock) & live train cards after searching'
+        },
+        {
+          id:'mobile-dock-themes',
+          icon:'📱',
+          category:'Experience',
+          title:'Mobile Quick Navigation Dock & Dark / Light Mode',
+          summary:'Navigate faster on phones with the floating bottom dock (Find Train, Track PNR, My Tickets) and switch smoothly between Dark and Light themes anytime.',
+          whereToFind:'Bottom quick dock on mobile screens & the **☀ / ☾** theme button in the top-right header'
+        }
+      ];
+      return catalog.map(f=>({
+        ...f,
+        announced:announcedAt.has(f.id),
+        announcedAt:announcedAt.get(f.id)||null
+      }));
+    }
+    function buildWhatsNewEmbed(input,features){
+      const rawTitle=whatsNewSafe(input.title||'').replace(/[\r\n]+/g,' ').slice(0,220);
+      const title=rawTitle||"✨ SWIFT RAIL | WHAT'S NEW UPDATE";
+      const colors={orange:0xe85d04,blue:0x2563eb,green:0x16a34a,purple:0x7c3aed};
+      const color=colors[String(input.color||'orange')]??0xe85d04;
+      const selectedIds=Array.isArray(input.featureIds)?[...new Set(input.featureIds.map(String))]:[];
+      const chosenFeatures=selectedIds.map(id=>features.find(f=>f.id===id)).filter(Boolean);
+      const rawCustom=Array.isArray(input.customItems)?input.customItems.slice(0,12):[];
+      const customItems=rawCustom.map(item=>({
+        title:whatsNewInline(item?.title||'').slice(0,100),
+        whereToFind:whatsNewSafe(item?.whereToFind||'').replace(/[\r\n]+/g,' ').slice(0,220),
+        details:whatsNewSafe(item?.details||'').replace(/[\r\n]+/g,' ').slice(0,420)
+      })).filter(x=>x.title&&x.details);
+      const introText=whatsNewSafe(input.intro||'').slice(0,400);
+      const totalItems=chosenFeatures.length+customItems.length;
+      const autoLines=[];
+      if(introText){
+        autoLines.push(introText);
+      }else{
+        autoLines.push(
+          '**Hello Swift Rail Passengers!** 🚆\n'+
+          (totalItems===1
+            ? 'We have added a new passenger update on the Swift Rail website! Here is what changed and where you can find it:'
+            : 'We have rolled out new passenger updates on the Swift Rail website to make your booking and travel experience even smoother. Here is what is new and where to find each feature:')
+        );
+      }
+      for(const f of chosenFeatures){
+        autoLines.push(
+          f.icon+' **'+f.title+'**\n'+
+          f.summary+'\n'+
+          '📍 **Where to find it:** '+f.whereToFind
+        );
+      }
+      for(const c of customItems){
+        const block=['✨ **'+c.title+'**',c.details];
+        if(c.whereToFind)block.push('📍 **Where to find it:** '+c.whereToFind);
+        autoLines.push(block.join('\n'));
+      }
+      autoLines.push('🌐 **Explore the updated website:** '+publicBase);
+      autoLines.push('*Check it out on Swift Rail today! Need help finding anything? Ask our staff team in Discord. (Roblox roleplay railway — no real tickets or payments.)*');
+      const autoDescription=autoLines.join('\n\n');
+      const customDesc=typeof input.customDescription==='string'&&input.customDescription.trim()
+        ? whatsNewSafe(input.customDescription)
+        : '';
+      const description=customDesc||autoDescription;
+      if(!totalItems&&!customDesc)fail(400,'Select at least one passenger update or add a custom update.');
+      if(description.length>4096)fail(400,'Message is '+description.length+' characters (Discord embed limit is 4096). Select fewer items or shorten the text.');
+      return {
+        embed:{title,description,color,footer:{text:'Swift Rail • Passenger Website Updates'},url:publicBase},
+        autoDescription,
+        featureIds:chosenFeatures.map(f=>f.id),
+        itemCount:totalItems
+      };
+    }
+
+    if(p==='/api/admin/whats-new/options'&&req.method==='GET'){
+      await auth(req,true);
+      const features=buildWhatsNewFeatures();
+      const history=db.prepare('SELECT id,created_at,actor,title,feature_ids,channel_id,role_ids,status,message_id FROM swift_whats_new_v1 ORDER BY created_at DESC LIMIT 15').all().map(r=>({
+        id:r.id,createdAt:r.created_at,actor:r.actor,title:r.title,
+        featureIds:JSON.parse(r.feature_ids||'[]'),channelId:r.channel_id,
+        roleIds:timetableRoleIds(r.role_ids),status:r.status,messageId:r.message_id||null
+      }));
+      const savedChannel=announceSetting('whats_new_channel_id')||announceSetting('announce_channel_id')||'';
+      const savedRoles=timetableRoleIds(announceSetting('whats_new_role_ids'));
+      const current=getCatalog();
+      const summary={
+        activeTrains:(current.trains||[]).filter(t=>t.active).length,
+        stations:(current.stations||[]).length,
+        destinations:(current.destinations||[]).length,
+        unannouncedCount:features.filter(f=>!f.announced).length
+      };
+      try{
+        const choices=await announcementChoices();
+        return send(res,200,{ok:true,features,history,summary,channelId:savedChannel,roleIds:savedRoles,...choices});
+      }catch(error){
+        return send(res,200,{ok:true,features,history,summary,channelId:savedChannel,roleIds:savedRoles,channels:[],roles:[],error:error.message});
+      }
+    }
+    if(p==='/api/admin/whats-new/preview'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const features=buildWhatsNewFeatures();
+      const built=buildWhatsNewEmbed(input,features);
+      return send(res,200,{ok:true,...built,characterCount:built.embed.description.length});
+    }
+    if(p==='/api/admin/whats-new/send'&&req.method==='POST'){
+      const admin=await auth(req,true);csrf(req,admin);
+      const input=await body(req);
+      const channelId=String(input.channelId||'').trim();
+      const roles=Array.isArray(input.roleIds)?[...new Set(input.roleIds.map(String))]:[];
+      if(!snowflake(channelId))fail(400,'Select a valid Discord channel.');
+      if(roles.length>10||roles.some(id=>!snowflake(id)||id===env.DISCORD_GUILD_ID))fail(400,'Select up to 10 valid server roles (cannot ping @everyone).');
+      const features=buildWhatsNewFeatures();
+      const built=buildWhatsNewEmbed(input,features);
+      const available=await announcementChoices();
+      const channel=available.channels.find(c=>c.id===channelId);
+      if(!channel||roles.some(id=>!available.roles.some(r=>r.id===id)))fail(400,'Selected Discord channel or role is not in the configured server.');
+      const id=crypto.randomBytes(16).toString('hex');
+      const nowIso=new Date().toISOString();
+      const embed={...built.embed,timestamp:nowIso};
+      const content=roles.map(r=>'<@&'+r+'>').join(' ');
+      const posted=await discordRequest('/channels/'+encodeURIComponent(channelId)+'/messages',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          content,embeds:[embed],
+          allowed_mentions:{parse:[],roles,users:[],replied_user:false},
+          nonce:id.slice(0,24),enforce_nonce:true
+        })
+      });
+      if(!snowflake(posted.id))fail(502,'Discord did not return a message ID. Check the channel before retrying.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        setSetting('whats_new_channel_id',channelId);
+        setSetting('whats_new_role_ids',roles.join(','));
+        db.prepare("INSERT INTO swift_whats_new_v1(id,created_at,actor,title,feature_ids,channel_id,role_ids,description,status,message_id) VALUES(?,?,?,?,?,?,?,?,'sent',?)")
+          .run(id,nowIso,String(admin.user.id),embed.title,JSON.stringify(built.featureIds),channelId,roles.join(','),embed.description,posted.id);
+        audit(admin,'Published What\'s New update to #'+channel.name+' ('+built.itemCount+' items) • msg '+posted.id);
+        db.exec('COMMIT');
+      }catch(error){db.exec('ROLLBACK');throw error;}
+      return send(res,200,{ok:true,id,status:'sent',messageId:posted.id,channelName:channel.name});
     }
 
     if(p==='/api/admin/timetable/discord-config'&&req.method==='GET'){
