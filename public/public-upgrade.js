@@ -2638,12 +2638,85 @@
     out.append(el('p',state.open?'🟢 Booking OPEN':'🔴 Booking CLOSED — General quota',state.open?'sr-good':'sr-error'));
     out.append(el('p','Duty Pass: authorized staff can book even when General bookings are closed. Train capacity, manual REGRET and station departure cutoff still apply.','sr-note'));
     out.append(el('p',state.scheduleMode==='scheduled'?'Scheduled mode • All dates and times are Indian Standard Time (IST).':'Manual mode • No scheduled window active.','sr-note'));
-    const manualJourney=field('Select date of journey',state.schedule?.journeyDate||'','date');
+
+    const addIsoDays=(iso,days)=>{
+      const ms=Date.parse(iso+'T00:00:00Z');
+      return Number.isFinite(ms)?new Date(ms+days*86400000).toISOString().slice(0,10):'';
+    };
+    const todayIST=()=>new Date(Date.now()+19800000).toISOString().slice(0,10);
+    function journeyRangePicker(initStart='',initEnd='',onChange=()=>{}){
+      const box=el('div');
+      const mode=selectField('Journey Date Selection',[
+        {value:'single',label:'Single Day'},
+        {value:'range',label:'Date Range (From – To)'}
+      ],initEnd&&initEnd!==initStart?'range':'single');
+      const start=field('Select date of journey',initStart||'','date');
+      const end=field('To journey date',initEnd&&initEnd!==initStart?initEnd:'','date');
+      const presets=el('div',undefined,'sr-preset-row');
+      const quickAdd=(days,label)=>btn(label,()=>{
+        const base=start.input.value||todayIST();
+        start.input.value=base;
+        mode.input.value='range';
+        end.input.min=base;
+        end.input.value=addIsoDays(base,days-1);
+        sync();onChange();
+      });
+      presets.append(quickAdd(3,'3 Days'),quickAdd(7,'7 Days (1 Week)'),quickAdd(14,'14 Days'));
+      const sync=()=>{
+        const isRange=mode.input.value==='range';
+        const firstLbl=start.wrapper.firstChild;
+        if(firstLbl&&firstLbl.nodeType===3)firstLbl.textContent=isRange?'From journey date':'Select date of journey';
+        end.wrapper.style.display=isRange?'':'none';
+        presets.style.display=isRange?'flex':'none';
+        if(start.input.value){
+          end.input.min=start.input.value;
+          if(isRange&&(!end.input.value||end.input.value<start.input.value))end.input.value=start.input.value;
+        }
+      };
+      mode.input.addEventListener('change',()=>{sync();onChange();});
+      start.input.addEventListener('input',()=>{sync();onChange();});
+      end.input.addEventListener('input',()=>{sync();onChange();});
+      box.append(grid(mode.wrapper,start.wrapper,end.wrapper),presets);
+      sync();
+      return {
+        wrapper:box,
+        getValues:()=>{
+          const journeyDate=start.input.value;
+          const journeyEndDate=mode.input.value==='range'&&end.input.value&&end.input.value!==journeyDate?end.input.value:'';
+          return {journeyDate,journeyEndDate};
+        },
+        setValues:(s='',e='')=>{
+          start.input.value=s||'';
+          const isRange=!!(e&&s&&e!==s);
+          mode.input.value=isRange?'range':'single';
+          end.input.value=isRange?e:'';
+          sync();
+        },
+        validate:(required=false)=>{
+          const {journeyDate,journeyEndDate}=({
+            journeyDate:start.input.value,
+            journeyEndDate:mode.input.value==='range'?end.input.value:''
+          });
+          if(required&&!journeyDate)throw Error('Select a journey date.');
+          if(mode.input.value==='range'){
+            if(journeyEndDate&&!journeyDate)throw Error('Select the starting journey date first.');
+            if(required&&!journeyEndDate)throw Error('Select both From and To journey dates for a date range.');
+            if(journeyDate&&journeyEndDate&&journeyEndDate<journeyDate)throw Error('To journey date must be on or after From journey date.');
+          }
+          return {journeyDate,journeyEndDate:journeyEndDate&&journeyEndDate!==journeyDate?journeyEndDate:''};
+        }
+      };
+    }
+
+    const manualJourney=journeyRangePicker(state.schedule?.journeyDate||'',state.schedule?.journeyEndDate||'',()=>{
+      previewMode.input.value='manual';schedulePreview();
+    });
     const panel=el('div',undefined,'sr-card');
     panel.append(el('h3','Manual booking controls'),el('p','Using either manual button cancels all upcoming and active scheduled windows; history is retained. Manual REGRET and full-capacity seals remain enforced even when global bookings are open. After chart preparation, only available confirmed berths may be booked until departure at the selected station. Verified Duty Pass staff may book during both manual and scheduled global closures, subject to the existing train capacity, REGRET and departure restrictions.','sr-note'));
     const manual=async open=>{
+      const {journeyDate,journeyEndDate}=manualJourney.validate(false);
       if(state.scheduleMode==='scheduled'&&!confirm('Switch to manual mode and cancel all upcoming and active booking schedules?'))return;
-      const result=await api('/api/admin/booking-status','PUT',{open,journeyDate:manualJourney.input.value});
+      const result=await api('/api/admin/booking-status','PUT',{open,journeyDate,journeyEndDate});
       await changeTab('booking-status');
       showMessage($('sr-content'),result.message||(result.announcement==='sent'?'Booking status saved and Discord announcement sent.':'Manual booking mode saved.'),true);
     };
@@ -2652,20 +2725,23 @@
     const scheduled=el('div',undefined,'sr-card');
     const opens=field('Opening date & time (IST)','','datetime-local');
     const closes=field('Closing date & time (IST)','','datetime-local');
-    const journey=field('Select date of journey','','date');
+    const journey=journeyRangePicker('','',()=>{
+      previewMode.input.value='scheduled';schedulePreview();
+    });
     let editingId=null;
     const formTitle=el('h3','Create booking schedule');
     const saveButton=btn('Save new booking schedule',async()=>{
-      if(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value||!journey.input.value)throw Error('Enter valid opening, closing and journey dates.');
-      await api('/api/admin/booking-schedule','PUT',{id:editingId,opens:opens.input.value,closes:closes.input.value,journeyDate:journey.input.value});
+      if(!opens.input.value||!closes.input.value||opens.input.value>=closes.input.value)throw Error('Enter valid opening and closing date/times.');
+      const {journeyDate,journeyEndDate}=journey.validate(true);
+      await api('/api/admin/booking-schedule','PUT',{id:editingId,opens:opens.input.value,closes:closes.input.value,journeyDate,journeyEndDate});
       await changeTab('booking-status');showMessage($('sr-content'),'Schedule saved. Use Edit sent embeds to update existing Discord messages.',true);
     },'primary');
     const resetForm=()=>{
-      editingId=null;opens.input.value='';closes.input.value='';journey.input.value='';
+      editingId=null;opens.input.value='';closes.input.value='';journey.setValues('','');
       formTitle.textContent='Create booking schedule';saveButton.textContent='Save new booking schedule';
       previewMode.input.value='scheduled';schedulePreview();
     };
-    scheduled.append(formTitle,el('p','Create multiple non-overlapping IST booking windows. Booking automatically opens and closes even after a restart. Journey date is displayed in Discord announcements.','sr-note'),grid(opens.wrapper,closes.wrapper,journey.wrapper),row(saveButton,btn('New / clear form',resetForm)));
+    scheduled.append(formTitle,el('p','Create multiple non-overlapping IST booking windows. Booking automatically opens and closes even after a restart. Choose a single journey date or a date range (e.g. 1 week) for Discord announcements.','sr-note'),grid(opens.wrapper,closes.wrapper),journey.wrapper,row(saveButton,btn('New / clear form',resetForm)));
     if(state.schedule)scheduled.append(el('p','Current / next window: '+state.schedule.opens.replace('T',' ')+' → '+state.schedule.closes.replace('T',' ')+' IST','sr-note'));
     out.append(scheduled);
     const history=el('div',undefined,'sr-card');
@@ -2674,18 +2750,19 @@
     if(!rows.length)history.append(el('p','No saved booking schedules.','sr-note'));
     for(const item of rows){
       const entry=el('div',undefined,'sr-card');
-      entry.append(el('strong',item.status+' • '+(item.journeyDate||'Journey date not set')),el('p',item.opens.replace('T',' ')+' → '+item.closes.replace('T',' ')+' IST','sr-note'));
+      const journeyLabel=item.journeyDate?(item.journeyEndDate&&item.journeyEndDate!==item.journeyDate?item.journeyDate+' → '+item.journeyEndDate:item.journeyDate):'Journey date not set';
+      entry.append(el('strong',item.status+' • '+journeyLabel),el('p',item.opens.replace('T',' ')+' → '+item.closes.replace('T',' ')+' IST','sr-note'));
       for(const kind of ['open','close']){
         const message=item[kind+'Message'],error=item[kind+'Error'];
         entry.append(el('p',(kind==='open'?'Opening':'Closing')+' embed: '+(message?'Saved message ID '+message.messageId:error?'Failed: '+error:item[kind+'Attempted']?'No stored message ID (use legacy link below).':'Not sent yet'),'sr-note'));
       }
       const actions=row(btn('Edit schedule',()=>{
-        editingId=item.id;opens.input.value=item.opens;closes.input.value=item.closes;journey.input.value=item.journeyDate||'';
+        editingId=item.id;opens.input.value=item.opens;closes.input.value=item.closes;journey.setValues(item.journeyDate||'',item.journeyEndDate||'');
         formTitle.textContent='Edit '+item.status.toLowerCase()+' schedule';saveButton.textContent='Save changes';
         previewMode.input.value='scheduled';schedulePreview();scheduled.scrollIntoView({block:'start',behavior:'smooth'});
       }));
       if(!item.cancelledAt&&(item.openMessage||item.closeMessage))actions.append(btn('Edit sent embeds',async()=>{
-        if(!confirm('Update the original Discord embed(s) using the saved schedule and journey date? No new message will be sent.'))return;
+        if(!confirm('Update the original Discord embed(s) using the saved schedule and journey date(s)? No new message will be sent.'))return;
         const result=await api('/api/admin/booking-schedule-message','POST',{id:item.id});
         showMessage(out,result.ok?'Updated '+result.edited+' existing Discord embed(s).':'Updated '+result.edited+' embed(s). '+(result.errors||[]).join('; '),!!result.ok);
       },'primary'));
@@ -2703,11 +2780,12 @@
     }
     out.append(history);
     const legacy=el('div',undefined,'sr-card');
-    const oldLink=field('Discord message link','','url'),oldDate=field('Select date of journey','','date');
-    legacy.append(el('h3','Edit an older Discord announcement'),el('p','For messages sent before this upgrade, copy the original Discord message link. Its original booking times are preserved; the new template and journey date are applied in place. No new message or role ping is sent.','sr-note'),oldLink.wrapper,oldDate.wrapper,btn('Update original embed',async()=>{
-      if(!oldLink.input.value||!oldDate.input.value)throw Error('Enter the original message link and journey date.');
+    const oldLink=field('Discord message link','','url'),oldDate=journeyRangePicker('','');
+    legacy.append(el('h3','Edit an older Discord announcement'),el('p','For messages sent before this upgrade, copy the original Discord message link. Its original booking times are preserved; the new template and journey date(s) are applied in place. No new message or role ping is sent.','sr-note'),oldLink.wrapper,oldDate.wrapper,btn('Update original embed',async()=>{
+      if(!oldLink.input.value)throw Error('Enter the original Discord message link.');
+      const {journeyDate,journeyEndDate}=oldDate.validate(true);
       if(!confirm('Edit this original Discord booking announcement without sending a new message?'))return;
-      await api('/api/admin/booking-schedule-message','POST',{legacy:true,link:oldLink.input.value,journeyDate:oldDate.input.value});
+      await api('/api/admin/booking-schedule-message','POST',{legacy:true,link:oldLink.input.value,journeyDate,journeyEndDate});
       showMessage(out,'Original Discord announcement updated in place.',true);
     },'primary'));
     out.append(legacy);
@@ -2738,7 +2816,8 @@
     async function refreshPreview(){
       if(request!==version||!preview.isConnected)return;
       const id=++previewRequest,mode=previewMode.input.value;
-      const payload={mode,opens:opens.input.value,closes:closes.input.value,journeyDate:mode==='manual'?manualJourney.input.value:journey.input.value};
+      const range=mode==='manual'?manualJourney.getValues():journey.getValues();
+      const payload={mode,opens:opens.input.value,closes:closes.input.value,journeyDate:range.journeyDate,journeyEndDate:range.journeyEndDate};
       if(mode==='scheduled'&&(!payload.opens||!payload.closes||payload.opens>=payload.closes)){
         previewPending=false;
         previewArea.replaceChildren(el('p','Choose a valid opening and closing date/time to preview the scheduled messages.','sr-note'));return;
@@ -2773,8 +2852,7 @@
       previewArea.replaceChildren(el('p','Updating preview…','sr-note'));
       previewTimer=setTimeout(()=>{if(request===version)void refreshPreview();},800);
     }
-    for(const input of [opens.input,closes.input,journey.input])input.addEventListener('input',()=>{previewMode.input.value='scheduled';schedulePreview();});
-    manualJourney.input.addEventListener('input',()=>{previewMode.input.value='manual';schedulePreview();});
+    for(const input of [opens.input,closes.input])input.addEventListener('input',()=>{previewMode.input.value='scheduled';schedulePreview();});
     previewMode.input.addEventListener('change',schedulePreview);
     const refreshButton=btn('Refresh preview',()=>{clearTimeout(previewTimer);return refreshPreview();});
     preview.append(previewMode.wrapper,refreshButton,previewArea);
